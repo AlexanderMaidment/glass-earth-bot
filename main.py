@@ -78,6 +78,11 @@ from ledger import (
     payload_for,
 )
 from metered_llm import MeteredLlm
+from option_parsing import (
+    RawPredictedOptionList,
+    equal_option_list,
+    option_list_from_raw,
+)
 from reforecast import forecast_due, latest, policy_for
 from routing import (
     DEFAULT_FORECASTER,
@@ -178,6 +183,12 @@ _ensemble_member: ContextVar[int] = ContextVar("ensemble_member", default=1)
 _current_route: ContextVar[Route | None] = ContextVar("current_route", default=None)
 _forecast_reason: ContextVar[str | None] = ContextVar("forecast_reason", default=None)
 _MODEL_MARKER = "Model: "
+# Added to a multiple choice forecast's reasoning when its final
+# probabilities could not be read and every option was given the same one.
+EQUAL_OPTIONS_NOTE = (
+    "The final probabilities above could not be read into a forecast, "
+    "so every option was given the same probability."
+)
 
 
 def _model_label(model: str) -> str:
@@ -1421,13 +1432,30 @@ class GlassEarthBot(ForecastBot):
         )
         reasoning = await self._ensemble_llm().invoke(prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
-        predicted_option_list: PredictedOptionList = await structure_output(
-            text_to_structure=reasoning,
-            output_type=PredictedOptionList,
-            model=self.get_llm("parser", "llm"),
-            num_validation_samples=self._structure_output_validation_samples,
-            additional_instructions=parsing_instructions,
-        )
+        # The parser returns the probabilities as written, and the bot checks
+        # the names and the sum itself (option_parsing.py). Asking it for a
+        # PredictedOptionList instead fails every try when the final lines sum
+        # to, say, 98%, and the question then gets no forecast at all.
+        try:
+            raw_option_list: RawPredictedOptionList = await structure_output(
+                text_to_structure=reasoning,
+                output_type=RawPredictedOptionList,
+                model=self.get_llm("parser", "llm"),
+                num_validation_samples=self._structure_output_validation_samples,
+                additional_instructions=parsing_instructions,
+            )
+            predicted_option_list = option_list_from_raw(question.options, raw_option_list)
+        except ValueError as error:
+            # Nothing parsable after the tries, the samples disagreed, or the
+            # names or the sum were beyond repair. Every option equal is a
+            # forecast, where none would score worse, and the published
+            # reasoning says so.
+            logger.warning(
+                f"Could not read the option probabilities for {question.page_url} "
+                f"({error.__class__.__name__}: {error}). Forecasting every option equally."
+            )
+            predicted_option_list = equal_option_list(question.options)
+            reasoning = f"{reasoning}\n\n{EQUAL_OPTIONS_NOTE}"
 
         logger.info(
             f"Forecasted URL {question.page_url} with prediction: {predicted_option_list}."
