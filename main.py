@@ -280,6 +280,41 @@ def _last_forecast_on_metaculus(question: MetaculusQuestion) -> datetime | None:
         return None
 
 
+def _close_time_utc(question: MetaculusQuestion) -> datetime | None:
+    """When the question is scheduled to close, with its zone (UTC when Metaculus gives none), or None."""
+    moment = question.close_time
+    if moment is None:
+        return None
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc)
+
+
+def soonest_to_close_first(
+    selected: Sequence[tuple[MetaculusQuestion, str]],
+) -> list[tuple[MetaculusQuestion, str]]:
+    """
+    The questions in the order they close, those with no known close last and
+    ties as Metaculus listed them. Metaculus lists the newest first, and the
+    bot forecasts one at a time, so after a gap between runs the question with
+    the least time left came last: on 30 November 2026 a run found 12 open
+    MiniBench questions, took 14 minutes, and could not publish the last one
+    (question 47093), which then never got a forecast.
+    """
+    no_close = datetime.max.replace(tzinfo=timezone.utc)
+    return sorted(selected, key=lambda item: _close_time_utc(item[0]) or no_close)
+
+
+def _closed_since(question: MetaculusQuestion, started: datetime, now: datetime) -> bool:
+    """
+    Whether the question's scheduled close passed while the questions before it
+    ran. A close already past when the batch started is left to Metaculus,
+    which listed the question as open and can move a close.
+    """
+    closes = _close_time_utc(question)
+    return closes is not None and started < closes <= now
+
+
 def _median_of_option_lists(
     predictions: list[PredictedOptionList],
 ) -> PredictedOptionList:
@@ -1027,7 +1062,14 @@ class GlassEarthBot(ForecastBot):
             for question, reason in skips:
                 note(self._outcome_line(question, skipped(reason)))
             posted = failures = 0
-            for question, reason in selected:
+            started = datetime.now(timezone.utc)
+            for question, reason in soonest_to_close_first(selected):
+                if _closed_since(question, started, datetime.now(timezone.utc)):
+                    # Nothing can be published on it now, so nothing is spent.
+                    logger.warning(f"Not forecasting {question.page_url}: it closed during this run")
+                    skip_counts["not open"] += 1
+                    note(self._outcome_line(question, skipped("not open")))
+                    continue
                 route = self._route_for(question)
                 tag = _question_tag(question)
                 # The calculated worst case with the route's model (Opus for
