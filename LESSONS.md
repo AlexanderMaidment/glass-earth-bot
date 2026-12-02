@@ -23,7 +23,7 @@ What glass-earth-bot learns from the questions it has forecast, once they resolv
 
 ## Calibration so far
 
-From the 61 resolved questions reported so far.
+From the 75 resolved questions reported so far.
 
 Yes/no questions, by our forecast of Yes. Each bin holds forecasts from its lower edge up to, not including, its upper edge; the last one includes 100%.
 
@@ -45,14 +45,41 @@ By question type:
 | Type | Count | Mean Brier | Mean log score | Mean above uniform |
 | --- | --- | --- | --- | --- |
 | Yes/no | 25 | 0.169 | -0.512 | 0.181 |
-| Multiple choice | 4 | n/a | -1.431 | 0.168 |
-| Numeric | 18 | n/a | -4.809 | 0.324 |
-| Discrete | 14 | n/a | -3.661 | 0.313 |
+| Multiple choice | 10 | n/a | -1.090 | 0.438 |
+| Numeric | 24 | n/a | -5.017 | 0.184 |
+| Discrete | 16 | n/a | -3.574 | 0.354 |
 | Date | 0 | n/a | n/a | n/a |
 
 ## Mornings
 
 Newest first.
+
+### 3 December 2026
+
+14 newly resolved questions.
+
+| Question | Type | Outcome | Our forecast | Brier | Log score | Above uniform | Metaculus baseline | Metaculus peer |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| [Question 46570](https://www.metaculus.com/questions/46337/) | Discrete | below the lower bound | 5.7% beyond the bound | n/a | -2.867 | 0.129 | 6.0 | -27.9 |
+| [Question 46571](https://www.metaculus.com/questions/46338/) | Multiple choice | option 3 of 4 | 46% on the outcome | n/a | -0.777 | 0.610 | 41.1 | 21.9 |
+| [Question 46573](https://www.metaculus.com/questions/46340/) | Numeric | 1041.35 | 0.127% in the outcome's bin | n/a | -6.668 | -1.264 | -59.1 | -21.6 |
+| [Question 46574](https://www.metaculus.com/questions/46341/) | Multiple choice | option 5 of 5 | 20% on the outcome | n/a | -1.609 | 0.000 | 0.0 | 15.3 |
+| [Question 46575](https://www.metaculus.com/questions/46342/) | Numeric | 3.96 | 0.073% in the outcome's bin | n/a | -7.217 | -1.813 | -84.8 | -14.4 |
+| [Question 46576](https://www.metaculus.com/questions/46343/) | Multiple choice | option 1 of 6 | 50% on the outcome | n/a | -0.693 | 1.099 | 50.5 | 12.7 |
+| [Question 46577](https://www.metaculus.com/questions/46344/) | Multiple choice | option 3 of 5 | 60% on the outcome | n/a | -0.511 | 1.099 | 63.7 | 34.9 |
+| [Question 46578](https://www.metaculus.com/questions/46345/) | Numeric | 24.7 | 0.752% in the outcome's bin | n/a | -4.891 | 0.513 | 1.9 | 0.8 |
+| [Question 46706](https://www.metaculus.com/questions/46449/) | Discrete | 15.6 | 4.7% in the outcome's bin | n/a | -3.059 | 1.157 | 54.1 | 6.2 |
+| [Question 46569](https://www.metaculus.com/questions/46336/) | Numeric | 9.474 | 0.104% in the outcome's bin | n/a | -6.871 | -1.467 | -45.3 | -39.2 |
+| [Question 46721](https://www.metaculus.com/questions/46465/) | Numeric | 6.587 | 2.3% in the outcome's bin | n/a | -3.761 | 1.643 | 77.0 | 13.3 |
+| [Question 46722](https://www.metaculus.com/questions/46466/) | Numeric | 52983.24 | 1.2% in the outcome's bin | n/a | -4.424 | 0.980 | 46.0 | 22.4 |
+| [Question 46725](https://www.metaculus.com/questions/46469/) | Multiple choice | option 3 of 4 | 27% on the outcome | n/a | -1.309 | 0.077 | 5.2 | -19.1 |
+| [Question 47027](https://www.metaculus.com/questions/46770/) | Multiple choice | option 1 of 3 | 76% on the outcome | n/a | -0.274 | 0.824 | 70.4 | -3.7 |
+
+Worst misses:
+
+1. [Question 46575](https://www.metaculus.com/questions/46342/): 0.073% in the outcome's bin, outcome 3.96, log score -7.217. Cause: The forecast overtrusted the recent recession and understated how quickly rainy season inflows could drive a sharp rebound.
+2. [Question 46569](https://www.metaculus.com/questions/46336/): 0.104% in the outcome's bin, outcome 9.474, log score -6.871. Cause: The forecast over-relied on Adobe’s cautious guidance and underestimated the chance that actual spending would substantially exceed its projection.
+3. [Question 46573](https://www.metaculus.com/questions/46340/): 0.127% in the outcome's bin, outcome 1041.35, log score -6.668. Cause: The forecast overanchored on projections and typical seasonal changes, underestimating late November inflows or operational shifts that could lift the reservoir.
 
 ### 1 December 2026
 
