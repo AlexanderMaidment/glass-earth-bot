@@ -255,6 +255,17 @@
     46569,
     46573
    ]
+  },
+  "2026-12-04": {
+   "notes": [],
+   "questions": [
+    46882,
+    46883,
+    47010
+   ],
+   "worst": [
+    47010
+   ]
   }
  },
  "questions": {
@@ -1885,6 +1896,72 @@
    "resolved_at_utc": "2026-11-29T01:13:00Z",
    "score_note": null,
    "type": "multiple_choice"
+  },
+  "46882": {
+   "above_uniform": 0.1397619423751586,
+   "brier": null,
+   "cause": null,
+   "closed_at_utc": "2026-11-19T21:00:00Z",
+   "forecast_recorded_at_utc": "2026-11-19T18:31:30Z",
+   "forecast_source": "ledger",
+   "forecast_text": "23% on the outcome",
+   "log_score": -1.4696759700589417,
+   "metaculus_baseline_score": 7.164235087199845,
+   "metaculus_peer_score": 21.068295442649582,
+   "outcome": null,
+   "outcome_text": "option 4 of 5",
+   "post_id": 46622,
+   "probability_on_outcome": 0.23,
+   "probability_yes": null,
+   "question_id": 46882,
+   "reported_on": "2026-12-04",
+   "resolved_at_utc": "2026-12-03T14:21:00Z",
+   "score_note": null,
+   "type": "multiple_choice"
+  },
+  "46883": {
+   "above_uniform": 0.08638441289611087,
+   "brier": null,
+   "cause": null,
+   "closed_at_utc": "2026-11-20T06:00:00Z",
+   "forecast_recorded_at_utc": "2026-11-20T03:01:57Z",
+   "forecast_source": "ledger",
+   "forecast_text": "0.326% in the outcome's bin",
+   "log_score": -5.726086367510591,
+   "metaculus_baseline_score": 4.272196704538244,
+   "metaculus_peer_score": 12.980370931079687,
+   "outcome": "2.47",
+   "outcome_text": "2.47",
+   "post_id": 46623,
+   "probability_on_outcome": 0.003259809999999974,
+   "probability_yes": null,
+   "question_id": 46883,
+   "reported_on": "2026-12-04",
+   "resolved_at_utc": "2026-12-03T14:41:00Z",
+   "score_note": null,
+   "type": "discrete"
+  },
+  "47010": {
+   "above_uniform": -0.35667494393873256,
+   "brier": 0.42250000000000004,
+   "cause": "It over-weighted sparse public updates and broader restart delays, underestimating how quickly fuel loading could resume and finish after the assembly was recovered.",
+   "closed_at_utc": "2026-11-26T06:00:00Z",
+   "forecast_recorded_at_utc": "2026-11-26T03:10:43Z",
+   "forecast_source": "ledger",
+   "forecast_text": "35% Yes",
+   "log_score": -1.0498221244986778,
+   "metaculus_baseline_score": -48.391067302153225,
+   "metaculus_peer_score": -31.608484899453167,
+   "outcome": "yes",
+   "outcome_text": "Yes",
+   "post_id": 46753,
+   "probability_on_outcome": 0.35,
+   "probability_yes": 0.35,
+   "question_id": 47010,
+   "reported_on": "2026-12-04",
+   "resolved_at_utc": "2026-12-03T19:01:00Z",
+   "score_note": null,
+   "type": "binary"
   },
   "47027": {
    "above_uniform": 0.8241754429663495,

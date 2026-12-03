@@ -23,7 +23,7 @@ What glass-earth-bot learns from the questions it has forecast, once they resolv
 
 ## Calibration so far
 
-From the 75 resolved questions reported so far.
+From the 78 resolved questions reported so far.
 
 Yes/no questions, by our forecast of Yes. Each bin holds forecasts from its lower edge up to, not including, its upper edge; the last one includes 100%.
 
@@ -32,7 +32,7 @@ Yes/no questions, by our forecast of Yes. Each bin holds forecasts from its lowe
 | 0% to 10% | 0 | n/a | n/a |
 | 10% to 20% | 5 | 15.8% | 20% |
 | 20% to 30% | 3 | 22.7% | 33.3% |
-| 30% to 40% | 2 | 32.5% | 0% |
+| 30% to 40% | 3 | 33.3% | 33.3% |
 | 40% to 50% | 4 | 42.2% | 25% |
 | 50% to 60% | 4 | 57.2% | 50% |
 | 60% to 70% | 1 | 67% | 0% |
@@ -44,15 +44,29 @@ By question type:
 
 | Type | Count | Mean Brier | Mean log score | Mean above uniform |
 | --- | --- | --- | --- | --- |
-| Yes/no | 25 | 0.169 | -0.512 | 0.181 |
-| Multiple choice | 10 | n/a | -1.090 | 0.438 |
+| Yes/no | 26 | 0.178 | -0.533 | 0.160 |
+| Multiple choice | 11 | n/a | -1.124 | 0.411 |
 | Numeric | 24 | n/a | -5.017 | 0.184 |
-| Discrete | 16 | n/a | -3.574 | 0.354 |
+| Discrete | 17 | n/a | -3.701 | 0.339 |
 | Date | 0 | n/a | n/a | n/a |
 
 ## Mornings
 
 Newest first.
+
+### 4 December 2026
+
+3 newly resolved questions.
+
+| Question | Type | Outcome | Our forecast | Brier | Log score | Above uniform | Metaculus baseline | Metaculus peer |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| [Question 46882](https://www.metaculus.com/questions/46622/) | Multiple choice | option 4 of 5 | 23% on the outcome | n/a | -1.470 | 0.140 | 7.2 | 21.1 |
+| [Question 46883](https://www.metaculus.com/questions/46623/) | Discrete | 2.47 | 0.326% in the outcome's bin | n/a | -5.726 | 0.086 | 4.3 | 13.0 |
+| [Question 47010](https://www.metaculus.com/questions/46753/) | Yes/no | Yes | 35% Yes | 0.423 | -1.050 | -0.357 | -48.4 | -31.6 |
+
+Worst misses:
+
+1. [Question 47010](https://www.metaculus.com/questions/46753/): 35% Yes, outcome Yes, log score -1.050. Cause: It over-weighted sparse public updates and broader restart delays, underestimating how quickly fuel loading could resume and finish after the assembly was recovered.
 
 ### 3 December 2026
 
