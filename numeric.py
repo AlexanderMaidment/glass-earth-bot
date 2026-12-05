@@ -559,6 +559,159 @@ def range_check(cdf: Sequence[float]) -> str | None:
     return None
 
 
+############################ ONE MEMBER'S ANSWER (P2) ############################
+#
+# Plan 1.7 as steps the bot can await between: member_problem (the checks),
+# reask_text (what to show the model, once), settle_member (keep or drop),
+# pooled_submission (the members together, then the floors). Nothing here calls
+# a model. A problem's message holds the member's own numbers: it is for the
+# re-ask only and must never reach the public run log or an alert. A problem's
+# kind (invalid, units, range) is safe to log.
+
+PROBLEM_KINDS = ("invalid", "units", "range")
+
+
+def answer_format(bounds: Bounds) -> str:
+    """The lines a member's answer must end with: its unit, eleven percentiles, the probability beyond each open bound."""
+    lines = ["Unit: (the unit your numbers are in, as the question states it)"]
+    lines += [f"Percentile {p}: XX" for p in PERCENTILES]
+    if bounds.open_lower:
+        lines.append(f"Probability below {bounds.lower:g}: XX%")
+    if bounds.open_upper:
+        lines.append(f"Probability above {bounds.upper:g}: XX%")
+    return "\n".join(lines)
+
+
+def with_tails(
+    stated: Mapping[float, float], bounds: Bounds, *, below: float | None = None, above: float | None = None
+) -> dict[float, float]:
+    """
+    The stated percentiles plus the stated probability beyond each open bound, as two more points: "3% below the
+    lower bound" is the 3rd percentile at the lower bound. A percentile already stated at that level is kept. A tail
+    that contradicts the percentiles makes the answer invalid (check_stated), which is one re-ask.
+    """
+    out = {float(p): float(v) for p, v in stated.items()}
+    if below is not None and bounds.open_lower and 0.0 < below < 1.0:
+        out.setdefault(100.0 * below, float(bounds.lower))
+    if above is not None and bounds.open_upper and 0.0 < above < 1.0:
+        out.setdefault(100.0 * (1.0 - above), float(bounds.upper))
+    return out
+
+
+def units_slip(median: float, bounds: Bounds, latest: float | None = None) -> str | None:
+    """
+    The part of units_check that is a slip of units and nothing else: the median is 1,000 times the latest value or
+    more (or a thousandth of it or less), or it lies beyond the question's range by that factor. A median a little
+    beyond an open bound is not a slip: the answer can lie there, and range_check asks about it once.
+    """
+    if isinstance(median, bool) or not isinstance(median, (int, float)) or not math.isfinite(median):
+        return "the median is not a number"
+    if latest is not None and math.isfinite(latest) and latest != 0 and median != 0:
+        ratio = abs(median / latest)
+        if ratio >= UNITS_FACTOR or ratio <= 1 / UNITS_FACTOR:
+            return f"the median {median:g} is {ratio:g} times the latest value, {latest:g}"
+    largest = max(abs(bounds.lower), abs(bounds.upper))
+    if abs(median) >= UNITS_FACTOR * largest:
+        return f"the median {median:g} is {abs(median) / largest:g} times the largest value in the question's range"
+    if bounds.lower > 0 and 0 < median <= bounds.lower / UNITS_FACTOR:
+        return f"the median {median:g} is under a thousandth of the question's lower bound, {bounds.lower:g}"
+    return None
+
+
+def _median_of(stated: Mapping[float, float]) -> float:
+    pairs = sorted((float(p), float(v)) for p, v in stated.items())
+    return _interpolate([p for p, _ in pairs], [v for _, v in pairs], 50.0)
+
+
+def member_problem(stated: Mapping[float, float], grid: Grid, latest: float | None = None) -> tuple[str, str] | None:
+    """
+    None when a member's stated percentiles pass the checks; otherwise (kind, message). invalid: they cannot be made
+    a distribution. units: a slip of units. range: half or more of the forecast lies beyond one bound.
+    """
+    try:
+        check_stated(stated)
+    except DistributionError as error:
+        return ("invalid", str(error))
+    # Units before the distribution: numbers a million times too large also fail to make one, and the re-ask should
+    # name the real mismatch.
+    slip = units_slip(_median_of(stated), grid.bounds, latest)
+    if slip:
+        return ("units", slip)
+    try:
+        cdf = cdf_from_percentiles(stated, grid)
+    except DistributionError as error:
+        return ("invalid", str(error))
+    beyond = range_check(cdf)
+    if beyond:
+        return ("range", beyond)
+    return None
+
+
+def reask_text(problem: tuple[str, str], bounds: Bounds, latest: float | None = None, unit: str | None = None) -> str:
+    """What to show the model in its one re-ask: the mismatch, the range and the latest value."""
+    def side(is_open: bool) -> str:
+        return "open: the answer can lie beyond it" if is_open else "closed: the answer cannot lie beyond it"
+
+    lines = [
+        f"There is a problem with your answer: {problem[1]}.",
+        f"The question's range is {bounds.lower:g} ({side(bounds.open_lower)}) to {bounds.upper:g} "
+        f"({side(bounds.open_upper)})" + (f", in {unit}." if unit else "."),
+    ]
+    if latest is not None and math.isfinite(latest):
+        lines.append(f"The latest value is {latest:g}.")
+    lines.append(
+        "Check the unit and the scale, then give your answer again in the same format. "
+        "If you still hold your first answer after checking, repeat it."
+    )
+    return "\n".join(lines)
+
+
+@dataclass(frozen=True)
+class Member:
+    """One forecaster's numeric answer after the checks. cdf is None when the member is dropped."""
+
+    cdf: list[float] | None
+    asked_again: bool
+    kind: str | None  # the problem that led to a re-ask or a drop (PROBLEM_KINDS); safe to log
+
+    @property
+    def dropped(self) -> bool:
+        return self.cdf is None
+
+
+def settle_member(
+    first: Mapping[float, float],
+    second: Mapping[float, float] | None,
+    grid: Grid,
+    latest: float | None = None,
+) -> Member:
+    """
+    Keep or drop a member. first: its percentiles. second: its percentiles after the one re-ask, or None if it was
+    not asked again or gave nothing. A member with no problem stands. After a re-ask, percentiles that still cannot
+    be made a distribution, or still show a slip of units, drop the member. A forecast that is still mostly beyond
+    an open bound stands: it was asked once, and it can be right.
+    """
+    problem = member_problem(first, grid, latest)
+    if problem is None:
+        return Member(cdf_from_percentiles(first, grid), False, None)
+    if second is None:
+        if problem[0] == "range":
+            return Member(cdf_from_percentiles(first, grid), False, "range")
+        return Member(None, False, problem[0])
+    again = member_problem(second, grid, latest)
+    if again is None or again[0] == "range":
+        return Member(cdf_from_percentiles(second, grid), True, problem[0])
+    return Member(None, True, again[0])
+
+
+def pooled_submission(members: Sequence[Member], grid: Grid) -> list[float]:
+    """The members that stand, mixed point by point, then the floors and the site's limits (to_submission_p2)."""
+    standing = [m.cdf for m in members if m.cdf is not None]
+    if not standing:
+        raise DistributionError("Every member was dropped")
+    return to_submission_p2(mixture(standing), grid)
+
+
 def outcome_cell(location: float, points: int) -> int:
     """Metaculus's cell for an outcome: 0 below the range, 1 to n - 1 inside (a cell holds its upper edge), n above."""
     inner = points - 1

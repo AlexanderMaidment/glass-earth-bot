@@ -302,5 +302,130 @@ class ChecksBeforeAReAskTests(unittest.TestCase):
         self.assertEqual(range_check([]), "the forecast is empty")
 
 
+FINE = {1: 10, 5: 20, 10: 25, 20: 32, 35: 40, 50: 47, 65: 54, 80: 62, 90: 70, 95: 78, 99: 90}
+MOSTLY_ABOVE = {1: 80, 5: 90, 10: 95, 20: 100, 35: 105, 50: 110, 65: 115, 80: 120, 90: 130, 95: 140, 99: 160}
+WRONG_UNITS = {p: v * 1_000_000 for p, v in FINE.items()}
+
+
+class OneMemberTests(unittest.TestCase):
+    """Plan 1.7's checks on one member, the one re-ask, and the pooled forecast. Synthetic numbers only."""
+
+    def test_the_answer_format_asks_for_eleven_percentiles_and_each_open_tail(self):
+        text = numeric.answer_format(GRIDS["half"].bounds)
+        for p in PERCENTILES:
+            self.assertIn(f"Percentile {p}: XX", text)
+        self.assertEqual(text.count("Percentile "), 11)
+        self.assertIn("Unit: ", text)
+        self.assertIn("Probability above 100: XX%", text)
+        self.assertNotIn("Probability below", text)
+        both = numeric.answer_format(GRIDS["open"].bounds)
+        self.assertIn("Probability below 0: XX%", both)
+
+    def test_a_units_slip_is_a_factor_of_a_thousand_and_not_a_median_just_past_an_open_bound(self):
+        bounds = GRIDS["open"].bounds
+        self.assertIsNone(numeric.units_slip(47.0, bounds))
+        self.assertIsNone(numeric.units_slip(110.0, bounds))  # beyond the open bound: range_check's matter
+        self.assertIn("largest value in the question's range", numeric.units_slip(47_000_000.0, bounds))
+        self.assertIn("times the latest value", numeric.units_slip(47.0, bounds, latest=0.045))
+        self.assertIsNone(numeric.units_slip(47.0, bounds, latest=45.0))
+        high = Bounds(100, 500, True, True)
+        self.assertIn("under a thousandth", numeric.units_slip(0.0003, high))
+        self.assertEqual(numeric.units_slip(float("inf"), bounds), "the median is not a number")
+
+    def test_member_problem_names_the_kind(self):
+        grid = GRIDS["open"]
+        self.assertIsNone(numeric.member_problem(FINE, grid))
+        self.assertIsNone(numeric.member_problem(FINE, grid, latest=45.0))
+        self.assertEqual(numeric.member_problem(WRONG_UNITS, grid)[0], "units")
+        self.assertEqual(numeric.member_problem(FINE, grid, latest=0.045)[0], "units")
+        kind, message = numeric.member_problem(MOSTLY_ABOVE, grid)
+        self.assertEqual(kind, "range")
+        self.assertIn("of the forecast lies above the upper bound", message)
+        # The same numbers on a closed range cannot be a distribution at all.
+        self.assertEqual(numeric.member_problem(MOSTLY_ABOVE, GRIDS["closed"])[0], "invalid")
+        self.assertEqual(numeric.member_problem({}, grid)[0], "invalid")
+        self.assertEqual(numeric.member_problem({10: 5, 50: 4, 90: 3, 20: 6, 80: 2}, grid)[0], "invalid")
+
+    def test_the_re_ask_shows_the_mismatch_the_range_and_the_latest_value(self):
+        grid = GRIDS["half"]
+        problem = numeric.member_problem(WRONG_UNITS, grid, latest=45.0)
+        text = numeric.reask_text(problem, grid.bounds, latest=45.0, unit="US$ billion")
+        self.assertIn(problem[1], text)
+        self.assertIn("0 (closed: the answer cannot lie beyond it) to 100 (open: the answer can lie beyond it)", text)
+        self.assertIn("in US$ billion.", text)
+        self.assertIn("The latest value is 45.", text)
+        self.assertNotIn("latest value is", numeric.reask_text(problem, grid.bounds))
+
+    def test_a_member_with_no_problem_stands_without_a_re_ask(self):
+        member = numeric.settle_member(FINE, None, GRIDS["open"])
+        self.assertEqual((member.dropped, member.asked_again, member.kind), (False, False, None))
+        self.assertEqual(member.cdf, cdf_from_percentiles(FINE, GRIDS["open"]))
+
+    def test_a_units_slip_fixed_on_the_re_ask_stands_and_one_repeated_is_dropped(self):
+        grid = GRIDS["open"]
+        fixed = numeric.settle_member(WRONG_UNITS, FINE, grid)
+        self.assertEqual((fixed.dropped, fixed.asked_again, fixed.kind), (False, True, "units"))
+        self.assertEqual(fixed.cdf, cdf_from_percentiles(FINE, grid))
+        repeated = numeric.settle_member(WRONG_UNITS, WRONG_UNITS, grid)
+        self.assertEqual((repeated.dropped, repeated.asked_again, repeated.kind), (True, True, "units"))
+        unanswered = numeric.settle_member(WRONG_UNITS, None, grid)
+        self.assertEqual((unanswered.dropped, unanswered.asked_again, unanswered.kind), (True, False, "units"))
+        garbled = numeric.settle_member(WRONG_UNITS, {50: 3.0}, grid)
+        self.assertEqual((garbled.dropped, garbled.kind), (True, "invalid"))
+
+    def test_a_forecast_still_beyond_an_open_bound_after_the_re_ask_stands(self):
+        grid = GRIDS["open"]
+        held = numeric.settle_member(MOSTLY_ABOVE, MOSTLY_ABOVE, grid)
+        self.assertEqual((held.dropped, held.asked_again, held.kind), (False, True, "range"))
+        self.assertEqual(held.cdf, cdf_from_percentiles(MOSTLY_ABOVE, grid))
+        moved = numeric.settle_member(MOSTLY_ABOVE, FINE, grid)
+        self.assertEqual(moved.cdf, cdf_from_percentiles(FINE, grid))
+        not_asked = numeric.settle_member(MOSTLY_ABOVE, None, grid)
+        self.assertEqual((not_asked.dropped, not_asked.asked_again, not_asked.kind), (False, False, "range"))
+        # A range problem answered with a units slip is dropped.
+        worse = numeric.settle_member(MOSTLY_ABOVE, WRONG_UNITS, grid)
+        self.assertEqual((worse.dropped, worse.kind), (True, "units"))
+
+    def test_the_kind_is_all_that_a_log_may_show(self):
+        for first, second in ((WRONG_UNITS, WRONG_UNITS), (MOSTLY_ABOVE, MOSTLY_ABOVE), (WRONG_UNITS, None)):
+            member = numeric.settle_member(first, second, GRIDS["open"])
+            self.assertIn(member.kind, numeric.PROBLEM_KINDS)
+            self.assertFalse(any(ch.isdigit() for ch in member.kind))
+
+    def test_a_stated_tail_is_one_more_point_and_a_contradiction_is_invalid(self):
+        grid = GRIDS["open"]
+        stated = numeric.with_tails(FINE, grid.bounds, below=0.005, above=0.004)
+        self.assertEqual(len(stated), 13)
+        cdf = cdf_from_percentiles(stated, grid)
+        self.assertAlmostEqual(cdf[0], 0.005, places=6)
+        self.assertAlmostEqual(cdf[-1], 0.996, places=6)
+        # 3% above the upper bound cannot go with a 99th percentile inside the range.
+        clash = numeric.with_tails(FINE, grid.bounds, above=0.03)
+        self.assertEqual(numeric.member_problem(clash, grid)[0], "invalid")
+        # A tail on a closed bound, or of nothing, adds no point.
+        self.assertEqual(len(numeric.with_tails(FINE, GRIDS["closed"].bounds, below=0.1, above=0.1)), 11)
+        self.assertEqual(len(numeric.with_tails(FINE, grid.bounds, below=0.0, above=None)), 11)
+
+    def test_the_pooled_forecast_leaves_out_dropped_members_and_meets_the_site_limits(self):
+        for name in ("open", "half", "closed"):
+            grid = GRIDS[name]
+            shifted = {p: v + 6 for p, v in FINE.items()}
+            members = [
+                numeric.settle_member(FINE, None, grid),
+                numeric.settle_member(shifted, None, grid),
+                numeric.settle_member(WRONG_UNITS, WRONG_UNITS, grid),
+            ]
+            self.assertEqual([m.dropped for m in members], [False, False, True])
+            cdf = numeric.pooled_submission(members, grid)
+            check_site_limits(cdf, grid.bounds)
+            self.assertEqual(cdf, to_submission_p2(mixture([members[0].cdf, members[1].cdf]), grid))
+            if grid.bounds.open_lower:
+                self.assertGreaterEqual(cdf[0], numeric.TAIL_FLOOR - 1e-9)
+            if grid.bounds.open_upper:
+                self.assertGreaterEqual(1 - cdf[-1], numeric.TAIL_FLOOR - 1e-9)
+        with self.assertRaises(DistributionError):
+            numeric.pooled_submission([numeric.settle_member(WRONG_UNITS, None, GRIDS["open"])], GRIDS["open"])
+
+
 if __name__ == "__main__":
     unittest.main()
