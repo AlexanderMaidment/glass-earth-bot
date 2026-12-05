@@ -228,6 +228,38 @@ class FailedCommentTests(RunCase):
         self.run_main()
         self.assertEqual(sorted(self.comment_posts()), [7001, 7002, 7003])
 
+    def test_one_comment_the_site_refuses_does_not_hold_up_the_ones_behind_it(self):
+        book = PendingComments(PENDING)
+        book.add(post_id=7001, question_id=70001, text="SYNTHETIC first comment", key=FAKE_LEDGER_KEY)
+        book.add(post_id=7002, question_id=70002, text="SYNTHETIC second comment", key=FAKE_LEDGER_KEY)
+        # The site says no to the first (a 403): quick, and about that comment only.
+        self.metaculus.refuse_comments_on = {7001}
+        self.open_questions(0)
+        self.run_main()
+        self.assertEqual(self.comment_posts(), [7002])
+        self.assertEqual([w["post_id"] for w in PendingComments(PENDING).waiting()], [7001])
+        self.assertIn("still waiting: the post failed again", self.alerts("comment_missing")[-1]["detail"])
+
+    def test_only_a_plain_refusal_lets_the_waiting_queue_go_on(self):
+        def http_error(status):
+            response = mock.Mock()
+            response.status_code = status
+            error = RuntimeError("SYNTHETIC")
+            error.response = response
+            return error
+
+        for status, expected in ((400, True), (403, True), (404, True), (429, False), (500, False), (503, False)):
+            with self.subTest(status=status):
+                self.assertEqual(main._refused_outright(http_error(status)), expected)
+        # No response at all (a timeout, no connection): it may be the site.
+        self.assertFalse(main._refused_outright(TimeoutError("SYNTHETIC")))
+        # A wrapper is read through to what caused it.
+        wrapped = RuntimeError("SYNTHETIC wrapper")
+        wrapped.__cause__ = http_error(404)
+        self.assertTrue(main._refused_outright(wrapped))
+        wrapped.__cause__ = http_error(503)
+        self.assertFalse(main._refused_outright(wrapped))
+
     def test_a_waiting_comment_that_fails_again_keeps_waiting_and_fails_the_run_once_a_day(self):
         self.metaculus.refuse_comments_on = {7001}
         self.run_main()

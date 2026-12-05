@@ -9,6 +9,7 @@ nothing reaches the network.
 import contextlib
 import io
 import re
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -133,6 +134,25 @@ class RunBudgetInARunTests(OfflineTestCase):
         self.assertIsNone(stop)
         self.assertEqual(len(self.metaculus.forecasts()), 5)
         self.assertNotIn("Questions left for the next run", console)
+
+    def test_a_question_left_behind_that_closes_soon_is_an_error_alert_with_the_question(self):
+        # All five close in half an hour: the three the budget leaves may be
+        # closed before the next run reaches them, and each must say so.
+        soon = (datetime.now(timezone.utc) + timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        for post in self.metaculus.posts_page["results"]:
+            post["question"]["scheduled_close_time"] = soon
+        console, stop = self.run_main(checks_inside_budget=2)
+        self.assertEqual(len(self.metaculus.forecasts()), 2)
+        forecast = {f["question"] for f in self.metaculus.forecasts()}
+        alerts = self.read_jsonl("forecasts/alerts.jsonl")
+        closing = [a for a in alerts if a["kind"] == "left_closing_soon"]
+        self.assertEqual({a["question_id"] for a in closing}, {70001, 70002, 70003, 70004, 70005} - forecast)
+        self.assertEqual({a["level"] for a in closing}, {"error"})
+        self.assertIn("scheduled to close within 45 minutes", closing[0]["detail"])
+        self.assertIn("left_for_next_run", {a["kind"] for a in alerts})
+        # An error alert fails the run on purpose, after the forecasts are in.
+        self.assertIsNotNone(stop)
+        self.assertIn("::error title=Question left for the next run closes soon::", console)
 
     def test_a_budget_the_bot_cannot_use_stops_the_run_before_it_spends(self):
         self.set_env(GLASS_EARTH_RUN_BUDGET_MINUTES="soon")

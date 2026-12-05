@@ -405,6 +405,10 @@ def soonest_to_close_first(
 # Degrade before skip is for a question a skip would lose. After the daily cap
 # resets (00:00 UTC) the runs need time to reach a question that waited.
 DEGRADE_MARGIN_AFTER_RESET = timedelta(hours=2)
+# How soon the next run reaches a question this run's budget left behind, in
+# the usual case: up to 20 minutes to its start, then the question's place in
+# its queue. One that closes sooner gets an error alert of its own.
+NEXT_RUN_REACH = timedelta(minutes=45)
 
 
 def _closes_before_the_cap_resets(question: MetaculusQuestion, now: datetime) -> bool:
@@ -420,6 +424,22 @@ def _closes_before_the_cap_resets(question: MetaculusQuestion, now: datetime) ->
     now = now.astimezone(timezone.utc)
     reset = datetime(now.year, now.month, now.day, tzinfo=timezone.utc) + timedelta(days=1)
     return closes <= reset + DEGRADE_MARGIN_AFTER_RESET
+
+
+def _refused_outright(error: BaseException) -> bool:
+    """
+    Whether the site answered and said no to this one request: an HTTP status
+    from 400 to 499 other than 429. Anything else (a timeout, no connection,
+    429, a 5xx, an error with no response) may be the site itself.
+    """
+    steps = 0
+    current: BaseException | None = error
+    while current is not None and steps < 10:
+        status = getattr(getattr(current, "response", None), "status_code", None)
+        if isinstance(status, int) and not isinstance(status, bool):
+            return 400 <= status < 500 and status != 429
+        current, steps = current.__cause__, steps + 1
+    return False
 
 
 def _closed_since(question: MetaculusQuestion, started: datetime, now: datetime) -> bool:
@@ -1405,6 +1425,17 @@ class GlassEarthBot(ForecastBot):
                     left_for_next_run += 1
                     skip_counts["run time"] += 1
                     note(self._outcome_line(question, skipped("run time")))
+                    closes = _close_time_utc(question)
+                    if closes is not None and started < closes <= datetime.now(timezone.utc) + NEXT_RUN_REACH:
+                        # The next run may come too late for this one, so it
+                        # gets an error alert of its own, with the question,
+                        # on top of the run's one warning.
+                        self._alert(
+                            "left_closing_soon",
+                            question,
+                            "left for the next run by the run budget, and it is scheduled to close within "
+                            f"{int(NEXT_RUN_REACH.total_seconds() // 60)} minutes",
+                        )
                     continue
                 if _closed_since(question, started, datetime.now(timezone.utc)):
                     # Nothing can be published on it now, so nothing is spent.
@@ -1804,8 +1835,12 @@ class GlassEarthBot(ForecastBot):
             try:
                 client.post_comment_now(post_id, text)
             except Exception as error:
-                # One failure is enough for this run: each can take minutes.
-                blocked = True
+                # A timeout, an outage or a rate limit is enough for this
+                # run: each can take minutes. A plain refusal of this one
+                # comment is quick and says nothing about the next, so the
+                # comments behind it are still tried.
+                if not _refused_outright(error):
+                    blocked = True
                 self._alert_post(
                     "comment_missing",
                     post_id,
