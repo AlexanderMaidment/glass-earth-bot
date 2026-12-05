@@ -124,6 +124,10 @@ jobs:
           # error-level alert ends the run with a failing exit code, so that
           # GitHub emails the owner, unless this is false (default: on).
           GLASS_EARTH_ALERTS: ${{ vars.GLASS_EARTH_ALERTS }}
+          # The forecaster that takes over when the question's own model gives
+          # no usable forecast after its tries (routing.py). Unset: the
+          # default, openai/gpt-6.1-terra. "off" switches it off.
+          GLASS_EARTH_FALLBACK_FORECASTER: ${{ vars.GLASS_EARTH_FALLBACK_FORECASTER }}
           # Minutes a run keeps starting questions (default 30); keep it well
           # under this step's timeout-minutes.
           GLASS_EARTH_RUN_BUDGET_MINUTES: ${{ vars.GLASS_EARTH_RUN_BUDGET_MINUTES }}

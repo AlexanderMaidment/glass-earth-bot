@@ -35,7 +35,7 @@ from decimal import Decimal
 from typing import Literal
 
 from season import Season, season_from_env
-from spend import ZERO, money_display
+from spend import MODEL_PRICES, ZERO, is_web_search_model, money_display, price_key
 
 DEFAULT_FORECASTER = "openrouter/anthropic/claude-opus-5.5"
 HIGH_VALUE_FORECASTER = "openrouter/anthropic/claude-fable-5.1"
@@ -52,8 +52,51 @@ HIGH_VALUE_MODEL_ENV = "GLASS_EARTH_HIGH_VALUE_MODEL"
 DEFAULT_HIGH_VALUE_MODEL = False
 
 
+# The forecaster that takes over when the question's own model gives no
+# usable forecast after its tries: another lab's model, so an outage or a
+# refusal at one lab does not leave the question without a forecast. "off"
+# switches it off. Any other value must be an OpenRouter model whose price is
+# recorded in spend.MODEL_PRICES, so that its calls can be metered.
+FALLBACK_FORECASTER_ENV = "GLASS_EARTH_FALLBACK_FORECASTER"
+DEFAULT_FALLBACK_FORECASTER = "openrouter/openai/gpt-6.1-terra"
+
+
 class SettingError(ValueError):
     """A setting has a value the bot cannot use, so the run stops."""
+
+
+def check_fallback_forecaster(model: str | None) -> str | None:
+    """A fallback forecaster the bot can meter, or None for no fallback."""
+    if model is None:
+        return None
+    if not isinstance(model, str) or not model.startswith("openrouter/") or is_web_search_model(model):
+        raise SettingError(
+            f"The fallback forecaster must be an OpenRouter model such as {DEFAULT_FALLBACK_FORECASTER}, not {model!r}"
+        )
+    if price_key(model) not in MODEL_PRICES:
+        raise SettingError(
+            f"The fallback forecaster {model!r} has no price recorded in spend.MODEL_PRICES, "
+            f"so its calls could not be metered. Priced models: {', '.join(sorted(MODEL_PRICES))}."
+        )
+    if model in (DEFAULT_FORECASTER, HIGH_VALUE_FORECASTER):
+        raise SettingError(f"The fallback forecaster must differ from the main forecasters, but it is {model!r}")
+    return model
+
+
+def fallback_forecaster_from_env(override: str | None = None) -> str | None:
+    """The fallback forecaster from the environment, the default, or None when it is "off"."""
+    raw = override if override is not None else os.getenv(FALLBACK_FORECASTER_ENV)
+    if raw is None or raw.strip() == "":
+        return DEFAULT_FALLBACK_FORECASTER
+    text = raw.strip()
+    if text.lower() == "off":
+        return None
+    try:
+        return check_fallback_forecaster(text)
+    except SettingError as error:
+        raise SettingError(
+            f"{FALLBACK_FORECASTER_ENV}: {error}. Leave it unset for the default, or set it to off."
+        ) from None
 
 
 def check_ensemble_size(size: object) -> int:

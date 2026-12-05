@@ -88,6 +88,9 @@ from reforecast import forecast_due, latest, policy_for
 from routing import (
     DEFAULT_FORECASTER,
     ENSEMBLE_SIZE_ENV,
+    FALLBACK_FORECASTER_ENV,
+    check_fallback_forecaster,
+    fallback_forecaster_from_env,
     HIGH_VALUE_FORECASTER,
     HIGH_VALUE_MODEL_ENV,
     Route,
@@ -202,6 +205,8 @@ _MODEL_MARKER = "Model: "
 # times with its model, on the same research, inside the same attempt at the
 # question. The cap is never retried past: SpendCapReached ends the question.
 MAIN_FORECAST_ATTEMPTS = 2
+# GlassEarthBot's default for its fallback forecaster: read the setting.
+FALLBACK_FROM_ENV = "from the environment"
 # Whether the forecast being made is the last one this question will get. Only
 # then may a multiple choice forecast that cannot be read fall back to every
 # option equal; before that it fails, so the next try can do better.
@@ -271,6 +276,17 @@ def setup_text(ensemble_size: int, high_value_model: bool) -> str:
         f"Setup: {forecasts} per question from {_model_label(DEFAULT_FORECASTER)} "
         f"({ENSEMBLE_SIZE_ENV}); {_model_label(HIGH_VALUE_FORECASTER)} for high-value "
         f"questions is {fable} ({HIGH_VALUE_MODEL_ENV})."
+    )
+
+
+def fallback_text(fallback_forecaster: str | None) -> str:
+    """The retries and the fallback forecaster in one line, for the run log."""
+    tries = f"Each forecast gets {MAIN_FORECAST_ATTEMPTS} tries on its research"
+    if fallback_forecaster is None:
+        return f"Fallback forecaster: off ({FALLBACK_FORECASTER_ENV}). {tries}."
+    return (
+        f"Fallback forecaster: {_model_label(fallback_forecaster)} ({FALLBACK_FORECASTER_ENV}). "
+        f"{tries}, then one from the fallback."
     )
 
 
@@ -518,8 +534,19 @@ class GlassEarthBot(ForecastBot):
         ledger_key: bytes | None = None,
         alerts: AlertBook | None = None,
         run_budget: RunBudget | None = None,
+        fallback_forecaster: str | None = FALLBACK_FROM_ENV,
         **kwargs: Any,
     ) -> None:
+        # The forecaster that takes over when the question's own model gives
+        # no usable forecast (routing.py). Unless given, from the
+        # environment; None means no fallback.
+        self.fallback_forecaster = (
+            fallback_forecaster_from_env()
+            if fallback_forecaster == FALLBACK_FROM_ENV
+            else check_fallback_forecaster(fallback_forecaster)
+        )
+        # Per question: how many of its forecasts came from the fallback.
+        self._fallback_forecasts: dict[int, int] = {}
         # How long this run may keep starting questions (run_budget.py). None
         # means no limit, which is what a bot built outside run() gets.
         self.run_budget = run_budget
@@ -585,6 +612,19 @@ class GlassEarthBot(ForecastBot):
             )
         self.meter = spend_meter
         kwargs["llms"] = self._metered_llms(spend_meter)
+        # Metered like every other model, so its calls count against the cap.
+        self._fallback_llm: MeteredLlm | None = (
+            MeteredLlm(
+                self.fallback_forecaster,
+                purpose="forecaster_fallback",
+                meter=spend_meter,
+                max_tokens=FORECASTER_MAX_TOKENS,
+                timeout=300,
+                allowed_tries=2,
+            )
+            if self.fallback_forecaster is not None
+            else None
+        )
         super().__init__(**kwargs)
         unmetered = [
             purpose for purpose, llm in self._llms.items() if not isinstance(llm, MeteredLlm)
@@ -755,11 +795,27 @@ class GlassEarthBot(ForecastBot):
         raise AssertionError("unreachable: the last step returns or raises")
 
     def _forecast_steps(self) -> list[tuple[GeneralLlm | None, str]]:
-        """The tries one forecast gets, in order, as (model override or None for the route's model, kind)."""
-        return [(None, "main")] * MAIN_FORECAST_ATTEMPTS
+        """
+        The tries one forecast gets, in order, as (model override or None for
+        the route's model, kind): the route's model MAIN_FORECAST_ATTEMPTS
+        times, then the fallback forecaster once, when there is one.
+        """
+        steps: list[tuple[GeneralLlm | None, str]] = [(None, "main")] * MAIN_FORECAST_ATTEMPTS
+        if self._fallback_llm is not None:
+            steps.append((self._fallback_llm, "fallback"))
+        return steps
 
     def _note_fallback(self, question: MetaculusQuestion, label: str) -> None:
-        raise NotImplementedError("no fallback forecaster is configured")
+        """A forecast of this question came from the fallback forecaster: count it and say so."""
+        self._fallback_forecasts[question.id_of_question] = (
+            self._fallback_forecasts.get(question.id_of_question, 0) + 1
+        )
+        self._alert(
+            "fallback_forecaster",
+            question,
+            f"{_model_label(self._forecaster_llm().model)} gave no usable forecast in "
+            f"{MAIN_FORECAST_ATTEMPTS} tries; forecast by {label}",
+        )
 
     def _ensemble_llm(self) -> GeneralLlm:
         override = _forecaster_override.get()
@@ -860,9 +916,15 @@ class GlassEarthBot(ForecastBot):
             numeric_guardrail = _numeric_guardrail_text(
                 question.open_lower_bound, question.open_upper_bound
             )
+        # A forecast the fallback forecaster made is named as such: the
+        # comment and the ledger never credit a model with another's forecast.
+        from_fallback = self._fallback_forecasts.get(question.id_of_question, 0)
+        fallback = _model_label(self.fallback_forecaster or "")
         if self.ensemble_size == 1:
             # One forecast: say so, rather than "the median of 1".
             source = f"1 forecast from {model}"
+            if from_fallback:
+                source = f"1 forecast from {fallback}, the fallback forecaster ({model} gave no usable forecast)"
             if isinstance(question, BinaryQuestion):
                 return f"{source}, {binary_guardrail}."
             if isinstance(question, MultipleChoiceQuestion):
@@ -874,6 +936,8 @@ class GlassEarthBot(ForecastBot):
                 f"each yes/no part {binary_guardrail}."
             )
         source = f"{self.ensemble_size} independent forecasts from {model}"
+        if from_fallback:
+            source += f" ({from_fallback} of them from the fallback forecaster {fallback})"
         if isinstance(question, BinaryQuestion):
             return f"the median of {source}, each {binary_guardrail}."
         if isinstance(question, MultipleChoiceQuestion):
@@ -1289,6 +1353,7 @@ class GlassEarthBot(ForecastBot):
         finally:
             for question_id in _question_ids_submitted_for(question):
                 self._ledger_contexts.pop(question_id, None)
+            self._fallback_forecasts.pop(question.id_of_question, None)
 
     def _create_unified_explanation(
         self,
@@ -2213,6 +2278,7 @@ def run(
         ledger_key = ledger_key_from_env() if publish_to_metaculus else None
         alerts_on = alerts_enabled_from_env()
         run_budget_minutes = run_budget_minutes_from_env()
+        fallback_forecaster = fallback_forecaster_from_env()
     except ValueError as error:
         raise SystemExit(f"Stopped before forecasting: {error}") from error
 
@@ -2224,6 +2290,7 @@ def run(
     step_summary = os.getenv("GITHUB_STEP_SUMMARY")
     print_startup_banner(run_mode, will_publish=publish_to_metaculus, out=show)
     show(setup_text(ensemble_size, high_value_model))
+    show(fallback_text(fallback_forecaster))
     show(describe_season(season, pulse_on))
     # The run's clock starts here, so the budget covers every target.
     run_budget = RunBudget(run_budget_minutes)
@@ -2272,6 +2339,7 @@ def run(
         ledger_key=ledger_key,
         alerts=alert_book,
         run_budget=run_budget,
+        fallback_forecaster=fallback_forecaster,
         research_reports_per_question=1,
         use_research_summary_to_forecast=False,
         publish_reports_to_metaculus=publish_to_metaculus,

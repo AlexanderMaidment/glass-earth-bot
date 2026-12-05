@@ -56,6 +56,7 @@ ALLOWED_STARTS = (
     # The season settings (season.py): ids, slugs and a count.
     "Season: ",
     "Run budget: ",
+    "Fallback forecaster: ",
     "OpenRouter credit left on the bot's key: ",
     "::warning title=Low OpenRouter credit::",
     "Daily cap: ",

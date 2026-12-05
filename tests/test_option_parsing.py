@@ -27,8 +27,9 @@ from support import OfflineTestCase, SyntheticModels
 
 import main  # noqa: E402  (after support, which clears the environment)
 
-# How many tries one forecast gets before the bot gives up on it.
-TRIES = main.MAIN_FORECAST_ATTEMPTS
+# How many tries one forecast gets before the bot gives up on it: its own
+# model's, then one from the fallback forecaster.
+TRIES = main.MAIN_FORECAST_ATTEMPTS + 1
 
 COMMON = dict(
     background_info="SYNTHETIC background.",
