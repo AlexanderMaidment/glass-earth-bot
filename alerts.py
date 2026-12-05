@@ -1,0 +1,313 @@
+"""
+Alerts of glass-earth-bot: nothing the bot gives up on stays silent.
+
+Before this, a question skipped by the daily cap, a question that failed and a
+tournament that could not be listed left a line in the run's log and nothing
+else. From 3 November to 2 December 2026 the cap skipped 66 questions that
+way, and 45 of them never got a forecast (measured from forecasts/spend.jsonl).
+
+Every such event is now an alert, raised inside the run it happened in:
+- a GitHub Actions error or warning line the moment it happens (a live run
+  shows it in its console, see run_log.py);
+- a line in forecasts/alerts.jsonl, which the workflow commits with the
+  ledger even when the run fails;
+- a list on the run's summary page when the run ends;
+- and, for an error-level alert that is new today, a failing exit code after
+  all forecasting is done, so that GitHub emails the repository owner. The
+  same question and kind fail a run at most once per UTC day, so a question
+  the cap skips in every run of a day sends one email, not 72.
+
+GLASS_EARTH_ALERTS=false keeps the lines, the file and the summary and drops
+the failing exit code. Unset or true is the default. Any other value stops the
+run before it spends.
+
+The repository is public, so an alert never holds question text, model output
+or an error message: only the question's ID and address, the kind of event,
+and a detail the bot builds itself (an exception's type, an amount of money, a
+tournament's id, a model's name).
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+from sealed_ledger import append_json_line, public_url, read_json_lines
+from spend import github_run_url, utc_day
+
+logger = logging.getLogger(__name__)
+
+ALERTS_PATH = Path("forecasts/alerts.jsonl")
+LOCAL_ALERTS_PATH = Path("forecasts/dry_run/alerts.jsonl")
+ALERTS_VERSION = 1
+ALERTS_ENV = "GLASS_EARTH_ALERTS"
+# The start of the message a run ends with when it fails on purpose
+# (run_log.PUBLIC_EXIT_STARTS lets a quiet console show it).
+EXIT_START = "Alert:"
+# A detail longer than this is cut: details are short by construction.
+MAX_DETAIL_CHARS = 300
+
+# kind: (level, title). An error-level alert can end the run with a failing
+# exit code; a warning-level one never does.
+KINDS: dict[str, tuple[str, str]] = {
+    "skipped_daily_cap": ("error", "Question skipped by the daily cap"),
+    "closed_before_forecast": ("error", "Question closed before the bot reached it"),
+    "question_failed": ("error", "Question failed"),
+    "listing_failed": ("error", "Tournament could not be listed"),
+    "no_prize_value": ("warning", "Season questions have no prize value"),
+    "retry_used": ("warning", "Forecast needed a retry"),
+    "fallback_forecaster": ("warning", "Fallback forecaster used"),
+    "equal_options_fallback": ("error", "Every option given the same probability"),
+    "degraded": ("warning", "Question forecast on the cheaper path"),
+    "comment_missing": ("error", "Forecast stands without its comment"),
+    "comment_reposted": ("warning", "Missing comment posted again"),
+    "forecast_mismatch": ("error", "Metaculus holds a different forecast from the one sent"),
+    "read_back_unavailable": ("warning", "Read-back could not be done"),
+    "spend_line_unreadable": ("error", "Unreadable line in the spend record"),
+    "setting_ignored": ("warning", "A setting could not be used"),
+}
+
+_SAFE_DETAIL = re.compile(r"[^A-Za-z0-9 .,:;()$%/_=+\-']")
+
+
+class AlertSettingError(ValueError):
+    """GLASS_EARTH_ALERTS has a value the bot cannot use, so the run stops."""
+
+
+def alerts_enabled_from_env(override: str | None = None) -> bool:
+    """Whether a new error-level alert ends the run with a failing exit code (default: yes)."""
+    raw = override if override is not None else os.getenv(ALERTS_ENV)
+    # GitHub passes an unset repository variable as an empty string.
+    if raw is None or raw.strip() == "":
+        return True
+    text = raw.strip().lower()
+    if text == "true":
+        return True
+    if text == "false":
+        return False
+    raise AlertSettingError(
+        f"{ALERTS_ENV} must be true or false, but it is {raw!r}. Leave it unset to keep alerts on."
+    )
+
+
+def alerts_path(github_actions: bool | None = None, dry_run: bool = False) -> Path:
+    """The committed file for a live run on GitHub Actions; an ignored one for any other run."""
+    if github_actions is None:
+        github_actions = os.getenv("GITHUB_ACTIONS") == "true"
+    return ALERTS_PATH if github_actions and not dry_run else LOCAL_ALERTS_PATH
+
+
+def safe_detail(detail: Any) -> str | None:
+    """A detail as one short line of plain characters, or None."""
+    if detail is None:
+        return None
+    text = _SAFE_DETAIL.sub("?", " ".join(str(detail).split()))
+    return text[:MAX_DETAIL_CHARS] or None
+
+
+def _workflow_command_text(text: str) -> str:
+    # GitHub's escaping for the message of a workflow command (as in credit.py).
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+@dataclass(frozen=True)
+class Alert:
+    kind: str
+    level: str
+    title: str
+    question_id: int | None
+    url: str | None
+    detail: str | None
+    # No earlier alert of this kind for this question on this UTC day.
+    new_today: bool
+
+    def text(self) -> str:
+        where = f"Question {self.question_id}" if self.question_id is not None else "Run"
+        if self.url:
+            where += f" ({self.url})"
+        line = f"{where}: {self.title.lower()}"
+        return f"{line}: {self.detail}" if self.detail else line
+
+
+class AlertBook:
+    """The alerts of one run. add() says each one at once; finish() ends the run's account of them."""
+
+    def __init__(
+        self,
+        *,
+        path: Path | None = None,
+        run_mode: str = "unknown",
+        dry_run: bool = False,
+        github_actions: bool | None = None,
+        enabled: bool | None = None,
+        out: Callable[[str], None] | None = None,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        if github_actions is None:
+            github_actions = os.getenv("GITHUB_ACTIONS") == "true"
+        self.github_actions = github_actions
+        self.dry_run = dry_run
+        self.run_mode = run_mode
+        self.path = path if path is not None else alerts_path(github_actions, dry_run)
+        self.enabled = alerts_enabled_from_env() if enabled is None else enabled
+        self._out = out
+        self._clock = clock if clock is not None else (lambda: datetime.now(timezone.utc))
+        self.alerts: list[Alert] = []
+        self._seen_today: set[tuple[str, int | None, str | None]] | None = None
+
+    # ------------------------------------------------------------ reading
+
+    @staticmethod
+    def _key(kind: str, question_id: Any, detail: str | None) -> tuple[str, int | None, str | None]:
+        # A question's alert is keyed by its ID; a run-level one by its detail
+        # (which tournament, which file), so two different ones both count.
+        if isinstance(question_id, int) and not isinstance(question_id, bool):
+            return (kind, question_id, None)
+        return (kind, None, detail)
+
+    def _load_seen(self, day: str) -> set[tuple[str, int | None, str | None]]:
+        seen: set[tuple[str, int | None, str | None]] = set()
+        try:
+            lines = read_json_lines(self.path)
+        except (OSError, UnicodeDecodeError):  # an unreadable file must never stop a run
+            lines = []
+        for line in lines:
+            if line.get("utc_day") == day and isinstance(line.get("kind"), str):
+                seen.add(self._key(line["kind"], line.get("question_id"), line.get("detail")))
+        return seen
+
+    # ------------------------------------------------------------ adding
+
+    def add(
+        self,
+        kind: str,
+        *,
+        question_id: int | None = None,
+        post_id: int | None = None,
+        url: str | None = None,
+        detail: Any = None,
+    ) -> Alert:
+        """Raise one alert now. Never raises itself: an alert that cannot be written is logged."""
+        if kind not in KINDS:
+            raise ValueError(f"Not a kind of alert: {kind!r}")
+        level, title = KINDS[kind]
+        moment = self._clock()
+        day = utc_day(moment)
+        detail_text = safe_detail(detail)
+        if self._seen_today is None:
+            self._seen_today = self._load_seen(day)
+        key = self._key(kind, question_id, detail_text)
+        alert = Alert(
+            kind=kind,
+            level=level,
+            title=title,
+            question_id=question_id if isinstance(question_id, int) else None,
+            url=public_url(url, post_id),
+            detail=detail_text,
+            new_today=key not in self._seen_today,
+        )
+        self._seen_today.add(key)
+        self.alerts.append(alert)
+        logger.warning(f"Alert ({level}): {alert.text()}")
+        if self.github_actions:
+            self._say(f"::{level} title={title}::{_workflow_command_text(alert.text())}")
+        try:
+            append_json_line(
+                self.path,
+                {
+                    "alerts_version": ALERTS_VERSION,
+                    "recorded_at_utc": moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "utc_day": day,
+                    "kind": kind,
+                    "level": level,
+                    "question_id": alert.question_id,
+                    "post_id": post_id if isinstance(post_id, int) else None,
+                    "url": alert.url,
+                    "detail": alert.detail,
+                    "new_today": alert.new_today,
+                    "run_mode": self.run_mode,
+                    "dry_run": self.dry_run,
+                    "code_commit": os.getenv("GITHUB_SHA"),
+                    "run_url": github_run_url(),
+                },
+            )
+        except OSError as error:
+            logger.error(f"Could not record an alert in {self.path}: {type(error).__name__}")
+        return alert
+
+    def _say(self, text: str) -> None:
+        if self._out is not None:
+            self._out(text)
+            return
+        from run_log import show  # here, so that importing alerts never needs run_log first
+
+        show(text)
+
+    # ------------------------------------------------------------ the end of a run
+
+    def counts(self) -> dict[str, int]:
+        found: dict[str, int] = {}
+        for alert in self.alerts:
+            found[alert.kind] = found.get(alert.kind, 0) + 1
+        return found
+
+    def summary_line(self) -> str:
+        if not self.alerts:
+            return "Alerts: none."
+        parts = ", ".join(f"{count} {kind}" for kind, count in sorted(self.counts().items()))
+        return f"Alerts: {len(self.alerts)} ({parts})."
+
+    def finish(self, step_summary: str | None = None) -> str | None:
+        """
+        Called once, after all forecasting. Writes the run's alerts to the
+        summary page and returns the message to end the run with a failing
+        exit code, or None. The run fails only on GitHub Actions, only when
+        it publishes, only with GLASS_EARTH_ALERTS on, and only for an
+        error-level alert that is new today.
+        """
+        if not self.alerts:
+            return None
+        if step_summary:
+            lines = [f"**{self.summary_line()}**", ""]
+            lines += [f"- {alert.level}: {alert.text()}" for alert in self.alerts]
+            try:
+                with open(step_summary, "a", encoding="utf-8") as file:
+                    file.write("\n".join(lines) + "\n\n")
+            except OSError as error:
+                logger.warning(f"Could not write to the run's summary page: {type(error).__name__}")
+        fresh = [a for a in self.alerts if a.level == "error" and a.new_today]
+        if not (fresh and self.enabled and self.github_actions and not self.dry_run):
+            return None
+        kinds = ", ".join(sorted({a.kind for a in fresh}))
+        return (
+            f"{EXIT_START} {len(fresh)} new error-level alert(s) in this run ({kinds}). Forecasting "
+            "finished first. This run ends with a failure on purpose so that GitHub emails you; "
+            f"the same question and kind do this at most once per UTC day. Set {ALERTS_ENV}=false "
+            "to stop the failing exit code."
+        )
+
+
+def read_alerts(path: Path | str = ALERTS_PATH) -> list[dict[str, Any]]:
+    """Every alert on file, oldest first (for the weekly check and the tests)."""
+    return read_json_lines(path)
+
+
+__all__ = [
+    "ALERTS_ENV",
+    "ALERTS_PATH",
+    "Alert",
+    "AlertBook",
+    "AlertSettingError",
+    "EXIT_START",
+    "KINDS",
+    "LOCAL_ALERTS_PATH",
+    "alerts_enabled_from_env",
+    "alerts_path",
+    "read_alerts",
+    "safe_detail",
+]

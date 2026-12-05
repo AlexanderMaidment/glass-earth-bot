@@ -49,6 +49,8 @@ PUBLIC_EXIT_STARTS = (
     "--question-url is for dry runs only",
     "--max-questions must be at least 1",
     "Low OpenRouter credit:",
+    # alerts.EXIT_START: a run that ends with a failure on purpose after a new alert.
+    "Alert:",
 )
 # Why a question was not forecast, in the order the counts give them.
 SKIP_REASONS = ("not open", "already forecast", "not due", "daily cap")

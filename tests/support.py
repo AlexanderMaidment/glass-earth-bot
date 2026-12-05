@@ -54,6 +54,7 @@ for _name in (
     "GLASS_EARTH_ENSEMBLE_SIZE",
     "GLASS_EARTH_HIGH_VALUE_MODEL",
     "GLASS_EARTH_LEDGER_KEY",
+    "GLASS_EARTH_ALERTS",
 ):
     os.environ.pop(_name, None)
 

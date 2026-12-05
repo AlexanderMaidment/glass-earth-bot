@@ -56,6 +56,7 @@ from forecasting_tools.data_models.markdown_tree import MarkdownTree
 # Imported as a module: run() looks up credit.fetch_key_info when it runs, so
 # the offline tests can replace it and never reach the network.
 import credit
+from alerts import AlertBook, alerts_enabled_from_env
 from guardrails import (
     BINARY_MAX,
     BINARY_MIN,
@@ -472,8 +473,21 @@ class GlassEarthBot(ForecastBot):
         high_value_model: bool | None = None,
         question_reservation_usd: Decimal | None = None,
         ledger_key: bytes | None = None,
+        alerts: AlertBook | None = None,
         **kwargs: Any,
     ) -> None:
+        # Every skip and every failed question is an alert, raised inside the
+        # run (alerts.py). Unless given, the book follows the run: the
+        # committed file for a live run on GitHub Actions, an ignored one
+        # otherwise.
+        self.alerts = (
+            alerts
+            if alerts is not None
+            else AlertBook(
+                run_mode=run_mode,
+                dry_run=not kwargs.get("publish_reports_to_metaculus", False),
+            )
+        )
         # A publishing bot seals each forecast in the public ledger until its
         # question closes, so it needs the ledger key (unless given, from
         # GLASS_EARTH_LEDGER_KEY); without one it stops here. A dry run
@@ -792,6 +806,20 @@ class GlassEarthBot(ForecastBot):
     def _outcome_line(question: MetaculusQuestion, outcome: str, cost: str | None = None) -> str:
         return question_line(question.id_of_question, question.page_url, question.id_of_post, outcome, cost)
 
+    def _alert(self, kind: str, question: MetaculusQuestion | None, detail: Any = None) -> None:
+        """
+        One alert about a question (alerts.py), or about the run when the
+        question is None. The detail must hold no question text and no model
+        output: a type, an amount, a model's name.
+        """
+        self.alerts.add(
+            kind,
+            question_id=question.id_of_question if question is not None else None,
+            post_id=question.id_of_post if question is not None else None,
+            url=question.page_url if question is not None else None,
+            detail=detail,
+        )
+
     def _cost_text(self, question: MetaculusQuestion) -> str:
         cost = self.meter.question_cost(question.id_of_question)
         if cost.unknown_calls:
@@ -1069,6 +1097,7 @@ class GlassEarthBot(ForecastBot):
                     logger.warning(f"Not forecasting {question.page_url}: it closed during this run")
                     skip_counts["not open"] += 1
                     note(self._outcome_line(question, skipped("not open")))
+                    self._alert("closed_before_forecast", question, "it closed while this run forecast others")
                     continue
                 route = self._route_for(question)
                 tag = _question_tag(question)
@@ -1086,6 +1115,8 @@ class GlassEarthBot(ForecastBot):
                     self.meter.record_skip(tag, route.reason, route.reserved_usd, worst_case)
                     skip_counts["daily cap"] += 1
                     note(self._outcome_line(question, skipped("daily cap")))
+                    # The route's reason holds amounts of money only.
+                    self._alert("skipped_daily_cap", question, route.reason)
                     continue
                 logger.info(
                     f"Forecasting {question.page_url} with {_model_label(route.model or '')}: "
@@ -1110,6 +1141,7 @@ class GlassEarthBot(ForecastBot):
                     failures += 1
                     # The exception's type only: its message can hold model output.
                     note(self._outcome_line(question, failed(e), self._cost_text(question)))
+                    self._alert("question_failed", question, error_kind(e))
                     if not return_exceptions:
                         raise
                     reports.append(e)
@@ -1953,10 +1985,18 @@ async def _forecast_target(
     bot: GlassEarthBot, target: int | str, max_questions: int | None
 ) -> list[ForecastReport | BaseException]:
     note(f"Forecasting on {target}.")
-    if max_questions is None:
-        return await bot.forecast_on_tournament(target, return_exceptions=True)
-    questions = bot.metaculus_client.get_all_open_questions_from_tournament(target)
-    return await bot.forecast_questions(questions[:max_questions], return_exceptions=True)
+    try:
+        questions = bot.metaculus_client.get_all_open_questions_from_tournament(target)
+    except Exception as error:
+        # A tournament that cannot be listed must not stop the others, and
+        # must not pass unseen: the bot would be blind to its new questions.
+        logger.exception(f"Could not list the open questions of {target}")
+        note(f"Could not list {target} ({error_kind(error)}); the run carries on with the next target.")
+        bot.alerts.add("listing_failed", detail=f"{target}: {error_kind(error)}")
+        return []
+    if max_questions is not None:
+        questions = questions[:max_questions]
+    return await bot.forecast_questions(questions, return_exceptions=True)
 
 
 def run(
@@ -1990,6 +2030,7 @@ def run(
         # (sealed_ledger.py), so without a usable one it stops here. A dry
         # run needs none.
         ledger_key = ledger_key_from_env() if publish_to_metaculus else None
+        alerts_on = alerts_enabled_from_env()
     except ValueError as error:
         raise SystemExit(f"Stopped before forecasting: {error}") from error
 
@@ -2026,6 +2067,13 @@ def run(
     show(cap_setting.describe(meter.day))
     show(reservation_text(question_reservation, ensemble_size))
     show(meter.summary_line().replace(" in this run", " so far, before this run"))
+    # Every skip, failure and fallback of this run is an alert (alerts.py).
+    alert_book = AlertBook(
+        run_mode=run_mode,
+        dry_run=not publish_to_metaculus,
+        github_actions=github_actions,
+        enabled=alerts_on,
+    )
 
     # Configure the bot. The models are set at the top of this file and in
     # routing.py (DEFAULT_FORECASTER, HIGH_VALUE_FORECASTER).
@@ -2036,6 +2084,7 @@ def run(
         high_value_model=high_value_model,
         question_reservation_usd=question_reservation,
         ledger_key=ledger_key,
+        alerts=alert_book,
         research_reports_per_question=1,
         use_research_summary_to_forecast=False,
         publish_reports_to_metaculus=publish_to_metaculus,
@@ -2112,7 +2161,16 @@ def run(
     # The template's report summary and banner name each question and can
     # quote errors, so in a quiet run they go only to the log file (as does
     # any print), and each question's outcome has already been noted.
-    bot.log_report_summary(forecast_reports)
+    # The template's summary raises when any question failed, which used to
+    # end the run here, before the spend line, the credit check and the
+    # alerts. Each failed question is already an alert, so the error is kept
+    # for the end of the run.
+    summary_error: Exception | None = None
+    try:
+        bot.log_report_summary(forecast_reports)
+    except Exception as error:
+        summary_error = error
+        logger.error(f"The report summary raised {error_kind(error)}", exc_info=True)
     print_run_summary_banner(
         forecast_reports,
         will_publish=publish_to_metaculus,
@@ -2131,8 +2189,20 @@ def run(
         run_mode=run_mode,
         step_summary=step_summary,
     )
-    if failure is not None:
-        raise SystemExit(failure)
+    # The same way out for a new error-level alert (a skip, a failed question,
+    # a listing that failed): after all forecasting, at most once per UTC day
+    # for the same question and kind.
+    show(alert_book.summary_line())
+    alert_failure = alert_book.finish(step_summary)
+    if alert_failure is not None or failure is not None:
+        raise SystemExit(" ".join(text for text in (alert_failure, failure) if text))
+    alerts_can_fail_the_run = alert_book.enabled and github_actions and publish_to_metaculus
+    if summary_error is not None and not alerts_can_fail_the_run:
+        # No alert can end this run with a failure (a dry run, a run off
+        # GitHub, or alerts switched off), so a failed question ends it as it
+        # always did. With alerts on, a question that keeps failing fails one
+        # run per UTC day, not every run.
+        raise summary_error
     return forecast_reports
 
 

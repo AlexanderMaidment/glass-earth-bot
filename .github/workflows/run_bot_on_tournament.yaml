@@ -92,10 +92,15 @@ jobs:
           # Market Pulse (re-forecast on a schedule) joins the run only when the
           # repository variable GLASS_EARTH_MARKET_PULSE is true.
           GLASS_EARTH_MARKET_PULSE: ${{ vars.GLASS_EARTH_MARKET_PULSE }}
+          # Alerts (alerts.py): every skip, failed question and fallback is
+          # said in the run and recorded in forecasts/alerts.jsonl. A new
+          # error-level alert ends the run with a failing exit code, so that
+          # GitHub emails the owner, unless this is false (default: on).
+          GLASS_EARTH_ALERTS: ${{ vars.GLASS_EARTH_ALERTS }}
       - name: Commit the forecast ledger and spend record
         # Runs even if the bot step failed, so forecasts submitted and money
         # spent before the failure are still recorded, and so is the day a
         # run failed on purpose to warn of low OpenRouter credit.
         if: always()
         run: |
-          bash scripts/commit_and_push.sh "Ledger: forecasts submitted in run ${{ github.run_id }}" forecasts/ledger.jsonl forecasts/sealed_boxes.jsonl forecasts/spend.jsonl forecasts/credit_warnings.jsonl
+          bash scripts/commit_and_push.sh "Ledger: forecasts submitted in run ${{ github.run_id }}" forecasts/ledger.jsonl forecasts/sealed_boxes.jsonl forecasts/spend.jsonl forecasts/credit_warnings.jsonl forecasts/alerts.jsonl

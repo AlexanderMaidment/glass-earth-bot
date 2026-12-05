@@ -13,8 +13,10 @@ Scenarios:
   sys.__stdout__, a warning and litellm's logger), as a chatty library might;
 - failure: the forecast of one question fails with model output in the
   exception's message;
-- crash: the list of questions cannot be fetched, with question text in the
-  exception's message;
+- listing: the list of questions cannot be fetched, with question text in the
+  exception's message (the run carries on and ends on an alert);
+- crash: choosing the questions raises, with question text in the exception's
+  message, which ends the run;
 - local: like batch, but not on GitHub Actions.
 """
 
@@ -124,7 +126,7 @@ def main() -> int:
     real_get = metaculus.get
 
     def get(url, params=None, **kwargs):
-        if scenario == "crash" and url.endswith("/posts/"):
+        if scenario == "listing" and url.endswith("/posts/"):
             raise RuntimeError(f"{MARKER} while reading SYNTHETIC: Will made-up event number 1 happen?")
         return real_get(url, params, **kwargs)
 
@@ -134,6 +136,13 @@ def main() -> int:
     credit.fetch_key_info = key
 
     import main
+
+    if scenario == "crash":
+
+        def broken_selection(self, questions):
+            raise RuntimeError(f"{MARKER} while selecting SYNTHETIC: Will made-up event number 1 happen?")
+
+        main.GlassEarthBot._select_questions = broken_selection
 
     return main.main(copy.copy(argv))
 

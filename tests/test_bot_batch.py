@@ -93,6 +93,9 @@ class TournamentWorkflowBatchTests(OfflineTestCase):
             GLASS_EARTH_ENSEMBLE_SIZE="",
             GLASS_EARTH_HIGH_VALUE_MODEL="",
             GLASS_EARTH_MARKET_PULSE="",
+            # These tests read what a run returns and writes. The failing exit
+            # code a new alert ends a run with is tested in test_alerts.py.
+            GLASS_EARTH_ALERTS="false",
         )
         # The fake serves this page for every tournament, so the MiniBench
         # pass after the FutureEval one sees the same 10 questions again.
