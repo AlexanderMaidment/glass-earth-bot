@@ -266,6 +266,16 @@
    "worst": [
     47010
    ]
+  },
+  "2026-12-05": {
+   "notes": [],
+   "questions": [
+    46752,
+    46814
+   ],
+   "worst": [
+    46752
+   ]
   }
  },
  "questions": {
@@ -1168,6 +1178,50 @@
    "question_id": 46726,
    "reported_on": "2026-11-20",
    "resolved_at_utc": "2026-11-19T06:33:00Z",
+   "score_note": null,
+   "type": "binary"
+  },
+  "46752": {
+   "above_uniform": -1.1259227815856274,
+   "brier": null,
+   "cause": "The forecast over-weighted recent hiring momentum and low layoffs, leaving too little probability for a volatile downside surprise.",
+   "closed_at_utc": "2026-11-14T18:00:00Z",
+   "forecast_recorded_at_utc": "2026-11-14T15:56:00Z",
+   "forecast_source": "ledger",
+   "forecast_text": "0.146% in the outcome's bin",
+   "log_score": -6.5296006637914905,
+   "metaculus_baseline_score": -38.78024691790998,
+   "metaculus_peer_score": -11.178175363433372,
+   "outcome": "-6000.0",
+   "outcome_text": "-6000.0",
+   "post_id": 46496,
+   "probability_on_outcome": 0.001459588599999992,
+   "probability_yes": null,
+   "question_id": 46752,
+   "reported_on": "2026-12-05",
+   "resolved_at_utc": "2026-12-04T15:55:00Z",
+   "score_note": null,
+   "type": "discrete"
+  },
+  "46814": {
+   "above_uniform": 0.6626879730752367,
+   "brier": 0.0009,
+   "cause": null,
+   "closed_at_utc": "2026-11-17T18:00:00Z",
+   "forecast_recorded_at_utc": "2026-11-17T15:11:54Z",
+   "forecast_source": "ledger",
+   "forecast_text": "3% Yes",
+   "log_score": -0.030459207484708574,
+   "metaculus_baseline_score": 89.27831709411643,
+   "metaculus_peer_score": 36.3415822856164,
+   "outcome": "no",
+   "outcome_text": "No",
+   "post_id": 46552,
+   "probability_on_outcome": 0.97,
+   "probability_yes": 0.03,
+   "question_id": 46814,
+   "reported_on": "2026-12-05",
+   "resolved_at_utc": "2026-12-04T16:37:00Z",
    "score_note": null,
    "type": "binary"
   },
