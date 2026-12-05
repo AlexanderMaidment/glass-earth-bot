@@ -133,6 +133,10 @@ class DegradeInARunTests(OfflineTestCase):
         self.assertEqual(sum("on the cheaper path" in text for text in comments), len(degraded))
         records = self.sealed_records()
         self.assertEqual(sum("cheaper path" in str(r.get("combined_by")) for r in records), len(degraded))
+        # The record's one model field names the model that forecast on that path.
+        for record in records:
+            if "cheaper path" in str(record.get("combined_by")):
+                self.assertEqual(record["forecaster_model"], "openai/gpt-6.1-terra")
         # The day's spend stays inside the cap.
         spent = sum(Decimal(str(c)) for c in self.costs_reported())
         self.assertLessEqual(spent, Decimal("0.50"))
