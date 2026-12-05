@@ -89,6 +89,11 @@ jobs:
           # default false). A value the bot cannot use stops the run.
           GLASS_EARTH_ENSEMBLE_SIZE: ${{ vars.GLASS_EARTH_ENSEMBLE_SIZE }}
           GLASS_EARTH_HIGH_VALUE_MODEL: ${{ vars.GLASS_EARTH_HIGH_VALUE_MODEL }}
+          # The same switches as the tournament run, so that one switched off
+          # as a repository variable is off here too. Unset means the default.
+          GLASS_EARTH_ALERTS: ${{ vars.GLASS_EARTH_ALERTS }}
+          GLASS_EARTH_FALLBACK_FORECASTER: ${{ vars.GLASS_EARTH_FALLBACK_FORECASTER }}
+          GLASS_EARTH_DEGRADE_BEFORE_SKIP: ${{ vars.GLASS_EARTH_DEGRADE_BEFORE_SKIP }}
       - name: Commit the forecast ledger
         # Runs even if the bot step failed, so forecasts submitted before the
         # failure are still recorded, and so is the day a run failed on

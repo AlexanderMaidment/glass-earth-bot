@@ -64,7 +64,9 @@ KINDS: dict[str, tuple[str, str]] = {
     "left_for_next_run": ("warning", "Questions left for the next run"),
     "retry_used": ("warning", "Forecast needed a retry"),
     "fallback_forecaster": ("warning", "Fallback forecaster used"),
-    "equal_options_fallback": ("error", "Every option given the same probability"),
+    # Raised for the run, never for a question: with the question's number it
+    # would say what was forecast on an open question, in a public file.
+    "weak_forecast": ("error", "A last-resort forecast was sent on one question"),
     "degraded": ("warning", "Question forecast on the cheaper path"),
     "comment_missing": ("error", "Forecast stands without its comment"),
     "comment_reposted": ("warning", "Missing comment posted again"),

@@ -11,6 +11,7 @@ import contextlib
 import io
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 import comments
 import main
@@ -160,8 +161,37 @@ class FailedCommentTests(RunCase):
         self.assertEqual(reposted[0]["question_id"], posts[-1] - 7000 + 70000)
         self.assertIn("posted at the end of the run", reposted[0]["detail"])
         self.assertEqual(self.alerts("comment_missing"), [])
-        self.assertFalse(Path(PENDING).exists())
+        # It was sealed into the waiting file the moment its post failed (a
+        # run stopped before its end would still leave it for the next run),
+        # and marked as posted when the end-of-run try got it there.
+        lines = self.read_jsonl(PENDING)
+        self.assertEqual([("box" in line, line.get("settled")) for line in lines], [(True, None), (False, "posted")])
+        self.assertEqual(lines[0]["seal_sha256"], lines[1]["seal_sha256"])
+        self.assertEqual(PendingComments(PENDING).waiting(), [])
+        self.assertNotIn("SYNTHETIC", Path(PENDING).read_text(encoding="utf-8"))
         self.assertIn("Read-back: off (GLASS_EARTH_READ_BACK).", console)
+        # The next run posts nothing more.
+        self.open_questions(0)
+        self.run_main()
+        self.assertEqual(sorted(self.comment_posts()), [7001, 7002, 7003])
+
+    def test_a_failed_comment_is_kept_before_the_end_of_the_run(self):
+        # The run is stopped (SYNTHETIC: the workflow's time limit) after the
+        # comment failed and before the end-of-run try. The comment is not
+        # lost: it is in the waiting file, and the next run posts it.
+        self.metaculus.fail_comment_posts = 1
+        with mock.patch.object(main.GlassEarthBot, "_retry_failed_comments", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_main()
+        waiting = PendingComments(PENDING).waiting()
+        self.assertEqual(len(waiting), 1)
+        owed = waiting[0]["post_id"]
+        self.assertNotIn(owed, self.comment_posts())
+        self.open_questions(0)
+        console, stop = self.run_main()
+        self.assertIsNone(stop)
+        self.assertEqual(self.comment_posts().count(owed), 1)
+        self.assertEqual(PendingComments(PENDING).waiting(), [])
 
     def test_a_comment_that_fails_twice_waits_sealed_and_a_later_run_posts_it_once(self):
         self.metaculus.refuse_comments_on = {7001}
@@ -283,7 +313,10 @@ class ReadBackTests(RunCase):
             self.assertEqual(self.alerts(kind), [], kind)
         self.assertEqual(sorted(self.comment_posts()), [7001, 7002, 7003])
 
-    def test_a_comment_that_is_not_there_is_posted_once_more_and_never_twice(self):
+    def test_a_comment_that_is_not_there_is_posted_one_more_time_and_no_more(self):
+        # Two posts of each comment in all. If the listing never shows our
+        # comments at all, this is every comment posted twice: the reason
+        # read-back stays off until the listing is checked against the site.
         self.metaculus.comments_listing = {"results": []}
         console, stop = self.run_main()
         self.assertIsNone(stop)

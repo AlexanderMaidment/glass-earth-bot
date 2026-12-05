@@ -98,8 +98,10 @@ class SpendRecordUnreadable(RuntimeError):
 
 
 # What one unreadable line of a spend log counts as against today's cap when
-# it could be today's: one question's reservation, which is more than any
-# single call costs (a line records one call).
+# it could be today's: one question's reservation. A line records one call,
+# and nearly every call costs far less; a failed call is booked at its worst
+# case, which for the dearest model can be more, so this is a fair count for
+# a lost line and not a strict ceiling.
 UNREADABLE_LINE_COUNTS_AS_USD = QUESTION_RESERVATION_USD
 
 

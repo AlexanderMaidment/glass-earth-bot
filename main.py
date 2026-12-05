@@ -7,7 +7,7 @@ import statistics
 import sys
 from collections import Counter
 from contextvars import ContextVar
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Callable, Literal, Sequence
 
@@ -402,6 +402,26 @@ def soonest_to_close_first(
     return sorted(selected, key=lambda item: _close_time_utc(item[0]) or no_close)
 
 
+# Degrade before skip is for a question a skip would lose. After the daily cap
+# resets (00:00 UTC) the runs need time to reach a question that waited.
+DEGRADE_MARGIN_AFTER_RESET = timedelta(hours=2)
+
+
+def _closes_before_the_cap_resets(question: MetaculusQuestion, now: datetime) -> bool:
+    """
+    Whether a skip now would lose the question: it is scheduled to close
+    before the daily cap resets and the runs after that can reach it. A
+    question that stays open longer is skipped today, as before, and gets the
+    usual path after the reset; so is one with no known close.
+    """
+    closes = _close_time_utc(question)
+    if closes is None:
+        return False
+    now = now.astimezone(timezone.utc)
+    reset = datetime(now.year, now.month, now.day, tzinfo=timezone.utc) + timedelta(days=1)
+    return closes <= reset + DEGRADE_MARGIN_AFTER_RESET
+
+
 def _closed_since(question: MetaculusQuestion, started: datetime, now: datetime) -> bool:
     """
     Whether the question's scheduled close passed while the questions before it
@@ -588,7 +608,8 @@ class GlassEarthBot(ForecastBot):
         self.pending_comments = PendingComments()
         self._waiting_comments_tried = False
         # (post id, comment text, why it is being tried again)
-        self._comments_to_retry: list[tuple[int, str, str]] = []
+        # (post, comment, why it failed, its line in the waiting file or None)
+        self._comments_to_retry: list[tuple[int, str, str, dict[str, Any] | None]] = []
         self._questions_by_post: dict[int, MetaculusQuestion] = {}
         self._accepted_payloads: dict[int, dict[str, Any]] = {}
         # Whether a question the cap has no room for is forecast on the
@@ -851,7 +872,11 @@ class GlassEarthBot(ForecastBot):
             try:
                 prediction = await self._make_prediction(question, research)
             except Exception as e:
-                if final or isinstance(e, SpendCapReached) or _caused_by_cap(e):
+                # A run well past its budget makes no further try: each can
+                # take minutes when a model hangs, and the workflow's time
+                # limit would kill the run mid-question (run_budget.py).
+                late = self.run_budget is not None and self.run_budget.no_time_for_another_try()
+                if final or late or isinstance(e, SpendCapReached) or _caused_by_cap(e):
                     raise RuntimeError(f"{label} failed: {e.__class__.__name__}: {e}") from e
                 # The type only: the message can hold model output.
                 logger.warning(f"{label} failed on try {number} for {question.page_url}: {e.__class__.__name__}: {e}")
@@ -1398,8 +1423,14 @@ class GlassEarthBot(ForecastBot):
                 )
                 degraded = False
                 if route.action == "skip":
-                    # Degrade before skip: the cheaper path, when it fits.
-                    cheaper = self._degraded_route(question)
+                    # Degrade before skip: the cheaper path, when it fits and
+                    # the question would close before the usual path can
+                    # take it. One that stays open waits for the reset.
+                    cheaper = (
+                        self._degraded_route(question)
+                        if _closes_before_the_cap_resets(question, datetime.now(timezone.utc))
+                        else None
+                    )
                     if cheaper is not None:
                         # The route's reason holds amounts of money only.
                         self._alert(
@@ -1642,7 +1673,21 @@ class GlassEarthBot(ForecastBot):
             f"The comment on post {post_id} failed ({error_kind(error)}); "
             "it is tried again at the end of the run"
         )
-        self._comments_to_retry.append((post_id, text, error_kind(error)))
+        # Sealed into the waiting file at once: if this run is stopped before
+        # its end, the next run still posts the comment.
+        kept = None
+        if self._ledger_key is not None:
+            question = self._questions_by_post.get(post_id)
+            try:
+                kept = self.pending_comments.add(
+                    post_id=post_id,
+                    question_id=question.id_of_question if question is not None else None,
+                    text=text,
+                    key=self._ledger_key,
+                )
+            except Exception as seal_error:
+                logger.warning(f"The comment on post {post_id} could not be kept ({error_kind(seal_error)})")
+        self._comments_to_retry.append((post_id, text, error_kind(error), kept))
 
     def _comment_accepted(self, post_id: int, text: str) -> None:
         if self.read_back and not self._read_back_stopped:
@@ -1703,7 +1748,7 @@ class GlassEarthBot(ForecastBot):
         if found is None:
             self._stop_read_back(post_id, "the comments answer was not in the shape expected")
         elif not found:
-            self._comments_to_retry.append((post_id, text, "accepted, but not there on read-back"))
+            self._comments_to_retry.append((post_id, text, "accepted, but not there on read-back", None))
 
     def _post_waiting_comments(self) -> None:
         """Comments an earlier run could not post: try them once per run, before forecasting."""
@@ -1776,7 +1821,7 @@ class GlassEarthBot(ForecastBot):
         failed, self._comments_to_retry = self._comments_to_retry, []
         client = self.metaculus_client
         blocked = not isinstance(client, LedgerClient)
-        for post_id, text, why in failed:
+        for post_id, text, why, kept in failed:
             question = self._questions_by_post.get(post_id)
             question_id = question.id_of_question if question is not None else None
             if not blocked:
@@ -1787,6 +1832,13 @@ class GlassEarthBot(ForecastBot):
                     blocked = True
                     why = f"{why}, then {error_kind(error)}"
                 else:
+                    if kept is not None:
+                        try:
+                            self.pending_comments.settle(kept, "posted")
+                        except Exception as error:
+                            # Not settled, so the next run would post it a
+                            # second time: say so.
+                            why = f"{why}; it could not be marked as posted ({error_kind(error)}), so the next run may post it again"
                     self._alert_post(
                         "comment_reposted",
                         post_id,
@@ -1795,7 +1847,9 @@ class GlassEarthBot(ForecastBot):
                     )
                     continue
             where = "it could not be kept for the next run (no ledger key)"
-            if self._ledger_key is not None:
+            if kept is not None:
+                where = f"it waits, sealed, in {PENDING_FILE} for the next run"
+            elif self._ledger_key is not None:
                 try:
                     self.pending_comments.add(
                         post_id=post_id, question_id=question_id, text=text, key=self._ledger_key
@@ -2052,10 +2106,14 @@ class GlassEarthBot(ForecastBot):
             # On the last try, every option equal is a forecast, where none
             # would score worse, and the published reasoning says so. It is
             # an error alert all the same: an equal forecast is a weak one.
+            # The alert names no question: alerts are public, and with the
+            # question it would say what was forecast while the question is
+            # open. The bot's own comment on the question names it.
             self._alert(
-                "equal_options_fallback",
-                question,
-                f"the option probabilities could not be read ({error_kind(error)}); every option was forecast equally",
+                "weak_forecast",
+                None,
+                f"an answer could not be read on its last try ({error_kind(error)}), so a last-resort forecast "
+                f"was sent; the question is not named here, and the bot's comment on it says so",
             )
             logger.warning(
                 f"Could not read the option probabilities for {question.page_url} "

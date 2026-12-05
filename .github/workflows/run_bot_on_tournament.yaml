@@ -16,9 +16,12 @@ on:
 # forecasts/spend.jsonl).
 # The price: a forecast run may now overlap a run of another spending
 # workflow, and then neither sees what the other spends until it is
-# committed. The cap can be passed by at most what that other run spends
-# (the learning loop, once a day); the OpenRouter key's own limit is the hard
-# stop either way.
+# committed. The cap can be passed by at most what that other run spends.
+# Three workflows can overlap one: the learning loop (21:00 UTC, daily), the
+# Metaculus Cup run (00:00 UTC every second day, just as the day's spending
+# starts from zero for both runs) and the test bot (by hand). They still
+# share the group glass-earth-model-spend with each other. The OpenRouter
+# key's own limit is the hard stop either way.
 concurrency:
   group: glass-earth-forecast
   cancel-in-progress: false

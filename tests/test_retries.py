@@ -127,30 +127,78 @@ class RetryTests(OfflineTestCase):
         self.assertEqual(len(set(round(p, 6) for p in probabilities)), 1)
         self.assertIn(main.EQUAL_OPTIONS_NOTE, report.explanation)
         counts = self.bot.alerts.counts()
-        self.assertEqual(counts["equal_options_fallback"], 1)
+        self.assertEqual(counts["weak_forecast"], 1)
         self.assertEqual(counts["retry_used"], len(self.bot._forecast_steps()) - 1)
-        equal = [a for a in self.bot.alerts.alerts if a.kind == "equal_options_fallback"][0]
-        self.assertEqual(equal.level, "error")
-        self.assertNotIn("SYNTHETIC", equal.detail)
+        weak = [a for a in self.bot.alerts.alerts if a.kind == "weak_forecast"][0]
+        self.assertEqual(weak.level, "error")
+        self.assertNotIn("SYNTHETIC", weak.detail)
+        # Alerts are public. With the question, this one would say what was
+        # forecast on an open question, so it names none and no forecast.
+        self.assertIsNone(weak.question_id)
+        self.assertIsNone(weak.url)
+        for word in ("equal", "option", "1001", "1002", "1003"):
+            self.assertNotIn(word, weak.detail + weak.title)
+
+    def test_a_run_well_past_its_budget_makes_no_further_try(self):
+        from run_budget import RETRY_GRACE_MINUTES, RunBudget
+
+        now = [0.0]
+        self.bot.run_budget = RunBudget(30, clock=lambda: now[0])
+
+        def answer(model, prompt, n):
+            # SYNTHETIC: the model hung, and the run is now well past its budget.
+            now[0] = (30 + RETRY_GRACE_MINUTES) * 60
+            return NO_ANSWER
+
+        self.models.forecast_answer = answer
+        report = self.forecast(binary())
+        self.assertIsInstance(report, BaseException)
+        self.assertEqual(len(self.models.forecast_calls), 1, "no second try and no fallback forecaster")
+        counts = self.bot.alerts.counts()
+        self.assertEqual(counts.get("retry_used", 0), 0)
+        self.assertEqual(counts.get("fallback_forecaster", 0), 0)
+        self.assertEqual(counts["question_failed"], 1)
+
+    def test_a_run_inside_its_grace_still_tries_again(self):
+        from run_budget import RETRY_GRACE_MINUTES, RunBudget
+
+        now = [0.0]
+        self.bot.run_budget = RunBudget(30, clock=lambda: now[0])
+
+        def answer(model, prompt, n):
+            now[0] = (30 + RETRY_GRACE_MINUTES) * 60 - 1
+            return NO_ANSWER if n == 0 else SyntheticModels.default_forecast_answer(model, prompt, n)
+
+        self.models.forecast_answer = answer
+        report = self.forecast(binary())
+        self.assertNotIsInstance(report, BaseException)
+        self.assertEqual(self.bot.alerts.counts(), {"retry_used": 1})
 
     def test_retries_do_not_change_what_a_question_may_spend(self):
         # The worst case that the cap check and the allowance past the cap
-        # use counts one try per forecast, as it did before retries existed.
+        # use counts one try per forecast, however many tries a forecast gets.
         question = binary()
-        with mock.patch.object(main.GlassEarthBot, "_forecast_steps", return_value=[(None, "main")]):
-            one_try = self.bot._worst_case_question_cost(question, OPUS)
-        self.assertIsInstance(one_try, Decimal)
-        self.assertEqual(self.bot._worst_case_question_cost(question, OPUS), one_try)
-        self.assertGreaterEqual(len(self.bot._forecast_steps()), 2)
+        usual = self.bot._worst_case_question_cost(question, OPUS)
+        self.assertIsInstance(usual, Decimal)
+        with mock.patch.object(main, "MAIN_FORECAST_ATTEMPTS", 5):
+            self.assertGreaterEqual(len(self.bot._forecast_steps()), 5)
+            self.assertEqual(self.bot._worst_case_question_cost(question, OPUS), usual)
+        with mock.patch.object(main, "MAIN_FORECAST_ATTEMPTS", 1):
+            self.assertEqual(self.bot._worst_case_question_cost(question, OPUS), usual)
 
     def test_a_retry_the_cap_has_no_room_for_is_refused_not_forced(self):
-        # US$0.20 covers the research and one Opus forecast at their worst
-        # case; nothing is left for a second forecast, so the meter refuses
-        # it and the question fails, as it would have before.
-        self.models.cost_by_model = {RESEARCH: "0.039", OPUS: "0.076", "openrouter/openai/gpt-6-luna": "0.0004"}
+        # The cap is the question's worst case, and the first Opus forecast
+        # (SYNTHETIC cost) uses all of it but ten cents. A second forecast
+        # could cost more than is left, so the meter refuses it and the
+        # question fails, as it would have before.
         self.models.forecast_answer = lambda model, prompt, n: NO_ANSWER
         question = binary()
         worst_case = self.bot._worst_case_question_cost(question, OPUS)
+        self.models.cost_by_model = {
+            RESEARCH: "0.039",
+            OPUS: str(worst_case - Decimal("0.10")),
+            "openrouter/openai/gpt-6-luna": "0.0004",
+        }
         bot = self.make_bot(
             publish=False,
             skip=False,
@@ -160,3 +208,7 @@ class RetryTests(OfflineTestCase):
         (report,) = asyncio.run(bot.forecast_questions([question], return_exceptions=True))
         self.assertIsInstance(report, BaseException)
         self.assertLessEqual(bot.meter.spent_today, worst_case)
+        # The meter did refuse a call, and no try came after the refusal.
+        events = [r["event"] for r in self.read_jsonl("forecasts/spend.jsonl")]
+        self.assertIn("call_refused", events)
+        self.assertEqual(events[-1], "call_refused", events)

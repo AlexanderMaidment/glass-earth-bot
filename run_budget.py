@@ -24,6 +24,8 @@ from typing import Callable
 RUN_BUDGET_ENV = "GLASS_EARTH_RUN_BUDGET_MINUTES"
 DEFAULT_RUN_BUDGET_MINUTES = 30
 MAX_RUN_BUDGET_MINUTES = 300
+# Minutes past the budget after which a failed forecast gets no further try.
+RETRY_GRACE_MINUTES = 5
 
 
 class RunBudgetSettingError(ValueError):
@@ -57,6 +59,17 @@ class RunBudget:
 
     def used_up(self) -> bool:
         return self._clock() - self._started >= self.minutes * 60
+
+    def no_time_for_another_try(self) -> bool:
+        """
+        True once the run is RETRY_GRACE_MINUTES past its budget. A question
+        in hand then finishes on the try it is on: a forecast that fails is
+        not tried again and the fallback forecaster is not called, so the
+        question fails, with its alert, and the next run takes it. Without
+        this, two more tries on a model that hangs could carry the run into
+        the workflow's time limit, which kills it where it stands.
+        """
+        return self._clock() - self._started >= (self.minutes + RETRY_GRACE_MINUTES) * 60
 
     def describe(self) -> str:
         return (

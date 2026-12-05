@@ -7,6 +7,7 @@ questions, answers and costs are SYNTHETIC; nothing reaches the network.
 
 import contextlib
 import io
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
@@ -23,6 +24,13 @@ CHEAP_RESEARCH = "openrouter/openai/gpt-6-luna:online"
 NO_ANSWER = "Reference class and base rate: SYNTHETIC.\nThe SYNTHETIC forecaster forgot its final line."
 # SYNTHETIC costs: the usual path as in test_bot_batch, the cheaper path about a third of it.
 COSTS = dict(TYPICAL_COSTS) | {CHEAP_RESEARCH: "0.02", TERRA: "0.019"}
+
+
+def closing(post: dict, after: timedelta) -> dict:
+    """The SYNTHETIC post, scheduled to close this long from now."""
+    moment = datetime.now(timezone.utc) + after
+    post["question"]["scheduled_close_time"] = moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return post
 
 
 class SettingTests(OfflineTestCase):
@@ -75,10 +83,12 @@ class DegradeInARunTests(OfflineTestCase):
             GLASS_EARTH_ALERTS="false",
             GLASS_EARTH_DEGRADE_BEFORE_SKIP="true",
         )
+        # The questions close in an hour: before the daily cap resets and the
+        # runs after it can reach them, so a skip would lose them.
         self.metaculus.posts_page = {
             "next": None,
             "previous": None,
-            "results": [binary_post(n) for n in range(1, 11)],
+            "results": [closing(binary_post(n), timedelta(hours=1)) for n in range(1, 11)],
         }
         self.models.cost_by_model = dict(COSTS)
 
@@ -129,6 +139,48 @@ class DegradeInARunTests(OfflineTestCase):
 
     def costs_reported(self):
         return [COSTS.get(call["model"], "0") for call in self.models.calls]
+
+    def test_a_question_that_stays_open_past_the_cap_reset_waits_for_the_usual_path(self):
+        # Five days of room: a skip today loses nothing, and the question
+        # should get the usual path after the reset, not the cheaper one now.
+        self.metaculus.posts_page["results"] = [closing(binary_post(n), timedelta(days=5)) for n in range(1, 11)]
+        console, stop = self.run_main()
+        self.assertIsNone(stop)
+        self.assertEqual(len(self.metaculus.forecasts()), 2)
+        self.assertEqual(self.alerts("degraded"), [])
+        self.assertEqual(len({a["question_id"] for a in self.alerts("skipped_daily_cap")}), 8)
+        self.assertNotIn(CHEAP_RESEARCH, [c["model"] for c in self.models.calls])
+
+    def test_only_the_questions_closing_soon_take_the_cheaper_path(self):
+        # Four close in an hour, six in five days. The soonest go first: two
+        # at the usual cost, two on the cheaper path; the six that can wait
+        # are skipped today.
+        self.metaculus.posts_page["results"] = [
+            closing(binary_post(n), timedelta(hours=1) if n <= 4 else timedelta(days=5)) for n in range(1, 11)
+        ]
+        console, stop = self.run_main()
+        self.assertIsNone(stop)
+        soon = {70000 + n for n in range(1, 5)}
+        degraded = {a["question_id"] for a in self.alerts("degraded")}
+        skipped = {a["question_id"] for a in self.alerts("skipped_daily_cap")}
+        self.assertTrue(degraded)
+        self.assertLessEqual(degraded, soon)
+        self.assertGreaterEqual(skipped, {70000 + n for n in range(5, 11)})
+
+    def test_closing_before_the_cap_resets_is_by_the_scheduled_close(self):
+        now = datetime(2026, 12, 14, 23, 50, tzinfo=timezone.utc)
+        question = binary_question(1)
+        for close, expected in (
+            (now + timedelta(minutes=5), True),
+            (datetime(2026, 12, 15, 2, 0, tzinfo=timezone.utc), True),  # reset plus the margin
+            (datetime(2026, 12, 15, 2, 1, tzinfo=timezone.utc), False),
+            (now + timedelta(days=5), False),
+            (None, False),
+            (datetime(2026, 12, 14, 23, 55), True),  # no zone: Metaculus means UTC
+        ):
+            with self.subTest(close=close):
+                asked = question.model_copy(update={"close_time": close})
+                self.assertEqual(main._closes_before_the_cap_resets(asked, now), expected)
 
     def test_switched_off_it_skips_as_before(self):
         self.set_env(GLASS_EARTH_DEGRADE_BEFORE_SKIP="false")

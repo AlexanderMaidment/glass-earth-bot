@@ -365,10 +365,11 @@ class OfflineTestCase(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         os.chdir(self._tmp.name)
         os.environ["METACULUS_TOKEN"] = FAKE_TOKEN
-        # The cap tests are about the skip itself, so the cheaper path that
-        # now comes before a skip (degrade before skip) is off unless a test
-        # switches it on; tests/test_degrade.py tests it on, as it is by default.
-        os.environ["GLASS_EARTH_DEGRADE_BEFORE_SKIP"] = "false"
+        # Degrade before skip is left at its default (on), as in production.
+        # The cap tests still meet the skip itself: their questions stay
+        # open for years, and the cheaper path is only for a question that
+        # would close before the cap resets (tests/test_degrade.py).
+        os.environ.pop("GLASS_EARTH_DEGRADE_BEFORE_SKIP", None)
         self.models = SyntheticModels()
         self._real_acompletion = general_llm.acompletion
         general_llm.acompletion = self.models.acompletion  # type: ignore[assignment]

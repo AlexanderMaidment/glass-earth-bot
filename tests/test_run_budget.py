@@ -44,6 +44,18 @@ class RunBudgetTests(OfflineTestCase):
             with self.assertRaises(RunBudgetSettingError, msg=repr(bad)):
                 RunBudget(bad)
 
+    def test_no_further_try_once_the_run_is_minutes_past_its_budget(self):
+        now = [0.0]
+        budget = RunBudget(30, clock=lambda: now[0])
+        now[0] = 30 * 60
+        self.assertTrue(budget.used_up())
+        self.assertFalse(budget.no_time_for_another_try())
+        now[0] = (30 + run_budget.RETRY_GRACE_MINUTES) * 60 - 1
+        self.assertFalse(budget.no_time_for_another_try())
+        now[0] += 1
+        self.assertTrue(budget.no_time_for_another_try())
+        self.assertGreaterEqual(run_budget.RETRY_GRACE_MINUTES, 1)
+
     def test_the_counts_line_names_run_time_only_when_it_happened(self):
         usual = counts_line(found=3, selected=3, skips={"daily cap": 1}, posted=2, failures=0, publishing=True)
         self.assertEqual(

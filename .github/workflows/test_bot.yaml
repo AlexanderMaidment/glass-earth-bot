@@ -93,6 +93,11 @@ jobs:
           # default false). A value the bot cannot use stops the run.
           GLASS_EARTH_ENSEMBLE_SIZE: ${{ vars.GLASS_EARTH_ENSEMBLE_SIZE }}
           GLASS_EARTH_HIGH_VALUE_MODEL: ${{ vars.GLASS_EARTH_HIGH_VALUE_MODEL }}
+          # The same switches as the tournament run, so that one switched off
+          # as a repository variable is off here too. Unset means the default.
+          GLASS_EARTH_ALERTS: ${{ vars.GLASS_EARTH_ALERTS }}
+          GLASS_EARTH_FALLBACK_FORECASTER: ${{ vars.GLASS_EARTH_FALLBACK_FORECASTER }}
+          GLASS_EARTH_DEGRADE_BEFORE_SKIP: ${{ vars.GLASS_EARTH_DEGRADE_BEFORE_SKIP }}
       - name: Commit the forecast ledger and spend record
         # Only a run with "publish" ticked submits forecasts. Every run, a dry
         # run too, records what it spent on models in forecasts/spend.jsonl.
