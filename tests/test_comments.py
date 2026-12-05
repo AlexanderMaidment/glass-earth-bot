@@ -240,6 +240,24 @@ class FailedCommentTests(RunCase):
         self.assertEqual([w["post_id"] for w in PendingComments(PENDING).waiting()], [7001])
         self.assertIn("still waiting: the post failed again", self.alerts("comment_missing")[-1]["detail"])
 
+    def test_in_a_group_the_alert_names_the_question_whose_comment_failed(self):
+        # Two questions of one group share a post (SYNTHETIC). The comment of
+        # the first failed; by the end of the run the post is filed under the
+        # second. The alert must still name the first.
+        from test_bot_batch import binary_question
+
+        first = binary_question(1)
+        second = binary_question(2).model_copy(update={"id_of_post": first.id_of_post, "page_url": first.page_url})
+        bot = self.make_bot(publish=False, skip=False)
+        bot._questions_by_post[first.id_of_post] = second
+        bot._comments_to_retry.append((first.id_of_post, "SYNTHETIC comment", "HTTPError", None, first))
+        with contextlib.redirect_stdout(io.StringIO()):
+            bot._retry_failed_comments()
+        (alert,) = bot.alerts.alerts
+        # The SYNTHETIC site takes the comment on this second try.
+        self.assertEqual((alert.kind, alert.question_id), ("comment_reposted", first.id_of_question))
+        self.assertNotEqual(first.id_of_question, second.id_of_question)
+
     def test_only_a_plain_refusal_lets_the_waiting_queue_go_on(self):
         def http_error(status):
             response = mock.Mock()

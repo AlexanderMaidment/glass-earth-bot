@@ -628,8 +628,10 @@ class GlassEarthBot(ForecastBot):
         self.pending_comments = PendingComments()
         self._waiting_comments_tried = False
         # (post id, comment text, why it is being tried again)
-        # (post, comment, why it failed, its line in the waiting file or None)
-        self._comments_to_retry: list[tuple[int, str, str, dict[str, Any] | None]] = []
+        # (post, comment, why it failed, its line in the waiting file or None, its question)
+        self._comments_to_retry: list[
+            tuple[int, str, str, dict[str, Any] | None, MetaculusQuestion | None]
+        ] = []
         self._questions_by_post: dict[int, MetaculusQuestion] = {}
         self._accepted_payloads: dict[int, dict[str, Any]] = {}
         # Whether a question the cap has no room for is forecast on the
@@ -1684,9 +1686,21 @@ class GlassEarthBot(ForecastBot):
 
     ############################ COMMENTS AND READ-BACK ############################
 
-    def _alert_post(self, kind: str, post_id: int, question_id: int | None, detail: str) -> None:
-        """An alert about a post: with its question when this run forecast it."""
-        question = self._questions_by_post.get(post_id)
+    def _alert_post(
+        self,
+        kind: str,
+        post_id: int,
+        question_id: int | None,
+        detail: str,
+        question: MetaculusQuestion | None = None,
+    ) -> None:
+        """
+        An alert about a post: with its question when this run forecast it.
+        In a group several questions share one post, so the caller passes
+        the question when it knows which one it was.
+        """
+        if question is None:
+            question = self._questions_by_post.get(post_id)
         if question is not None:
             self._alert(kind, question, detail)
             return
@@ -1707,8 +1721,9 @@ class GlassEarthBot(ForecastBot):
         # Sealed into the waiting file at once: if this run is stopped before
         # its end, the next run still posts the comment.
         kept = None
+        # The question being published now: in a group, others share its post.
+        question = self._questions_by_post.get(post_id)
         if self._ledger_key is not None:
-            question = self._questions_by_post.get(post_id)
             try:
                 kept = self.pending_comments.add(
                     post_id=post_id,
@@ -1718,7 +1733,7 @@ class GlassEarthBot(ForecastBot):
                 )
             except Exception as seal_error:
                 logger.warning(f"The comment on post {post_id} could not be kept ({error_kind(seal_error)})")
-        self._comments_to_retry.append((post_id, text, error_kind(error), kept))
+        self._comments_to_retry.append((post_id, text, error_kind(error), kept, question))
 
     def _comment_accepted(self, post_id: int, text: str) -> None:
         if self.read_back and not self._read_back_stopped:
@@ -1779,7 +1794,9 @@ class GlassEarthBot(ForecastBot):
         if found is None:
             self._stop_read_back(post_id, "the comments answer was not in the shape expected")
         elif not found:
-            self._comments_to_retry.append((post_id, text, "accepted, but not there on read-back", None))
+            self._comments_to_retry.append(
+                (post_id, text, "accepted, but not there on read-back", None, self._questions_by_post.get(post_id))
+            )
 
     def _post_waiting_comments(self) -> None:
         """Comments an earlier run could not post: try them once per run, before forecasting."""
@@ -1856,8 +1873,7 @@ class GlassEarthBot(ForecastBot):
         failed, self._comments_to_retry = self._comments_to_retry, []
         client = self.metaculus_client
         blocked = not isinstance(client, LedgerClient)
-        for post_id, text, why, kept in failed:
-            question = self._questions_by_post.get(post_id)
+        for post_id, text, why, kept, question in failed:
             question_id = question.id_of_question if question is not None else None
             if not blocked:
                 try:
@@ -1879,6 +1895,7 @@ class GlassEarthBot(ForecastBot):
                         post_id,
                         question_id,
                         f"posted at the end of the run; the first try: {why}",
+                        question,
                     )
                     continue
             where = "it could not be kept for the next run (no ledger key)"
@@ -1899,6 +1916,7 @@ class GlassEarthBot(ForecastBot):
                 post_id,
                 question_id,
                 f"the forecast is in; its comment did not get there ({why}); {where}",
+                question,
             )
         self._questions_by_post.clear()
         self._accepted_payloads.clear()
