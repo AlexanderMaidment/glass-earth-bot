@@ -140,6 +140,7 @@ from spend import (
     QUESTION_RESERVATION_ENV,
     ZERO,
     QuestionTag,
+    SpendCapReached,
     SpendMeter,
     current_question,
     daily_cap_setting_from_env,
@@ -195,6 +196,37 @@ _ensemble_member: ContextVar[int] = ContextVar("ensemble_member", default=1)
 _current_route: ContextVar[Route | None] = ContextVar("current_route", default=None)
 _forecast_reason: ContextVar[str | None] = ContextVar("forecast_reason", default=None)
 _MODEL_MARKER = "Model: "
+# A forecast can fail after its research is paid for: the model errors,
+# returns nothing, or writes an answer the parser cannot read. The question
+# then got no forecast at all (plan C6). Each forecast is now tried this many
+# times with its model, on the same research, inside the same attempt at the
+# question. The cap is never retried past: SpendCapReached ends the question.
+MAIN_FORECAST_ATTEMPTS = 2
+# Whether the forecast being made is the last one this question will get. Only
+# then may a multiple choice forecast that cannot be read fall back to every
+# option equal; before that it fails, so the next try can do better.
+_last_attempt: ContextVar[bool] = ContextVar("last_attempt", default=True)
+# The model making the current forecast when it is not the route's own.
+_forecaster_override: ContextVar[GeneralLlm | None] = ContextVar("forecaster_override", default=None)
+
+
+def _caused_by_cap(error: BaseException) -> bool:
+    """Whether the daily cap's refusal is this error or anywhere in what caused it."""
+    seen = 0
+    item: BaseException | None = error
+    while item is not None and seen < 10:
+        if isinstance(item, SpendCapReached):
+            return True
+        if isinstance(item, BaseExceptionGroup) and any(_caused_by_cap(inner) for inner in item.exceptions):
+            return True
+        item, seen = item.__cause__ or item.__context__, seen + 1
+    return False
+
+
+class EmptyForecast(RuntimeError):
+    """The forecaster returned no text."""
+
+
 # Added to a multiple choice forecast's reasoning when its final
 # probabilities could not be read and every option was given the same one.
 EQUAL_OPTIONS_NOTE = (
@@ -685,18 +717,60 @@ class GlassEarthBot(ForecastBot):
     async def _make_prediction_with(
         self, member: int, question: MetaculusQuestion, research: str
     ) -> ReasonedPrediction[PredictionTypes]:
+        """
+        One forecast of the ensemble, on research already paid for. A try
+        that fails (the model errors, returns nothing, or its answer cannot
+        be read) is tried again on the same research, MAIN_FORECAST_ATTEMPTS
+        times in all, and each failed try is an alert. A refusal by the daily
+        cap is never retried.
+        """
         _ensemble_member.set(member)
-        label = _member_label(self._ensemble_llm().model, member, self.ensemble_size)
-        try:
-            prediction = await self._make_prediction(question, research)
-        except Exception as e:
-            raise RuntimeError(f"{label} failed: {e.__class__.__name__}: {e}") from e
-        return prediction.model_copy(
-            update={"reasoning": f"{_MODEL_MARKER}{label}\n\n{prediction.reasoning}"}
-        )
+        steps = self._forecast_steps()
+        for number, (forecaster, kind) in enumerate(steps, start=1):
+            final = number == len(steps)
+            tokens = (_last_attempt.set(final), _forecaster_override.set(forecaster))
+            label = _member_label(self._ensemble_llm().model, member, self.ensemble_size)
+            try:
+                prediction = await self._make_prediction(question, research)
+            except Exception as e:
+                if final or isinstance(e, SpendCapReached) or _caused_by_cap(e):
+                    raise RuntimeError(f"{label} failed: {e.__class__.__name__}: {e}") from e
+                # The type only: the message can hold model output.
+                logger.warning(f"{label} failed on try {number} for {question.page_url}: {e.__class__.__name__}: {e}")
+                self._alert(
+                    "retry_used",
+                    question,
+                    f"try {number} of {len(steps)} with {_model_label(self._ensemble_llm().model)} "
+                    f"failed ({error_kind(e)}); the research is reused",
+                )
+                continue
+            finally:
+                _last_attempt.reset(tokens[0])
+                _forecaster_override.reset(tokens[1])
+            if kind == "fallback":
+                self._note_fallback(question, label)
+            return prediction.model_copy(
+                update={"reasoning": f"{_MODEL_MARKER}{label}\n\n{prediction.reasoning}"}
+            )
+        raise AssertionError("unreachable: the last step returns or raises")
+
+    def _forecast_steps(self) -> list[tuple[GeneralLlm | None, str]]:
+        """The tries one forecast gets, in order, as (model override or None for the route's model, kind)."""
+        return [(None, "main")] * MAIN_FORECAST_ATTEMPTS
+
+    def _note_fallback(self, question: MetaculusQuestion, label: str) -> None:
+        raise NotImplementedError("no fallback forecaster is configured")
 
     def _ensemble_llm(self) -> GeneralLlm:
-        return self._forecaster_llm()
+        override = _forecaster_override.get()
+        return override if override is not None else self._forecaster_llm()
+
+    async def _invoke_forecaster(self, prompt: str) -> str:
+        """The forecaster's reasoning for a prompt. No text is a failure, said as one, not parsed."""
+        reasoning = await self._ensemble_llm().invoke(prompt)
+        if not isinstance(reasoning, str) or not reasoning.strip():
+            raise EmptyForecast(f"{_model_label(self._ensemble_llm().model)} returned no text")
+        return reasoning
 
     @classmethod
     def _format_and_expand_research_summary(
@@ -1034,6 +1108,11 @@ class GlassEarthBot(ForecastBot):
             HELPER_MODEL, question_tokens + research_out, HELPER_MAX_TOKENS
         )
         forecasts_per_member = self._forecasts_per_member(question)
+        # One try per forecast, on purpose. A second try, or the fallback
+        # forecaster (_forecast_steps), gets no allowance of its own: it runs
+        # in whatever room the cap has left, and near the cap the meter
+        # refuses it (SpendCapReached), which is never retried. So retries
+        # cannot move the cap or what a question may go past it by.
         members = (
             self.ensemble_size
             * forecasts_per_member
@@ -1449,7 +1528,7 @@ class GlassEarthBot(ForecastBot):
         question: BinaryQuestion,
         prompt: str,
     ) -> ReasonedPrediction[float]:
-        reasoning = await self._ensemble_llm().invoke(prompt)
+        reasoning = await self._invoke_forecaster(prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         parsing_instructions = clean_indents(
             f"""
@@ -1537,7 +1616,7 @@ class GlassEarthBot(ForecastBot):
             {self._create_resolved_question_parsing_message()}
             """
         )
-        reasoning = await self._ensemble_llm().invoke(prompt)
+        reasoning = await self._invoke_forecaster(prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         # The parser returns the probabilities as written, and the bot checks
         # the names and the sum itself (option_parsing.py). Asking it for a
@@ -1554,9 +1633,18 @@ class GlassEarthBot(ForecastBot):
             predicted_option_list = option_list_from_raw(question.options, raw_option_list)
         except ValueError as error:
             # Nothing parsable after the tries, the samples disagreed, or the
-            # names or the sum were beyond repair. Every option equal is a
-            # forecast, where none would score worse, and the published
-            # reasoning says so.
+            # names or the sum were beyond repair. While the question has
+            # another try coming, this one fails and the next may do better.
+            if not _last_attempt.get():
+                raise
+            # On the last try, every option equal is a forecast, where none
+            # would score worse, and the published reasoning says so. It is
+            # an error alert all the same: an equal forecast is a weak one.
+            self._alert(
+                "equal_options_fallback",
+                question,
+                f"the option probabilities could not be read ({error_kind(error)}); every option was forecast equally",
+            )
             logger.warning(
                 f"Could not read the option probabilities for {question.page_url} "
                 f"({error.__class__.__name__}: {error}). Forecasting every option equally."
@@ -1636,7 +1724,7 @@ class GlassEarthBot(ForecastBot):
         question: NumericQuestion,
         prompt: str,
     ) -> ReasonedPrediction[NumericDistribution]:
-        reasoning = await self._ensemble_llm().invoke(prompt)
+        reasoning = await self._invoke_forecaster(prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         parsing_instructions = clean_indents(
             f"""
@@ -1731,7 +1819,7 @@ class GlassEarthBot(ForecastBot):
         question: DateQuestion,
         prompt: str,
     ) -> ReasonedPrediction[NumericDistribution]:
-        reasoning = await self._ensemble_llm().invoke(prompt)
+        reasoning = await self._invoke_forecaster(prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         parsing_instructions = clean_indents(
             f"""
