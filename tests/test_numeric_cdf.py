@@ -435,6 +435,54 @@ class OneMemberTests(unittest.TestCase):
             numeric.pooled_submission([numeric.settle_member(WRONG_UNITS, None, GRIDS["open"])], GRIDS["open"])
 
 
+class DiscreteMemberTests(unittest.TestCase):
+    """A probability for each outcome on a discrete question (SYNTHETIC: outcomes 0 to 10, open above)."""
+
+    FINE = ([0.02, 0.05, 0.10, 0.18, 0.22, 0.18, 0.10, 0.07, 0.04, 0.02, 0.01], 0.0, 0.01)
+    TOO_FEW = ([0.5, 0.5], 0.0, 0.0)
+    MOSTLY_ABOVE = ([0.01] * 11, 0.0, 0.89)
+
+    def test_the_format_lists_every_outcome_and_the_open_side(self):
+        lines = numeric.discrete_answer_format(GRIDS["discrete"]).splitlines()
+        self.assertEqual(len(lines), 12)
+        self.assertEqual((lines[0], lines[10], lines[11]), ("0: XX%", "10: XX%", "Above 10: XX%"))
+        with self.assertRaises(DistributionError):
+            numeric.discrete_answer_format(GRIDS["open"])
+        with self.assertRaises(DistributionError):
+            numeric.discrete_answer_format(Grid(Bounds(-0.5, 60.5, False, False, inbound_outcome_count=61)))
+
+    def test_the_checks_name_the_kind(self):
+        grid = GRIDS["discrete"]
+        pmf, below, above = self.FINE
+        self.assertIsNone(numeric.discrete_problem(pmf, grid, below=below, above=above))
+        self.assertEqual(numeric.discrete_problem(self.TOO_FEW[0], grid)[0], "invalid")
+        self.assertEqual(numeric.discrete_problem(self.MOSTLY_ABOVE[0], grid, above=0.89)[0], "range")
+        # Nothing can lie below a closed lower bound.
+        self.assertEqual(numeric.discrete_problem(pmf, grid, below=0.2, above=above)[0], "invalid")
+        self.assertEqual(numeric.discrete_problem([None] * 11, grid)[0], "invalid")
+
+    def test_one_re_ask_then_the_member_stands_or_is_dropped_and_the_pool_meets_the_limits(self):
+        grid = GRIDS["discrete"]
+        fine = numeric.settle_discrete_member(self.FINE, None, grid)
+        self.assertEqual((fine.dropped, fine.asked_again, fine.kind), (False, False, None))
+        fixed = numeric.settle_discrete_member(self.TOO_FEW, self.FINE, grid)
+        self.assertEqual((fixed.dropped, fixed.asked_again, fixed.kind), (False, True, "invalid"))
+        gone = numeric.settle_discrete_member(self.TOO_FEW, self.TOO_FEW, grid)
+        self.assertEqual((gone.dropped, gone.asked_again, gone.kind), (True, True, "invalid"))
+        unanswered = numeric.settle_discrete_member(self.TOO_FEW, None, grid)
+        self.assertEqual((unanswered.dropped, unanswered.kind), (True, "invalid"))
+        held = numeric.settle_discrete_member(self.MOSTLY_ABOVE, self.MOSTLY_ABOVE, grid)
+        self.assertEqual((held.dropped, held.asked_again, held.kind), (False, True, "range"))
+        cdf = numeric.pooled_submission([fine, fixed, gone], grid)
+        check_site_limits(cdf, grid.bounds)
+        self.assertEqual(len(cdf), 12)
+        self.assertEqual(cdf[0], 0.0)
+        self.assertGreaterEqual(1 - cdf[-1], numeric.TAIL_FLOOR - 1e-9)
+        # The most likely outcome (4) is still the most likely after the floors.
+        masses = steps_of(cdf)
+        self.assertEqual(masses.index(max(masses)), 4)
+
+
 class WholePathSweepTests(unittest.TestCase):
     """
     Many SYNTHETIC questions through the whole P2 path: three members each, stated tails, the checks, the pooled

@@ -724,6 +724,62 @@ def pooled_submission(members: Sequence[Member], grid: Grid) -> list[float]:
     return to_submission_p2(mixture(standing), grid)
 
 
+# A discrete question of up to PMF_MAX_OUTCOMES outcomes: a probability for each outcome (plan 1.7), and for
+# beyond each open bound. An answer is (probabilities, below, above). The outcomes are listed, so there is no
+# slip of units to look for: an answer is invalid, or mostly beyond a bound, or fine.
+
+
+def discrete_answer_format(grid: Grid) -> str:
+    """The lines a member's answer to such a question must end with."""
+    bounds = grid.bounds
+    if bounds.inbound_outcome_count is None or grid.outcomes > PMF_MAX_OUTCOMES:
+        raise DistributionError(f"A probability for each outcome is asked for up to {PMF_MAX_OUTCOMES} outcomes only")
+    values = grid.outcome_values()
+    lines = [f"Below {values[0]:g}: XX%"] if bounds.open_lower else []
+    lines += [f"{value:g}: XX%" for value in values]
+    if bounds.open_upper:
+        lines.append(f"Above {values[-1]:g}: XX%")
+    return "\n".join(lines)
+
+
+def discrete_problem(
+    pmf: Sequence[float], grid: Grid, *, below: float = 0.0, above: float = 0.0
+) -> tuple[str, str] | None:
+    """None when the probabilities pass; otherwise (kind, message), kind invalid or range, as member_problem."""
+    try:
+        cdf = cdf_from_pmf(pmf, grid, below=below, above=above)
+    except (ValueError, TypeError) as error:
+        return ("invalid", str(error))
+    beyond = range_check(cdf)
+    return ("range", beyond) if beyond else None
+
+
+def settle_discrete_member(
+    first: tuple[Sequence[float], float, float],
+    second: tuple[Sequence[float], float, float] | None,
+    grid: Grid,
+) -> Member:
+    """settle_member for a discrete answer: one re-ask; a second invalid answer drops the member."""
+
+    def problem(answer: tuple[Sequence[float], float, float]) -> tuple[str, str] | None:
+        return discrete_problem(answer[0], grid, below=answer[1], above=answer[2])
+
+    def build(answer: tuple[Sequence[float], float, float]) -> list[float]:
+        return cdf_from_pmf(answer[0], grid, below=answer[1], above=answer[2])
+
+    found = problem(first)
+    if found is None:
+        return Member(build(first), False, None)
+    if second is None:
+        if found[0] == "range":
+            return Member(build(first), False, "range")
+        return Member(None, False, found[0])
+    again = problem(second)
+    if again is None or again[0] == "range":
+        return Member(build(second), True, found[0])
+    return Member(None, True, again[0])
+
+
 def outcome_cell(location: float, points: int) -> int:
     """Metaculus's cell for an outcome: 0 below the range, 1 to n - 1 inside (a cell holds its upper edge), n above."""
     inner = points - 1
