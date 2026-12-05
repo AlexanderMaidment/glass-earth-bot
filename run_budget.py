@@ -1,0 +1,65 @@
+"""
+How long one run may keep starting questions.
+
+The forecast workflow gives the "Run bot" step a time limit (timeout-minutes
+in run_bot_on_tournament.yaml). A step that reaches it is killed where it
+stands: the question in hand is lost, and so is the end of the run, where the
+alerts are counted. So the run stops itself first: once it has been going for
+GLASS_EARTH_RUN_BUDGET_MINUTES (default 30), it starts no new question. The
+questions left are said in the run, one line each and one alert for the run,
+and the next run, 20 minutes later, takes them, closing soonest first.
+
+The budget must stay below the step's time limit by more than one question
+takes, so a question started just inside the budget can finish. A value the
+bot cannot use stops the run before it spends, like every other setting.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import time
+from typing import Callable
+
+RUN_BUDGET_ENV = "GLASS_EARTH_RUN_BUDGET_MINUTES"
+DEFAULT_RUN_BUDGET_MINUTES = 30
+MAX_RUN_BUDGET_MINUTES = 300
+
+
+class RunBudgetSettingError(ValueError):
+    """GLASS_EARTH_RUN_BUDGET_MINUTES has a value the bot cannot use, so the run stops."""
+
+
+def run_budget_minutes_from_env(override: str | None = None) -> int:
+    """Whole minutes a run may keep starting questions, from the environment or the default (30)."""
+    raw = override if override is not None else os.getenv(RUN_BUDGET_ENV)
+    # GitHub passes an unset repository variable as an empty string.
+    if raw is None or raw.strip() == "":
+        return DEFAULT_RUN_BUDGET_MINUTES
+    text = raw.strip()
+    if not re.fullmatch(r"[0-9]+", text) or not 1 <= int(text) <= MAX_RUN_BUDGET_MINUTES:
+        raise RunBudgetSettingError(
+            f"{RUN_BUDGET_ENV} must be a whole number of minutes from 1 to {MAX_RUN_BUDGET_MINUTES}, "
+            f"but it is {raw!r}. Leave it unset for the default of {DEFAULT_RUN_BUDGET_MINUTES}."
+        )
+    return int(text)
+
+
+class RunBudget:
+    """Counts from when it is made; used_up() is true once the minutes have passed."""
+
+    def __init__(self, minutes: int, clock: Callable[[], float] = time.monotonic) -> None:
+        if isinstance(minutes, bool) or not isinstance(minutes, int) or minutes < 1:
+            raise RunBudgetSettingError(f"The run budget must be a whole number of minutes, not {minutes!r}")
+        self.minutes = minutes
+        self._clock = clock
+        self._started = clock()
+
+    def used_up(self) -> bool:
+        return self._clock() - self._started >= self.minutes * 60
+
+    def describe(self) -> str:
+        return (
+            f"Run budget: this run starts no new question after {self.minutes} minutes "
+            f"({RUN_BUDGET_ENV}); the next run takes what is left."
+        )

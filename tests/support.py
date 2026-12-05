@@ -59,6 +59,7 @@ for _name in (
     "GLASS_EARTH_MINIBENCH_TOURNAMENT",
     "GLASS_EARTH_MARKET_PULSE_TOURNAMENT",
     "GLASS_EARTH_PRIZE_VALUES",
+    "GLASS_EARTH_RUN_BUDGET_MINUTES",
 ):
     os.environ.pop(_name, None)
 

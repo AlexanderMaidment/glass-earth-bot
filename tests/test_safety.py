@@ -47,7 +47,11 @@ class WorkflowGateTests(unittest.TestCase):
     def test_spending_workflows_share_one_queue_test_first_and_commit_spend(self):
         for name in ("run_bot_on_tournament.yaml", "run_bot_on_metaculus_cup.yaml", "test_bot.yaml"):
             body = text(WORKFLOWS / name)
-            self.assertIn("group: glass-earth-model-spend", body, name)
+            # The forecast workflow queues alone, so no other workflow can
+            # cancel a waiting forecast run; the rest share one queue.
+            group = "glass-earth-forecast" if name == "run_bot_on_tournament.yaml" else "glass-earth-model-spend"
+            self.assertEqual(re.findall(r"^\s*group:\s*(\S+)\s*$", body, re.M), [group], name)
+            self.assertIn("cancel-in-progress: false", body, name)
             self.assertIn("forecasts/spend.jsonl", body, name)
             self.assertLess(body.index("Run the offline tests"), body.index("- name: Run bot"), name)
             self.assertIn("GLASS_EARTH_DAILY_CAP_USD: ${{ vars.GLASS_EARTH_DAILY_CAP_USD }}", body, name)
@@ -122,13 +126,18 @@ class WorkflowGateTests(unittest.TestCase):
         self.assertTrue(text(REPO / "main.py").rstrip().endswith('if __name__ == "__main__":\n    sys.exit(main())'))
 
     def test_every_workflow_given_the_model_key_shares_the_spend_queue(self):
-        # Any workflow that can call a model, now or later, is in the one
-        # queue, tests first, passes the cap and commits what it spent.
+        # Any workflow that can call a model, now or later, queues: the
+        # forecast workflow alone in its own group, so that nothing else can
+        # cancel a waiting forecast run, and every other one in the shared
+        # group. Each runs its tests first, passes the cap and commits what
+        # it spent.
         for path in sorted(WORKFLOWS.glob("*.yaml")):
             body = text(path)
             if "secrets.OPENROUTER_API_KEY" not in body:
                 continue
-            self.assertIn("group: glass-earth-model-spend", body, path.name)
+            group = "glass-earth-forecast" if path.name == "run_bot_on_tournament.yaml" else "glass-earth-model-spend"
+            self.assertIn(f"group: {group}", body, path.name)
+            self.assertIn("cancel-in-progress: false", body, path.name)
             self.assertIn("forecasts/spend.jsonl", body, path.name)
             self.assertIn("- name: Run the offline tests", body, path.name)
             self.assertIn("GLASS_EARTH_DAILY_CAP_USD: ${{ vars.GLASS_EARTH_DAILY_CAP_USD }}", body, path.name)

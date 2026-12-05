@@ -5,12 +5,22 @@ on:
   schedule:
     - cron: "7,27,47 * * * *" # every 20 min, offset off the hour. Make sure to skip already-forecasted questions!
 
-# Glass Earth: one group for every workflow that can spend on models, so runs
-# never overlap and each one sees the spending of the runs before it (the
-# daily cap in spend.py reads forecasts/spend.jsonl). A run queued behind
-# another waits; GitHub cancels an older waiting run when a newer one queues.
+# Glass Earth: forecast runs have a group of their own. GitHub keeps one run
+# running and one waiting per group, and cancels the waiting run when a newer
+# one queues. While this workflow shared a group with the learning loop, the
+# Metaculus Cup and the test workflow, any of those could cancel a waiting
+# forecast run (and a forecast run could cancel theirs). Alone in its group, a
+# waiting forecast run can only be replaced by a newer forecast run, which
+# does the same work. Two forecast runs still never overlap, so each sees the
+# spending of the one before it (the daily cap in spend.py reads
+# forecasts/spend.jsonl).
+# The price: a forecast run may now overlap a run of another spending
+# workflow, and then neither sees what the other spends until it is
+# committed. The cap can be passed by at most what that other run spends
+# (the learning loop, once a day); the OpenRouter key's own limit is the hard
+# stop either way.
 concurrency:
-  group: glass-earth-model-spend
+  group: glass-earth-forecast
   cancel-in-progress: false
 
 
@@ -23,6 +33,13 @@ jobs:
     # Actions > Variables). Set it to false to pause again.
     if: vars.GLASS_EARTH_LIVE == 'true'
     runs-on: ubuntu-latest # determines the machine that will run the job - keep as is
+    # A run that hangs would hold the group, and every later forecast run,
+    # for GitHub's default of 6 hours. The job stops at 60 minutes. The bot
+    # step stops at 45, which leaves the last step time to commit what was
+    # forecast and spent; and the bot stops starting questions at 30
+    # (GLASS_EARTH_RUN_BUDGET_MINUTES, run_budget.py), so the step limit is
+    # for a run that hangs, not one that is busy.
+    timeout-minutes: 60
     permissions:
       contents: write # lets the last step commit forecasts/ledger.jsonl
     steps: # sets up the steps that will be run in order
@@ -57,6 +74,7 @@ jobs:
             exit 1
           fi
       - name: Run bot
+        timeout-minutes: 45
         run: |
           uv run python main.py
         # this reads the environment variables from the github repository.
@@ -106,10 +124,14 @@ jobs:
           # error-level alert ends the run with a failing exit code, so that
           # GitHub emails the owner, unless this is false (default: on).
           GLASS_EARTH_ALERTS: ${{ vars.GLASS_EARTH_ALERTS }}
+          # Minutes a run keeps starting questions (default 30); keep it well
+          # under this step's timeout-minutes.
+          GLASS_EARTH_RUN_BUDGET_MINUTES: ${{ vars.GLASS_EARTH_RUN_BUDGET_MINUTES }}
       - name: Commit the forecast ledger and spend record
         # Runs even if the bot step failed, so forecasts submitted and money
         # spent before the failure are still recorded, and so is the day a
         # run failed on purpose to warn of low OpenRouter credit.
         if: always()
+        timeout-minutes: 10
         run: |
           bash scripts/commit_and_push.sh "Ledger: forecasts submitted in run ${{ github.run_id }}" forecasts/ledger.jsonl forecasts/sealed_boxes.jsonl forecasts/spend.jsonl forecasts/credit_warnings.jsonl forecasts/alerts.jsonl

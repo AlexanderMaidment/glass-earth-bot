@@ -55,6 +55,7 @@ ALLOWED_STARTS = (
     "Setup: ",
     # The season settings (season.py): ids, slugs and a count.
     "Season: ",
+    "Run budget: ",
     "OpenRouter credit left on the bot's key: ",
     "::warning title=Low OpenRouter credit::",
     "Daily cap: ",
@@ -79,13 +80,13 @@ ALERT_LINE = re.compile(
 NOT_DUE_LINE = re.compile(r"^\d+ Market Pulse question\(s\) were not due for a new forecast\.$")
 QUESTION_LINE = re.compile(
     r"^Question (\d+|\?) \((https://www\.metaculus\.com/questions/\d+/?|no address)\): "
-    r"(posted|failed \([A-Za-z]+( \([A-Za-z, ]+\))?\)|skipped \((not open|already forecast|not due|daily cap)\))"
+    r"(posted|failed \([A-Za-z]+( \([A-Za-z, ]+\))?\)|skipped \((not open|already forecast|not due|daily cap|run time)\))"
     r"(, cost (US\$[0-9.]+ over \d+ model calls|Unknown \(\d+ of \d+ model calls had no reported cost; "
     r"at least US\$[0-9.]+\)))?$"
 )
 COUNTS_LINE = re.compile(
     r"^Questions: \d+ found, \d+ selected, \d+ skipped \(\d+ not open, \d+ already forecast, "
-    r"\d+ not due, \d+ daily cap\), \d+ posted, \d+ failed\.$"
+    r"\d+ not due, \d+ daily cap(, \d+ run time)?\), \d+ posted, \d+ failed\.$"
 )
 STOPPED_LINE = re.compile(r"^Stopped: [A-Za-z]+( \([A-Za-z, ]+\))?\. The details are only in the run's log file on the runner\.$")
 # Written while the test harness imports forecasting-tools, before the run

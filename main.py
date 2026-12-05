@@ -97,6 +97,7 @@ from routing import (
     high_value_model_from_env,
     prize_value_usd,
 )
+from run_budget import RunBudget, run_budget_minutes_from_env
 from run_log import (
     DETAILS,
     LOG_FORMAT,
@@ -484,8 +485,12 @@ class GlassEarthBot(ForecastBot):
         question_reservation_usd: Decimal | None = None,
         ledger_key: bytes | None = None,
         alerts: AlertBook | None = None,
+        run_budget: RunBudget | None = None,
         **kwargs: Any,
     ) -> None:
+        # How long this run may keep starting questions (run_budget.py). None
+        # means no limit, which is what a bot built outside run() gets.
+        self.run_budget = run_budget
         # Every skip and every failed question is an alert, raised inside the
         # run (alerts.py). Unless given, the book follows the run: the
         # committed file for a live run on GitHub Actions, an ignored one
@@ -1099,9 +1104,17 @@ class GlassEarthBot(ForecastBot):
             skip_counts = Counter(reason for _, reason in skips)
             for question, reason in skips:
                 note(self._outcome_line(question, skipped(reason)))
-            posted = failures = 0
+            posted = failures = left_for_next_run = 0
             started = datetime.now(timezone.utc)
             for question, reason in soonest_to_close_first(selected):
+                if self.run_budget is not None and self.run_budget.used_up():
+                    # The run stops itself before the workflow's time limit
+                    # can kill it mid-question (run_budget.py). Nothing is
+                    # spent; the next run takes the question.
+                    left_for_next_run += 1
+                    skip_counts["run time"] += 1
+                    note(self._outcome_line(question, skipped("run time")))
+                    continue
                 if _closed_since(question, started, datetime.now(timezone.utc)):
                     # Nothing can be published on it now, so nothing is spent.
                     logger.warning(f"Not forecasting {question.page_url}: it closed during this run")
@@ -1159,6 +1172,16 @@ class GlassEarthBot(ForecastBot):
                     _current_route.reset(tokens[0])
                     _forecast_reason.reset(tokens[1])
                     current_question.reset(tokens[2])
+            if left_for_next_run:
+                assert self.run_budget is not None
+                logger.warning(f"Run budget reached: {left_for_next_run} question(s) left for the next run")
+                self.alerts.add(
+                    "left_for_next_run",
+                    detail=(
+                        f"{left_for_next_run} question(s) not started: this run reached its time "
+                        f"budget of {self.run_budget.minutes} minutes"
+                    ),
+                )
             note(
                 counts_line(
                     found=len(questions),
@@ -2101,6 +2124,7 @@ def run(
         # run needs none.
         ledger_key = ledger_key_from_env() if publish_to_metaculus else None
         alerts_on = alerts_enabled_from_env()
+        run_budget_minutes = run_budget_minutes_from_env()
     except ValueError as error:
         raise SystemExit(f"Stopped before forecasting: {error}") from error
 
@@ -2113,6 +2137,9 @@ def run(
     print_startup_banner(run_mode, will_publish=publish_to_metaculus, out=show)
     show(setup_text(ensemble_size, high_value_model))
     show(describe_season(season, pulse_on))
+    # The run's clock starts here, so the budget covers every target.
+    run_budget = RunBudget(run_budget_minutes)
+    show(run_budget.describe())
 
     # What is left on the OpenRouter key, from OpenRouter's free key check. A
     # check that fails gives Unknown and the run carries on; the key's own
@@ -2156,6 +2183,7 @@ def run(
         question_reservation_usd=question_reservation,
         ledger_key=ledger_key,
         alerts=alert_book,
+        run_budget=run_budget,
         research_reports_per_question=1,
         use_research_summary_to_forecast=False,
         publish_reports_to_metaculus=publish_to_metaculus,

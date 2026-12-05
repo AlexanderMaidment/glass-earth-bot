@@ -61,6 +61,7 @@ KINDS: dict[str, tuple[str, str]] = {
     "listing_failed": ("error", "Tournament could not be listed"),
     "no_prize_value": ("error", "Season questions have no prize value"),
     "season_empty": ("warning", "Season tournament has no open question"),
+    "left_for_next_run": ("warning", "Questions left for the next run"),
     "retry_used": ("warning", "Forecast needed a retry"),
     "fallback_forecaster": ("warning", "Fallback forecaster used"),
     "equal_options_fallback": ("error", "Every option given the same probability"),

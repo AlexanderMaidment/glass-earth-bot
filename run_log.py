@@ -55,7 +55,11 @@ PUBLIC_EXIT_STARTS = (
     "Listing test failed:",
 )
 # Why a question was not forecast, in the order the counts give them.
-SKIP_REASONS = ("not open", "already forecast", "not due", "daily cap")
+SKIP_REASONS = ("not open", "already forecast", "not due", "daily cap", "run time")
+# Reasons the counts line gives only when they happened, so a usual run reads
+# as it always did. "run time": the run reached its time budget (run_budget.py)
+# and left the question for the next run.
+RARE_SKIP_REASONS = ("run time",)
 DETAILS = "The details are only in the run's log file on the runner."
 
 _console: TextIO | None = None
@@ -133,7 +137,11 @@ def question_line(question_id: Any, url: Any, post_id: Any, outcome: str, cost: 
 def counts_line(
     *, found: int, selected: int, skips: Mapping[str, int], posted: int, failures: int, publishing: bool
 ) -> str:
-    reasons = ", ".join(f"{skips.get(reason, 0)} {reason}" for reason in SKIP_REASONS)
+    reasons = ", ".join(
+        f"{skips.get(reason, 0)} {reason}"
+        for reason in SKIP_REASONS
+        if reason not in RARE_SKIP_REASONS or skips.get(reason, 0)
+    )
     verb = "posted" if publishing else "forecast in a dry run"
     return (
         f"Questions: {found} found, {selected} selected, {sum(skips.values())} skipped "
