@@ -99,6 +99,8 @@ class FallbackTests(OfflineTestCase):
         self.assertEqual([entry["model"] for entry in line["model_forecasts"]], ["openai/gpt-6.1-terra"])
         self.assertEqual(line["models_without_forecast"], ["anthropic/claude-opus-5.5"])
         self.assertIn("the fallback forecaster", line["combined_by"])
+        # The record's one model field agrees: it names the model that forecast.
+        self.assertEqual(line["forecaster_model"], "openai/gpt-6.1-terra")
         # Its calls are metered under their own purpose.
         spend = self.read_jsonl("forecasts/dry_run/spend.jsonl") or self.read_jsonl("forecasts/spend.jsonl")
         self.assertIn("forecaster_fallback", {entry.get("purpose") for entry in spend})
@@ -117,6 +119,8 @@ class FallbackTests(OfflineTestCase):
         self.assertNotIsInstance(report, BaseException)
         self.assertEqual(self.calls_to(TERRA), [])
         self.assertIn("1 forecast from anthropic/claude-opus-5.5", report.explanation)
+        line = self.read_jsonl("forecasts/dry_run/ledger.jsonl")[0]
+        self.assertEqual(line["forecaster_model"], "anthropic/claude-opus-5.5")
         self.assertNotIn("fallback", report.explanation)
 
     def test_the_question_fails_only_when_the_fallback_fails_too(self):

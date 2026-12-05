@@ -1618,6 +1618,12 @@ class GlassEarthBot(ForecastBot):
             _member_label(forecaster, member, self.ensemble_size)
             for member in range(1, self.ensemble_size + 1)
         ]
+        # The record's one model field names the model that made the forecast:
+        # the fallback forecaster when every forecast that stands is its own.
+        made_by = forecaster
+        from_fallback = self._fallback_forecasts.get(question.id_of_question, 0)
+        if self.fallback_forecaster and model_forecasts and from_fallback >= len(model_forecasts):
+            made_by = self.fallback_forecaster
         route = _current_route.get()
         cost = self.meter.question_cost(question.id_of_question)
         return {
@@ -1643,7 +1649,7 @@ class GlassEarthBot(ForecastBot):
             "models_without_forecast": [
                 label for label in expected_members if label not in models_with_forecast
             ],
-            "forecaster_model": _model_label(forecaster),
+            "forecaster_model": _model_label(made_by),
             "route": route.reason if route is not None else None,
             "forecast_reason": _forecast_reason.get(),
             "cost_usd": cost.as_text(),
