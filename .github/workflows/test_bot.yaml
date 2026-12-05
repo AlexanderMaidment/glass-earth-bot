@@ -100,4 +100,4 @@ jobs:
         # credit records the day in forecasts/credit_warnings.jsonl.
         if: always()
         run: |
-          bash scripts/commit_and_push.sh "Ledger: test-area run ${{ github.run_id }}" forecasts/ledger.jsonl forecasts/sealed_boxes.jsonl forecasts/spend.jsonl forecasts/credit_warnings.jsonl
+          bash scripts/commit_and_push.sh "Ledger: test-area run ${{ github.run_id }}" forecasts/ledger.jsonl forecasts/sealed_boxes.jsonl forecasts/spend.jsonl forecasts/credit_warnings.jsonl forecasts/alerts.jsonl forecasts/pending_comments.jsonl

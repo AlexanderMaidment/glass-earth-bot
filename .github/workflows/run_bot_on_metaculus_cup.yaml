@@ -95,4 +95,4 @@ jobs:
         # purpose to warn of low OpenRouter credit.
         if: always()
         run: |
-          bash scripts/commit_and_push.sh "Ledger: forecasts submitted in run ${{ github.run_id }}" forecasts/ledger.jsonl forecasts/sealed_boxes.jsonl forecasts/spend.jsonl forecasts/credit_warnings.jsonl
+          bash scripts/commit_and_push.sh "Ledger: forecasts submitted in run ${{ github.run_id }}" forecasts/ledger.jsonl forecasts/sealed_boxes.jsonl forecasts/spend.jsonl forecasts/credit_warnings.jsonl forecasts/alerts.jsonl forecasts/pending_comments.jsonl

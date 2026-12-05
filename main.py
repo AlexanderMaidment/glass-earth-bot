@@ -68,6 +68,20 @@ from guardrails import (
     guard_option_list,
     multiple_choice_floor,
 )
+from comments import (
+    MAX_WAIT,
+    MAX_WAITING_PER_RUN,
+    PENDING_FILE,
+    PendingComments,
+    comment_in_listing,
+    forecast_values_in_post,
+    open_comment,
+    read_back_from_env,
+    same_forecast,
+    sent_values,
+    waited_too_long,
+)
+from comments import describe as describe_read_back
 from ledger import (
     DRY_RUN_LEDGER_PATH,
     LEDGER_PATH,
@@ -133,6 +147,7 @@ from sealed_ledger import (
     KEY_ENV,
     LedgerKeyError,
     PostStatuses,
+    SealError,
     append_json_line,
     check_ledger_key,
     ledger_key_from_env,
@@ -557,8 +572,24 @@ class GlassEarthBot(ForecastBot):
         run_budget: RunBudget | None = None,
         fallback_forecaster: str | None = FALLBACK_FROM_ENV,
         degrade_before_skip: bool | None = None,
+        read_back: bool | None = None,
         **kwargs: Any,
     ) -> None:
+        # Comments whose post failed (comments.py): tried again at the end of
+        # the run, then kept sealed for the next one. Read-back of what was
+        # published is off unless given or set in the environment.
+        if read_back is None:
+            read_back = read_back_from_env()
+        if not isinstance(read_back, bool):
+            raise TypeError("read_back must be True or False")
+        self.read_back = read_back
+        self._read_back_stopped = False
+        self.pending_comments = PendingComments()
+        self._waiting_comments_tried = False
+        # (post id, comment text, why it is being tried again)
+        self._comments_to_retry: list[tuple[int, str, str]] = []
+        self._questions_by_post: dict[int, MetaculusQuestion] = {}
+        self._accepted_payloads: dict[int, dict[str, Any]] = {}
         # Whether a question the cap has no room for is forecast on the
         # cheaper path before it is skipped (routing.py). Unless given, from
         # the environment.
@@ -680,6 +711,8 @@ class GlassEarthBot(ForecastBot):
         self.skipped_not_due: list[str] = []
         if isinstance(self.metaculus_client, LedgerClient):
             self.metaculus_client.on_forecast_accepted = self._record_submitted_forecast
+            self.metaculus_client.on_comment_failed = self._comment_failed
+            self.metaculus_client.on_comment_accepted = self._comment_accepted
         elif self.publish_reports_to_metaculus:
             raise ValueError(
                 "Publishing needs a LedgerClient, so that every submitted forecast is recorded"
@@ -1327,6 +1360,8 @@ class GlassEarthBot(ForecastBot):
         reports: list[ForecastReport | BaseException] = []
         publishing = self.publish_reports_to_metaculus
         with self.meter.one_batch_at_a_time():
+            # Comments an earlier run could not post go first (comments.py).
+            self._post_waiting_comments()
             selected, skips = self._select_questions(questions)
             # Each question's outcome as a content-free line (run_log.note):
             # in the console of a live run on GitHub Actions, in the log of
@@ -1414,6 +1449,8 @@ class GlassEarthBot(ForecastBot):
                     note(self._outcome_line(question, failed(e), self._cost_text(question)))
                     self._alert("question_failed", question, error_kind(e))
                     if not return_exceptions:
+                        # The run ends here; comments still owed are settled first.
+                        self._retry_failed_comments()
                         raise
                     reports.append(e)
                 finally:
@@ -1421,6 +1458,9 @@ class GlassEarthBot(ForecastBot):
                     _forecast_reason.reset(tokens[1])
                     current_question.reset(tokens[2])
                     _degraded.reset(tokens[3])
+            # A comment whose post failed gets one more try, then waits for
+            # the next run (comments.py).
+            self._retry_failed_comments()
             if left_for_next_run:
                 assert self.run_budget is not None
                 logger.warning(f"Run budget reached: {left_for_next_run} question(s) left for the next run")
@@ -1451,6 +1491,9 @@ class GlassEarthBot(ForecastBot):
     async def _run_individual_question(
         self, question: MetaculusQuestion
     ) -> ForecastReport:
+        if question.id_of_post is not None:
+            # Kept until the end of the batch, for a comment tried again then.
+            self._questions_by_post[question.id_of_post] = question
         try:
             report = await super()._run_individual_question(question)
             if not self.publish_reports_to_metaculus:
@@ -1559,6 +1602,7 @@ class GlassEarthBot(ForecastBot):
             # Never a full line in the public ledger.
             raise LedgerKeyError(f"Publishing needs the ledger key ({KEY_ENV}) to seal the ledger.")
         context = self._ledger_contexts.get(question_id, {})
+        self._accepted_payloads[question_id] = dict(final_forecast)
         sealed = seal_entry(
             ledger_entry(
                 question_id=question_id,
@@ -1574,6 +1618,179 @@ class GlassEarthBot(ForecastBot):
             f"Ledger: sealed the forecast submitted on question {question_id} "
             f"(seal {sealed.line['seal_sha256'][:12]})"
         )
+
+    ############################ COMMENTS AND READ-BACK ############################
+
+    def _alert_post(self, kind: str, post_id: int, question_id: int | None, detail: str) -> None:
+        """An alert about a post: with its question when this run forecast it."""
+        question = self._questions_by_post.get(post_id)
+        if question is not None:
+            self._alert(kind, question, detail)
+            return
+        self.alerts.add(
+            kind,
+            question_id=question_id,
+            post_id=post_id,
+            url=f"https://www.metaculus.com/questions/{post_id}/",
+            detail=detail,
+        )
+
+    def _comment_failed(self, post_id: int, text: str, error: Exception) -> None:
+        """The forecast is in and its comment's post failed: try again at the end of the run."""
+        logger.warning(
+            f"The comment on post {post_id} failed ({error_kind(error)}); "
+            "it is tried again at the end of the run"
+        )
+        self._comments_to_retry.append((post_id, text, error_kind(error)))
+
+    def _comment_accepted(self, post_id: int, text: str) -> None:
+        if self.read_back and not self._read_back_stopped:
+            self._read_back(post_id, text)
+
+    def _stop_read_back(self, post_id: int, why: str) -> None:
+        self._read_back_stopped = True
+        self._alert_post(
+            "read_back_unavailable", post_id, None, f"{why}; read-back is off for the rest of this run"
+        )
+
+    def _read_back(self, post_id: int, text: str) -> None:
+        """
+        Read back what was just published (comments.py). The alerts name the
+        question and never a number: the forecast stays sealed. Anything the
+        bot cannot read or understand stops read-back for the run; only a
+        clear "the comment is not there" has it posted again.
+        """
+        client = self.metaculus_client
+        assert isinstance(client, LedgerClient)
+        try:
+            post = client.get_post_json(post_id)
+            listing = client.get_comments_json(post_id)
+        except Exception as error:
+            self._stop_read_back(post_id, f"the read failed ({error_kind(error)})")
+            return
+        question = self._questions_by_post.get(post_id)
+        question_ids = _question_ids_submitted_for(question) if question is not None else []
+        for question_id in question_ids:
+            payload = self._accepted_payloads.get(question_id)
+            if payload is None:
+                continue
+            sent = sent_values(payload)
+            shown = forecast_values_in_post(post, question_id)
+            if sent is None or shown is False:
+                self._stop_read_back(post_id, "the post's answer was not in the shape expected")
+                return
+            if shown is None:
+                self._alert_post(
+                    "forecast_mismatch",
+                    post_id,
+                    question_id,
+                    "Metaculus accepted the forecast but shows none of ours on the question",
+                )
+            elif not same_forecast(sent, shown):  # type: ignore[arg-type]
+                self._alert_post(
+                    "forecast_mismatch",
+                    post_id,
+                    question_id,
+                    "the forecast Metaculus shows is not the one sent",
+                )
+        found = comment_in_listing(listing, text)
+        if found is None:
+            self._stop_read_back(post_id, "the comments answer was not in the shape expected")
+        elif not found:
+            self._comments_to_retry.append((post_id, text, "accepted, but not there on read-back"))
+
+    def _post_waiting_comments(self) -> None:
+        """Comments an earlier run could not post: try them once per run, before forecasting."""
+        client = self.metaculus_client
+        if (
+            self._waiting_comments_tried
+            or not self.publish_reports_to_metaculus
+            or self._ledger_key is None
+            or not isinstance(client, LedgerClient)
+        ):
+            return
+        self._waiting_comments_tried = True
+        tried = 0
+        blocked = False
+        for line in self.pending_comments.waiting():
+            post_id, question_id = line["post_id"], line.get("question_id")
+            if waited_too_long(line):
+                self.pending_comments.settle(line, "given up")
+                self._alert_post(
+                    "comment_missing",
+                    post_id,
+                    question_id,
+                    f"given up after waiting {MAX_WAIT.days} days; the forecast stands without its comment",
+                )
+                continue
+            if blocked or tried >= MAX_WAITING_PER_RUN:
+                self._alert_post("comment_missing", post_id, question_id, "still waiting for a later run")
+                continue
+            try:
+                text = open_comment(line, self._ledger_key)
+            except SealError:
+                self.pending_comments.settle(line, "unreadable")
+                self._alert_post(
+                    "comment_missing",
+                    post_id,
+                    question_id,
+                    "the waiting comment does not open with the ledger key; given up",
+                )
+                continue
+            tried += 1
+            try:
+                client.post_comment_now(post_id, text)
+            except Exception as error:
+                # One failure is enough for this run: each can take minutes.
+                blocked = True
+                self._alert_post(
+                    "comment_missing",
+                    post_id,
+                    question_id,
+                    f"still waiting: the post failed again ({error_kind(error)})",
+                )
+                continue
+            self.pending_comments.settle(line, "posted")
+            self._alert_post("comment_reposted", post_id, question_id, "posted by a later run")
+
+    def _retry_failed_comments(self) -> None:
+        """Comments whose post failed in this run: one more try, then they wait for the next run."""
+        failed, self._comments_to_retry = self._comments_to_retry, []
+        client = self.metaculus_client
+        blocked = not isinstance(client, LedgerClient)
+        for post_id, text, why in failed:
+            question = self._questions_by_post.get(post_id)
+            question_id = question.id_of_question if question is not None else None
+            if not blocked:
+                try:
+                    client.post_comment_now(post_id, text)  # type: ignore[union-attr]
+                except Exception as error:
+                    # One failure is enough for this run: each can take minutes.
+                    blocked = True
+                    why = f"{why}, then {error_kind(error)}"
+                else:
+                    self._alert_post(
+                        "comment_reposted",
+                        post_id,
+                        question_id,
+                        f"posted at the end of the run; the first try: {why}",
+                    )
+                    continue
+            if self._ledger_key is not None:
+                self.pending_comments.add(
+                    post_id=post_id, question_id=question_id, text=text, key=self._ledger_key
+                )
+                where = f"it waits, sealed, in {PENDING_FILE} for the next run"
+            else:
+                where = "it could not be kept for the next run (no ledger key)"
+            self._alert_post(
+                "comment_missing",
+                post_id,
+                question_id,
+                f"the forecast is in; its comment did not get there ({why}); {where}",
+            )
+        self._questions_by_post.clear()
+        self._accepted_payloads.clear()
 
     def _record_dry_run_forecast(self, report: ForecastReport) -> None:
         question_id = report.question.id_of_question
@@ -2388,6 +2605,7 @@ def run(
         run_budget_minutes = run_budget_minutes_from_env()
         fallback_forecaster = fallback_forecaster_from_env()
         degrade = degrade_from_env()
+        read_back = read_back_from_env()
     except ValueError as error:
         raise SystemExit(f"Stopped before forecasting: {error}") from error
 
@@ -2401,6 +2619,7 @@ def run(
     show(setup_text(ensemble_size, high_value_model))
     show(fallback_text(fallback_forecaster))
     show(degrade_text(degrade, fallback_forecaster, question_reservation))
+    show(describe_read_back(read_back))
     show(describe_season(season, pulse_on))
     # The run's clock starts here, so the budget covers every target.
     run_budget = RunBudget(run_budget_minutes)
@@ -2451,6 +2670,7 @@ def run(
         run_budget=run_budget,
         fallback_forecaster=fallback_forecaster,
         degrade_before_skip=degrade,
+        read_back=read_back,
         research_reports_per_question=1,
         use_research_summary_to_forecast=False,
         publish_reports_to_metaculus=publish_to_metaculus,
@@ -2461,6 +2681,10 @@ def run(
         skip_previously_forecasted_questions=True,
         extra_metadata_in_explanation=True,
     )
+
+    # Comments an earlier run could not post go first, whether or not any
+    # question is open now (comments.py). Only a publishing run posts.
+    bot._post_waiting_comments()
 
     # Before forecasting, a live run reveals the sealed forecasts whose
     # questions Metaculus now reports closed or resolved.

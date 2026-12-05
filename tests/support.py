@@ -62,6 +62,7 @@ for _name in (
     "GLASS_EARTH_RUN_BUDGET_MINUTES",
     "GLASS_EARTH_FALLBACK_FORECASTER",
     "GLASS_EARTH_DEGRADE_BEFORE_SKIP",
+    "GLASS_EARTH_READ_BACK",
 ):
     os.environ.pop(_name, None)
 
@@ -283,6 +284,19 @@ class FakeMetaculus:
         self.posts_page = posts_page or {"next": None, "previous": None, "results": []}
         self.gets: list[tuple[str, Any]] = []
         self.posts: list[tuple[str, Any]] = []
+        # Comments (tests/test_comments.py): how many of the next comment
+        # posts are refused, and with which status (4xx other than 429 is
+        # not retried by the library, so no test waits).
+        self.fail_comment_posts = 0
+        self.refuse_comments_on: set[int] = set()
+        self.comment_posts_refused = 0
+        self.comment_fail_status = 403
+        self.comments_accepted: list[dict[str, Any]] = []
+        # Read-back: whether a post shows our accepted forecast, and what the
+        # comments listing answers (None: the comments accepted so far).
+        self.show_my_forecasts = False
+        self.comments_listing: Any = None
+        self.fail_read_back_status: int | None = None
 
     @staticmethod
     def _response(payload: Any, status: int = 200) -> requests.Response:
@@ -297,15 +311,42 @@ class FakeMetaculus:
         assert headers.get("Authorization") == f"Token {FAKE_TOKEN}"
         if url.endswith("/posts/"):
             return self._response(copy.deepcopy(self.posts_page))
+        if url.endswith("/comments/"):
+            if self.fail_read_back_status is not None:
+                return self._response({"detail": "SYNTHETIC refusal"}, self.fail_read_back_status)
+            if self.comments_listing is not None:
+                return self._response(copy.deepcopy(self.comments_listing))
+            on_post = (params or {}).get("post")
+            return self._response(
+                {"results": [c for c in self.comments_accepted if c["on_post"] == on_post]}
+            )
         match = re.search(r"/posts/(\d+)/$", url)
         if match:
             for post in self.posts_page["results"]:
                 if post["id"] == int(match.group(1)):
-                    return self._response(copy.deepcopy(post))
+                    shown = copy.deepcopy(post)
+                    if self.show_my_forecasts and isinstance(shown.get("question"), dict):
+                        shown["question"]["my_forecasts"] = self._my_forecasts(shown["question"]["id"])
+                    return self._response(shown)
             return self._response({"detail": "not found"}, 404)
         raise AssertionError(f"Unexpected GET {url}")
 
+    def _my_forecasts(self, question_id: int) -> dict[str, Any]:
+        """Our latest accepted forecast on a binary question, as a post shows it."""
+        latest = None
+        for forecast in self.forecasts():
+            if forecast.get("question") == question_id and "probability_yes" in forecast:
+                yes = forecast["probability_yes"]
+                latest = {"forecast_values": [1 - yes, yes]}
+        return {"latest": latest, "history": []}
+
     def post(self, url: str, json: Any = None, **kwargs: Any) -> requests.Response:
+        if url.endswith("/comments/create/"):
+            if self.fail_comment_posts > 0 or json.get("on_post") in self.refuse_comments_on:
+                self.fail_comment_posts = max(0, self.fail_comment_posts - 1)
+                self.comment_posts_refused += 1
+                return self._response({"detail": "SYNTHETIC refusal"}, self.comment_fail_status)
+            self.comments_accepted.append(dict(json))
         self.posts.append((url, json))
         return self._response({}, 201)
 

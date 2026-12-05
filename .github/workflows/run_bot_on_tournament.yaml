@@ -135,6 +135,11 @@ jobs:
           # Minutes a run keeps starting questions (default 30); keep it well
           # under this step's timeout-minutes.
           GLASS_EARTH_RUN_BUDGET_MINUTES: ${{ vars.GLASS_EARTH_RUN_BUDGET_MINUTES }}
+          # Read-back (comments.py): read each forecast and comment back after
+          # posting. Unset or false: off, until the comments answer has been
+          # checked against the live site. A comment whose post fails is
+          # tried again and kept sealed for the next run either way.
+          GLASS_EARTH_READ_BACK: ${{ vars.GLASS_EARTH_READ_BACK }}
       - name: Commit the forecast ledger and spend record
         # Runs even if the bot step failed, so forecasts submitted and money
         # spent before the failure are still recorded, and so is the day a
@@ -142,4 +147,4 @@ jobs:
         if: always()
         timeout-minutes: 10
         run: |
-          bash scripts/commit_and_push.sh "Ledger: forecasts submitted in run ${{ github.run_id }}" forecasts/ledger.jsonl forecasts/sealed_boxes.jsonl forecasts/spend.jsonl forecasts/credit_warnings.jsonl forecasts/alerts.jsonl
+          bash scripts/commit_and_push.sh "Ledger: forecasts submitted in run ${{ github.run_id }}" forecasts/ledger.jsonl forecasts/sealed_boxes.jsonl forecasts/spend.jsonl forecasts/credit_warnings.jsonl forecasts/alerts.jsonl forecasts/pending_comments.jsonl

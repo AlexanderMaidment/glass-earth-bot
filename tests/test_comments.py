@@ -1,0 +1,343 @@
+"""
+Comments that did not reach Metaculus, and read-back (comments.py, ledger.py,
+main.py): a failed comment never fails its question; it is tried again at the
+end of the run, then kept sealed for the next run, and every step is an
+alert. Read-back is off unless switched on, and what it cannot read never
+posts a comment twice. All questions, answers and replies are SYNTHETIC;
+nothing reaches the network.
+"""
+
+import contextlib
+import io
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import comments
+import main
+from comments import PendingComments, open_comment, seal_comment
+from sealed_ledger import SealError, append_json_line
+from support import FAKE_LEDGER_KEY, FAKE_LEDGER_KEY_TEXT, OfflineTestCase
+from test_bot_batch import binary_post
+
+PENDING = "forecasts/pending_comments.jsonl"
+OTHER_KEY = b"SYNTHETIC-other-key-for-tests!!!"
+
+
+class PureFunctionTests(OfflineTestCase):
+    def test_the_setting_is_off_unless_switched_on(self):
+        self.assertFalse(comments.read_back_from_env(""))
+        self.assertFalse(comments.read_back_from_env("false"))
+        self.assertTrue(comments.read_back_from_env(" TRUE "))
+        self.assertFalse(comments.DEFAULT_READ_BACK)
+        for bad in ("yes", "1", "on"):
+            with self.assertRaises(comments.ReadBackSettingError, msg=bad):
+                comments.read_back_from_env(bad)
+
+    def test_a_sealed_comment_opens_only_with_its_key_and_shows_no_text(self):
+        text = "SYNTHETIC reasoning that must stay sealed until the question closes."
+        line = seal_comment(post_id=7001, question_id=70001, text=text, key=FAKE_LEDGER_KEY)
+        self.assertEqual(
+            set(line), {"post_id", "question_id", "added_at_utc", "seal_sha256", "box"}
+        )
+        self.assertNotIn("SYNTHETIC", str(line))
+        self.assertEqual(open_comment(line, FAKE_LEDGER_KEY), text)
+        with self.assertRaises(SealError):
+            open_comment(line, OTHER_KEY)
+        with self.assertRaises(SealError):
+            open_comment(dict(line, post_id=7002), FAKE_LEDGER_KEY)
+
+    def test_waiting_leaves_out_what_is_settled_and_survives_a_bad_line(self):
+        book = PendingComments(PENDING)
+        self.assertEqual(book.waiting(), [])
+        first = book.add(post_id=7001, question_id=70001, text="SYNTHETIC one", key=FAKE_LEDGER_KEY)
+        second = book.add(post_id=7002, question_id=70002, text="SYNTHETIC two", key=FAKE_LEDGER_KEY)
+        book.settle(first, "posted")
+        self.assertEqual([line["post_id"] for line in book.waiting()], [second["post_id"]])
+        with open(PENDING, "a", encoding="utf-8") as file:
+            file.write("{not json\n")
+        # One unreadable line loses nothing else.
+        self.assertEqual([line["post_id"] for line in book.waiting()], [second["post_id"]])
+
+    def test_what_a_post_shows_of_our_forecast(self):
+        post = {"question": {"id": 5, "my_forecasts": {"latest": {"forecast_values": [0.7, 0.3]}}}}
+        self.assertEqual(comments.forecast_values_in_post(post, 5), [0.7, 0.3])
+        self.assertIsNone(
+            comments.forecast_values_in_post({"question": {"id": 5, "my_forecasts": {"latest": None}}}, 5)
+        )
+        group = {"group_of_questions": {"questions": [{"id": 6, "my_forecasts": {"latest": {"forecast_values": [0.1, 0.9]}}}]}}
+        self.assertEqual(comments.forecast_values_in_post(group, 6), [0.1, 0.9])
+        # Not there, or another shape: nothing can be said.
+        for unknown in (None, [], {"question": {"id": 9}}, {"question": {"id": 5}},
+                        {"question": {"id": 5, "my_forecasts": {"latest": {"forecast_values": "x"}}}}):
+            self.assertIs(comments.forecast_values_in_post(unknown, 5), False, unknown)
+
+    def test_the_same_forecast_within_rounding_and_in_any_order_of_options(self):
+        self.assertEqual(comments.sent_values({"probability_yes": 0.3}), [0.7, 0.3])
+        self.assertEqual(
+            comments.sent_values({"probability_yes_per_category": {"A": 0.2, "B": 0.8}}), [0.2, 0.8]
+        )
+        self.assertEqual(comments.sent_values({"continuous_cdf": [0.0, 0.5, 1.0]}), [0.0, 0.5, 1.0])
+        self.assertIsNone(comments.sent_values({"something_else": 1}))
+        self.assertTrue(comments.same_forecast([0.7, 0.3], [0.7000000001, 0.3]))
+        self.assertTrue(comments.same_forecast([0.2, 0.8], [0.8, 0.2]))
+        self.assertFalse(comments.same_forecast([0.7, 0.3], [0.6, 0.4]))
+        self.assertFalse(comments.same_forecast([0.7, 0.3], [0.7, 0.2, 0.1]))
+
+    def test_a_comment_is_found_only_in_a_listing_of_the_shape_expected(self):
+        text = "SYNTHETIC comment\n\nwith   two paragraphs"
+        self.assertTrue(
+            comments.comment_in_listing({"results": [{"text": "SYNTHETIC comment with two paragraphs"}]}, text)
+        )
+        self.assertFalse(comments.comment_in_listing({"results": []}, text))
+        self.assertFalse(comments.comment_in_listing({"results": [{"text": "SYNTHETIC other"}]}, text))
+        for unknown in (None, [], {"comments": []}, {"results": "x"}, {"results": [{"body": "x"}]}):
+            self.assertIsNone(comments.comment_in_listing(unknown, text), unknown)
+
+    def test_a_comment_waits_at_most_seven_days(self):
+        now = datetime(2026, 12, 6, tzinfo=timezone.utc)
+        fresh = seal_comment(post_id=1, question_id=1, text="SYNTHETIC", key=FAKE_LEDGER_KEY, now=now - timedelta(days=6))
+        old = seal_comment(post_id=1, question_id=1, text="SYNTHETIC", key=FAKE_LEDGER_KEY, now=now - timedelta(days=8))
+        self.assertFalse(comments.waited_too_long(fresh, now))
+        self.assertTrue(comments.waited_too_long(old, now))
+        self.assertTrue(comments.waited_too_long({"added_at_utc": "not a time"}, now))
+
+
+class RunCase(OfflineTestCase):
+    """main.py as the tournament workflow runs it, on three SYNTHETIC questions."""
+
+    def setUp(self):
+        super().setUp()
+        self.set_env(
+            GITHUB_ACTIONS="true",
+            OPENROUTER_API_KEY="sk-or-synthetic-comments-key",
+            GLASS_EARTH_LEDGER_KEY=FAKE_LEDGER_KEY_TEXT,
+            GLASS_EARTH_ALERTS="false",
+        )
+        self.open_questions(3)
+
+    def open_questions(self, count):
+        self.metaculus.posts_page = {
+            "next": None,
+            "previous": None,
+            "results": [binary_post(n) for n in range(1, count + 1)],
+        }
+
+    def run_main(self):
+        with contextlib.redirect_stdout(io.StringIO()) as console:
+            try:
+                main.run([])
+                stop = None
+            except SystemExit as error:
+                stop = error
+        return console.getvalue(), stop
+
+    def alerts(self, kind):
+        path = Path("forecasts/alerts.jsonl")
+        if not path.exists():
+            return []
+        return [a for a in self.read_jsonl(path) if a["kind"] == kind]
+
+    def comment_posts(self):
+        return [c["on_post"] for c in self.metaculus.comments_accepted]
+
+
+class FailedCommentTests(RunCase):
+    def test_a_failed_comment_does_not_fail_its_question_and_is_posted_at_the_end_of_the_run(self):
+        self.metaculus.fail_comment_posts = 1
+        console, stop = self.run_main()
+        self.assertIsNone(stop)
+        self.assertEqual(len(self.metaculus.forecasts()), 3)
+        self.assertEqual(self.alerts("question_failed"), [])
+        self.assertEqual(self.metaculus.comment_posts_refused, 1)
+        # All three comments are there, the refused one last, each once.
+        posts = self.comment_posts()
+        self.assertEqual(sorted(posts), [7001, 7002, 7003])
+        first_forecast = self.metaculus.forecasts()[0]["question"]
+        self.assertEqual(posts[-1], first_forecast - 70000 + 7000)
+        reposted = self.alerts("comment_reposted")
+        self.assertEqual(len(reposted), 1)
+        self.assertEqual(reposted[0]["level"], "warning")
+        self.assertEqual(reposted[0]["question_id"], posts[-1] - 7000 + 70000)
+        self.assertIn("posted at the end of the run", reposted[0]["detail"])
+        self.assertEqual(self.alerts("comment_missing"), [])
+        self.assertFalse(Path(PENDING).exists())
+        self.assertIn("Read-back: off (GLASS_EARTH_READ_BACK).", console)
+
+    def test_a_comment_that_fails_twice_waits_sealed_and_a_later_run_posts_it_once(self):
+        self.metaculus.refuse_comments_on = {7001}
+        console, stop = self.run_main()
+        self.assertIsNone(stop)
+        # The forecast is in and sealed; only its comment is owed.
+        self.assertEqual(len(self.metaculus.forecasts()), 3)
+        self.assertEqual(len(self.sealed_records()), 3)
+        self.assertEqual(sorted(self.comment_posts()), [7002, 7003])
+        self.assertEqual(self.metaculus.comment_posts_refused, 2, "the first try and one more, no others")
+        missing = self.alerts("comment_missing")
+        self.assertEqual([(a["level"], a["question_id"]) for a in missing], [("error", 70001)])
+        self.assertIn("the forecast is in", missing[0]["detail"])
+        self.assertIn(PENDING, missing[0]["detail"])
+        waiting = PendingComments(PENDING).waiting()
+        self.assertEqual([(w["post_id"], w["question_id"]) for w in waiting], [(7001, 70001)])
+        text = open_comment(waiting[0], FAKE_LEDGER_KEY)
+        self.assertGreater(len(text), 100)
+        raw = Path(PENDING).read_text(encoding="utf-8")
+        self.assertNotIn(text[:40], raw)
+        self.assertNotIn("SYNTHETIC", raw, "the waiting file is public: no comment text in it")
+
+        # A later run with no open question still posts it.
+        self.metaculus.refuse_comments_on = set()
+        self.open_questions(0)
+        console, stop = self.run_main()
+        self.assertIsNone(stop)
+        self.assertEqual(sorted(self.comment_posts()), [7001, 7002, 7003])
+        self.assertEqual(self.metaculus.comments_accepted[-1]["text"], text)
+        self.assertEqual(PendingComments(PENDING).waiting(), [])
+        self.assertIn("posted by a later run", self.alerts("comment_reposted")[-1]["detail"])
+
+        # And the run after that posts nothing more.
+        self.run_main()
+        self.assertEqual(sorted(self.comment_posts()), [7001, 7002, 7003])
+
+    def test_a_waiting_comment_that_fails_again_keeps_waiting_and_fails_the_run_once_a_day(self):
+        self.metaculus.refuse_comments_on = {7001}
+        self.run_main()
+        self.set_env(GLASS_EARTH_ALERTS="true")
+        self.open_questions(0)
+        console, stop = self.run_main()
+        self.assertEqual(len(PendingComments(PENDING).waiting()), 1)
+        self.assertIn("still waiting: the post failed again", self.alerts("comment_missing")[-1]["detail"])
+        # The first run recorded the alert with alerts off; today's is not new, so no failing exit.
+        self.assertIsNone(stop)
+
+    def test_with_alerts_on_a_missing_comment_ends_the_run_with_a_failing_exit(self):
+        self.set_env(GLASS_EARTH_ALERTS="true")
+        self.metaculus.refuse_comments_on = {7002}
+        console, stop = self.run_main()
+        self.assertIsNotNone(stop)
+        self.assertTrue(str(stop.code).startswith("Alert:"), stop.code)
+        self.assertEqual(len(self.metaculus.forecasts()), 3, "the run still forecast everything")
+
+    def test_a_comment_that_waited_too_long_or_does_not_open_is_given_up_with_an_alert(self):
+        long_ago = datetime.now(timezone.utc) - timedelta(days=8)
+        append_json_line(
+            PENDING,
+            seal_comment(post_id=7001, question_id=70001, text="SYNTHETIC old comment", key=FAKE_LEDGER_KEY, now=long_ago),
+        )
+        append_json_line(
+            PENDING,
+            seal_comment(post_id=7002, question_id=70002, text="SYNTHETIC other key", key=OTHER_KEY),
+        )
+        self.open_questions(0)
+        console, stop = self.run_main()
+        self.assertIsNone(stop)
+        self.assertEqual(self.comment_posts(), [])
+        self.assertEqual(PendingComments(PENDING).waiting(), [])
+        details = sorted(a["detail"] for a in self.alerts("comment_missing"))
+        self.assertEqual(len(details), 2)
+        self.assertIn("given up after waiting 7 days", details[0])
+        self.assertIn("does not open with the ledger key", details[1])
+
+    def test_a_dry_run_posts_no_waiting_comment(self):
+        PendingComments(PENDING).add(post_id=7001, question_id=70001, text="SYNTHETIC waiting", key=FAKE_LEDGER_KEY)
+        with contextlib.redirect_stdout(io.StringIO()):
+            try:
+                main.run(["--dry-run"])
+            except SystemExit:
+                pass
+        self.assertEqual(self.comment_posts(), [])
+        self.assertEqual(len(PendingComments(PENDING).waiting()), 1)
+
+
+class ReadBackTests(RunCase):
+    def setUp(self):
+        super().setUp()
+        self.set_env(GLASS_EARTH_READ_BACK="true")
+        self.metaculus.show_my_forecasts = True
+
+    def comment_gets(self):
+        return [url for url, params in self.metaculus.gets if url.endswith("/comments/")]
+
+    def test_off_by_default_it_reads_nothing_back(self):
+        self.set_env(GLASS_EARTH_READ_BACK="")
+        self.run_main()
+        self.assertEqual(self.comment_gets(), [])
+
+    def test_when_everything_is_there_it_says_nothing(self):
+        console, stop = self.run_main()
+        self.assertIsNone(stop)
+        self.assertIn("Read-back: on (GLASS_EARTH_READ_BACK)", console)
+        self.assertEqual(len(self.comment_gets()), 3)
+        for kind in ("forecast_mismatch", "read_back_unavailable", "comment_missing", "comment_reposted"):
+            self.assertEqual(self.alerts(kind), [], kind)
+        self.assertEqual(sorted(self.comment_posts()), [7001, 7002, 7003])
+
+    def test_a_comment_that_is_not_there_is_posted_once_more_and_never_twice(self):
+        self.metaculus.comments_listing = {"results": []}
+        console, stop = self.run_main()
+        self.assertIsNone(stop)
+        self.assertEqual(sorted(self.comment_posts()), [7001, 7001, 7002, 7002, 7003, 7003])
+        reposted = self.alerts("comment_reposted")
+        self.assertEqual(len(reposted), 3)
+        self.assertIn("not there on read-back", reposted[0]["detail"])
+
+    def test_a_listing_it_cannot_understand_stops_read_back_and_posts_nothing_again(self):
+        self.metaculus.comments_listing = {"comments": []}
+        console, stop = self.run_main()
+        self.assertIsNone(stop)
+        self.assertEqual(sorted(self.comment_posts()), [7001, 7002, 7003])
+        unavailable = self.alerts("read_back_unavailable")
+        self.assertEqual(len(unavailable), 1)
+        self.assertEqual(unavailable[0]["level"], "warning")
+        self.assertIn("not in the shape expected", unavailable[0]["detail"])
+        self.assertEqual(len(self.comment_gets()), 1, "off for the rest of the run")
+        self.assertEqual(len(self.metaculus.forecasts()), 3)
+
+    def test_a_refused_read_back_stops_it_for_the_run_and_fails_nothing(self):
+        for status in (403, 429):
+            with self.subTest(status=status):
+                self.metaculus.fail_read_back_status = status
+                self.metaculus.gets.clear()
+                self.metaculus.posts.clear()
+                self.metaculus.comments_accepted.clear()
+                Path("forecasts/alerts.jsonl").unlink(missing_ok=True)
+                Path("forecasts/ledger.jsonl").unlink(missing_ok=True)
+                Path("forecasts/sealed_boxes.jsonl").unlink(missing_ok=True)
+                console, stop = self.run_main()
+                self.assertIsNone(stop)
+                self.assertEqual(len(self.comment_gets()), 1)
+                self.assertEqual(len(self.alerts("read_back_unavailable")), 1)
+                self.assertEqual(self.alerts("question_failed"), [])
+                self.assertEqual(sorted(self.comment_posts()), [7001, 7002, 7003])
+
+    def test_a_different_or_absent_forecast_is_an_error_alert_with_no_number_in_it(self):
+        self.metaculus._my_forecasts = lambda question_id: (
+            {"latest": None} if question_id == 70001 else {"latest": {"forecast_values": [0.5, 0.5]}}
+        )
+        console, stop = self.run_main()
+        mismatches = {a["question_id"]: a for a in self.alerts("forecast_mismatch")}
+        self.assertEqual(set(mismatches), {70001, 70002, 70003})
+        self.assertEqual(mismatches[70001]["level"], "error")
+        self.assertIn("shows none of ours", mismatches[70001]["detail"])
+        self.assertIn("not the one sent", mismatches[70002]["detail"])
+        for alert in mismatches.values():
+            self.assertNotRegex(alert["detail"], r"\d", "the forecast stays sealed")
+        self.assertEqual(sorted(self.comment_posts()), [7001, 7002, 7003])
+
+    def test_a_setting_the_bot_cannot_use_stops_the_run(self):
+        self.set_env(GLASS_EARTH_READ_BACK="maybe")
+        console, stop = self.run_main()
+        self.assertTrue(str(stop.code).startswith("Stopped before forecasting: GLASS_EARTH_READ_BACK"))
+        self.assertEqual(self.models.calls, [])
+
+
+class WorkflowTests(OfflineTestCase):
+    def test_the_workflows_pass_the_setting_and_commit_the_waiting_file(self):
+        workflows = Path(main.__file__).resolve().parent / ".github" / "workflows"
+        text = (workflows / "run_bot_on_tournament.yaml").read_text(encoding="utf-8")
+        self.assertIn("GLASS_EARTH_READ_BACK: ${{ vars.GLASS_EARTH_READ_BACK }}", text)
+        for name in ("run_bot_on_tournament.yaml", "run_bot_on_metaculus_cup.yaml", "test_bot.yaml"):
+            raw = (workflows / name).read_bytes()
+            self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), name)
+            self.assertIn(b"forecasts/alerts.jsonl forecasts/pending_comments.jsonl", raw, name)
+        attributes = (workflows.parent.parent / ".gitattributes").read_text(encoding="utf-8")
+        self.assertIn("forecasts/pending_comments.jsonl merge=union", attributes)

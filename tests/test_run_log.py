@@ -58,6 +58,7 @@ ALLOWED_STARTS = (
     "Run budget: ",
     "Fallback forecaster: ",
     "Degrade before skip: ",
+    "Read-back: ",
     "OpenRouter credit left on the bot's key: ",
     "::warning title=Low OpenRouter credit::",
     "Daily cap: ",
