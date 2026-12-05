@@ -319,11 +319,17 @@ class CoverageAlertTest(OfflineTestCase):
         self.assertNotIn(chr(0x2014), text)
 
     def test_the_forecasting_runs_never_run_these_checks(self):
-        # Their test step is "unittest discover -s tests", which takes test*.py
-        # only, so nothing here can stop a forecasting run.
+        # The tournament forecast workflow runs no tests at all (the suite
+        # runs on pushes, offline_tests.yaml). Wherever a test step remains
+        # it is "unittest discover -s tests", which takes test*.py only, so
+        # nothing here can stop a forecasting run.
         self.assertFalse(fnmatch.fnmatch(Path(__file__).name, "test*.py"))
-        for name in ("run_bot_on_tournament.yaml", "run_bot_on_metaculus_cup.yaml", "learning_loop.yaml"):
-            text = (REPO / ".github" / "workflows" / name).read_text(encoding="utf-8")
+        workflows = REPO / ".github" / "workflows"
+        forecast = (workflows / "run_bot_on_tournament.yaml").read_text(encoding="utf-8")
+        self.assertNotIn("unittest", forecast)
+        self.assertNotIn(Path(__file__).name, forecast)
+        for name in ("run_bot_on_metaculus_cup.yaml", "learning_loop.yaml", "offline_tests.yaml"):
+            text = (workflows / name).read_text(encoding="utf-8")
             self.assertIn("unittest discover -s tests", text)
             self.assertNotIn(Path(__file__).name, text)
 

@@ -159,6 +159,7 @@ from sealed_ledger import (
 from spend import (
     PRICES_RETRIEVED_AT_UTC,
     QUESTION_RESERVATION_ENV,
+    UNREADABLE_LINE_COUNTS_AS_USD,
     ZERO,
     QuestionTag,
     SpendCapReached,
@@ -2656,6 +2657,23 @@ def run(
         github_actions=github_actions,
         enabled=alerts_on,
     )
+    # A spend-log line that cannot be read no longer stops the run (spend.py):
+    # it is skipped, counted against today's cap if it could be today's, and
+    # said here so that it gets fixed.
+    for bad in meter.unreadable_lines:
+        if bad.counted:
+            alert_book.add(
+                "spend_line_unreadable",
+                detail=(
+                    f"line {bad.line} of {bad.path} cannot be read: skipped, and counted as "
+                    f"US${money_display(UNREADABLE_LINE_COUNTS_AS_USD)} of today's cap until it is fixed"
+                ),
+            )
+        else:
+            logger.warning(
+                f"Line {bad.line} of {bad.path} cannot be read; it lies between earlier days' "
+                "lines, so it is skipped and not counted"
+            )
 
     # Configure the bot. The models are set at the top of this file and in
     # routing.py (DEFAULT_FORECASTER, HIGH_VALUE_FORECASTER).

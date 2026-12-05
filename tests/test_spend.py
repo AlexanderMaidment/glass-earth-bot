@@ -268,8 +268,70 @@ class MeterTests(unittest.TestCase):
         self.path.write_text("".join(json.dumps(l) + "\n" for l in lines), encoding="utf-8")
         self.assertEqual(self.meter().spent_today, Decimal("0.50"))
 
-    def test_unreadable_line_stops_spending(self):
-        self.path.write_text('{"utc_day": "2026-11-03", "cap_basis_usd": \n', encoding="utf-8")
+    def write(self, *lines):
+        self.path.write_text(
+            "".join((line if isinstance(line, str) else json.dumps(line)) + "\n" for line in lines),
+            encoding="utf-8",
+        )
+
+    def test_one_unreadable_line_is_skipped_and_counted_when_it_could_be_todays(self):
+        # Plan guard 8: it never stops a run. The last line could be today's,
+        # so it counts as one question's reservation (SYNTHETIC amounts).
+        self.write({"utc_day": "2026-11-03", "cap_basis_usd": "0.40"}, '{"utc_day": "2026-11-03", "cap_basis_usd": ')
+        meter = self.meter()
+        self.assertEqual(spend.UNREADABLE_LINE_COUNTS_AS_USD, spend.QUESTION_RESERVATION_USD)
+        self.assertEqual(meter.spent_today, Decimal("0.40") + Decimal("0.27"))
+        self.assertEqual(
+            meter.unreadable_lines,
+            [spend.UnreadableLine(path=self.path.as_posix(), line=2, counted=True)],
+        )
+
+    def test_an_unreadable_line_alone_or_before_todays_lines_is_counted(self):
+        self.write("not json at all")
+        self.assertEqual(self.meter().spent_today, Decimal("0.27"))
+        self.write(
+            {"utc_day": "2026-11-02", "cap_basis_usd": "9.00"},
+            "[1, 2, 3]",
+            {"utc_day": "2026-11-03", "cap_basis_usd": "0.10"},
+        )
+        meter = self.meter()
+        self.assertEqual(meter.spent_today, Decimal("0.37"))
+        self.assertTrue(meter.unreadable_lines[0].counted)
+
+    def test_an_unreadable_line_between_earlier_days_is_skipped_and_not_counted(self):
+        self.write(
+            {"utc_day": "2026-11-01", "cap_basis_usd": "1.00"},
+            "{broken",
+            {"utc_day": "2026-11-02", "cap_basis_usd": "1.00"},
+            {"utc_day": "2026-11-03", "cap_basis_usd": "0.10"},
+        )
+        meter = self.meter()
+        self.assertEqual(meter.spent_today, Decimal("0.10"))
+        self.assertEqual([(bad.line, bad.counted) for bad in meter.unreadable_lines], [(2, False)])
+
+    def test_a_bad_amount_or_bytes_that_are_not_text_spoil_one_line_only(self):
+        self.write(
+            {"utc_day": "2026-11-03", "cap_basis_usd": "0.10"},
+            {"utc_day": "2026-11-03", "cap_basis_usd": "a lot"},
+        )
+        self.assertEqual(self.meter().spent_today, Decimal("0.37"))
+        self.path.write_bytes(
+            b'{"utc_day": "2026-11-03", "cap_basis_usd": "0.10"}\n\xff\xfe\x00broken\n'
+            b'{"utc_day": "2026-11-03", "cap_basis_usd": "0.05"}\n'
+        )
+        meter = self.meter()
+        self.assertEqual(meter.spent_today, Decimal("0.42"))
+        self.assertEqual(len(meter.unreadable_lines), 1)
+
+    def test_every_unreadable_line_is_counted_so_the_cap_errs_towards_less(self):
+        self.write("x", "y", "z")
+        meter = self.meter("1.00")
+        self.assertEqual(meter.spent_today, Decimal("0.81"))
+        self.assertFalse(meter.can_afford(Decimal("0.20")))
+        self.assertTrue(meter.can_afford(Decimal("0.19")))
+
+    def test_a_log_that_cannot_be_read_at_all_still_stops_spending(self):
+        self.path.mkdir()
         with self.assertRaises(SpendRecordUnreadable):
             self.meter()
 

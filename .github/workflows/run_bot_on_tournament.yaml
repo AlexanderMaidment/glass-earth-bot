@@ -60,19 +60,11 @@ jobs:
           version: "0.13.1"
       - name: Install dependencies
         run: uv sync --locked
-      - name: Run the offline tests
-        # No network, no keys, no cost. A failing test stops the run before
-        # any model is called. The tests' own output stays in a file on the
-        # runner, which is never uploaded or committed; the log shows only the
-        # result and the names of any failing tests.
-        run: |
-          log="$RUNNER_TEMP/offline-tests.log"
-          if uv run --locked python -m unittest discover -s tests > "$log" 2>&1; then
-            grep -E '^(Ran |OK)' "$log"
-          else
-            grep -E '^(Ran |FAILED|FAIL: |ERROR: )' "$log" || true
-            exit 1
-          fi
+      # Glass Earth: the offline tests no longer run here. One failing test
+      # used to stop every forecast run, and the suite took minutes of each
+      # one. It runs when the code changes instead (offline_tests.yaml: every
+      # push and pull request), where a failure emails the owner and stops
+      # nothing that is forecasting.
       - name: Run bot
         timeout-minutes: 45
         run: |

@@ -94,7 +94,23 @@ class SpendCapReached(RuntimeError):
 
 
 class SpendRecordUnreadable(RuntimeError):
-    """A spend record could not be read, so today's spending is unknown."""
+    """A spend log could not be read at all, so today's spending is unknown."""
+
+
+# What one unreadable line of a spend log counts as against today's cap when
+# it could be today's: one question's reservation, which is more than any
+# single call costs (a line records one call).
+UNREADABLE_LINE_COUNTS_AS_USD = QUESTION_RESERVATION_USD
+
+
+@dataclass(frozen=True)
+class UnreadableLine:
+    """One line of a spend log that was skipped because it could not be read."""
+
+    path: str
+    line: int
+    # Whether it could be today's, and so was counted against today's cap.
+    counted: bool
 
 
 class OverlappingBatchRefused(RuntimeError):
@@ -547,25 +563,58 @@ class SpendMeter:
     # ------------------------------------------------------------ reading
 
     def _read_spent_today(self) -> Decimal:
+        """
+        Today's spending in the spend logs. One line that cannot be read no
+        longer stops the run: it is skipped and noted in
+        self.unreadable_lines, for the run to alert on (main.py). The logs
+        are appended in time order, so the readable lines around it say
+        whether it could be today's. If it could, it is counted as
+        UNREADABLE_LINE_COUNTS_AS_USD, so the cap errs towards spending
+        less; if it sits between lines of earlier days it is not counted.
+        A file that cannot be read at all still stops the run: then today's
+        spending is unknown.
+        """
         total = ZERO
+        self.unreadable_lines = []
         for path in self.read_paths:
             if not path.exists():
                 continue
-            for line_number, line in enumerate(
-                path.read_text(encoding="utf-8").splitlines(), start=1
-            ):
+            try:
+                # Bytes that are not UTF-8 spoil their own line only.
+                lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError as e:
+                raise SpendRecordUnreadable(
+                    f"{path} cannot be read, so today's spending is unknown. "
+                    "Nothing more will be spent until it is fixed."
+                ) from e
+            # Per line that has a day or cannot be read: (line number, its day or None).
+            days: list[tuple[int, str | None]] = []
+            for line_number, line in enumerate(lines, start=1):
                 if not line.strip():
                     continue
                 try:
                     record = json.loads(line)
-                    if record.get("utc_day") != self.day:
-                        continue
-                    total += to_decimal(record.get("cap_basis_usd", "0"))
-                except (json.JSONDecodeError, ValueError, TypeError, AttributeError) as e:
-                    raise SpendRecordUnreadable(
-                        f"Line {line_number} of {path} cannot be read, so today's spending is unknown. "
-                        "Nothing more will be spent until it is fixed."
-                    ) from e
+                    day = record.get("utc_day")
+                    if day == self.day:
+                        total += to_decimal(record.get("cap_basis_usd", "0"))
+                except (json.JSONDecodeError, ValueError, TypeError, AttributeError, ArithmeticError):
+                    days.append((line_number, None))
+                    continue
+                if isinstance(day, str):
+                    days.append((line_number, day))
+            for index, (line_number, day) in enumerate(days):
+                if day is not None:
+                    continue
+                before = next((d for _, d in reversed(days[:index]) if d is not None), None)
+                after = next((d for _, d in days[index + 1 :] if d is not None), None)
+                could_be_today = (after is None or after >= self.day) and (
+                    before is None or before <= self.day
+                )
+                self.unreadable_lines.append(
+                    UnreadableLine(path=path.as_posix(), line=line_number, counted=could_be_today)
+                )
+                if could_be_today:
+                    total += UNREADABLE_LINE_COUNTS_AS_USD
         return total
 
     def refresh_day(self) -> None:
