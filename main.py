@@ -112,6 +112,16 @@ from run_log import (
     skipped,
     start_quiet,
 )
+from season import (
+    MARKET_PULSE_ENV,
+    PRIZES_ENV,
+    SEASON_ENV,
+    Season,
+    listing_test,
+    market_pulse_on,
+    season_from_env,
+)
+from season import describe as describe_season
 from sealed_ledger import (
     KEY_ENV,
     LedgerKeyError,
@@ -1886,17 +1896,17 @@ class GlassEarthBot(ForecastBot):
         )
 
 
-MARKET_PULSE_ENV = "GLASS_EARTH_MARKET_PULSE"
-
-# Per-mode tournament URL shown in the summary banner footer. These piggyback
-# on the forecasting_tools SDK constants and need updating whenever those
-# rotate seasons.
-TOURNAMENT_URLS = {
-    "tournament": "https://www.metaculus.com/tournament/fall-futureeval-2026/",
-    "market_pulse": "https://www.metaculus.com/tournament/market-pulse-26q4/",
-    "metaculus_cup": "https://www.metaculus.com/tournament/metaculus-cup-fall-2026/",
-    "test_questions": "https://www.metaculus.com/tournament/bot-testing-area/",
-}
+def tournament_url(run_mode: str, season: Season) -> str | None:
+    """The tournament URL in the summary banner's footer, from the season settings (season.py)."""
+    if run_mode == "tournament":
+        return season.url_for(season.tournament)
+    if run_mode == "market_pulse":
+        return season.url_for(season.market_pulse)
+    if run_mode == "metaculus_cup":
+        return season.url_for(MetaculusClient.CURRENT_METACULUS_CUP_ID)
+    if run_mode == "test_questions":
+        return season.url_for("bot-testing-area")
+    return None
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -1907,8 +1917,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=["tournament", "market_pulse", "metaculus_cup", "test_questions"],
         default="tournament",
         help=(
-            "What to forecast on (default: tournament, which is the Fall 2026 "
-            f"FutureEval tournament and MiniBench, plus Market Pulse when {MARKET_PULSE_ENV}=true)"
+            "What to forecast on (default: tournament, which is the season's "
+            f"FutureEval tournament and MiniBench, plus Market Pulse when {MARKET_PULSE_ENV}=true; "
+            "season.py names the settings)"
+        ),
+    )
+    parser.add_argument(
+        "--list-only",
+        action="store_true",
+        help=(
+            "The day-1 listing test: list each tournament of the season settings, count its open "
+            "questions and how many carry a prize value, and stop. Calls no model and posts nothing."
         ),
     )
     parser.add_argument(
@@ -1981,9 +2000,39 @@ def _reveal_closed_questions(
         credit._add_to_summary(step_summary, f"**Sealed ledger.** {problem}")
 
 
+def _run_listing_test(season: Season, pulse_on: bool) -> None:
+    """
+    The day-1 listing test (--list-only). It lists each tournament of the
+    season settings once, shows ids, slugs and counts, and ends with a failing
+    exit code unless the season tournament has open questions that all carry
+    a prize value. No model is called and nothing is posted.
+    """
+    client = MetaculusClient()
+    lines, problems = listing_test(
+        season,
+        client.get_all_open_questions_from_tournament,
+        pulse_on=pulse_on,
+        error_kind=error_kind,
+    )
+    for line in lines:
+        show(line.text())
+    if problems:
+        raise SystemExit("Listing test failed: " + "; ".join(problems) + ".")
+    show("Listing test passed: the season tournament has open questions and each carries a prize value.")
+
+
 async def _forecast_target(
-    bot: GlassEarthBot, target: int | str, max_questions: int | None
+    bot: GlassEarthBot,
+    target: int | str,
+    max_questions: int | None,
+    season: Season | None = None,
 ) -> list[ForecastReport | BaseException]:
+    """
+    List a tournament's open questions and forecast them. With season given,
+    the target is the season's bot tournament: an empty listing and questions
+    without a prize value are alerts, because on the first day of a new
+    season both mean a setting is stale (season.py).
+    """
     note(f"Forecasting on {target}.")
     try:
         questions = bot.metaculus_client.get_all_open_questions_from_tournament(target)
@@ -1994,6 +2043,16 @@ async def _forecast_target(
         note(f"Could not list {target} ({error_kind(error)}); the run carries on with the next target.")
         bot.alerts.add("listing_failed", detail=f"{target}: {error_kind(error)}")
         return []
+    if season is not None:
+        if not questions:
+            bot.alerts.add("season_empty", detail=f"{target}: no open question; check {SEASON_ENV}")
+        elif any(season.prize_for(q.tournament_slugs) <= 0 for q in questions):
+            # They would rank as low value behind the daily cap. The detail
+            # is the same all day, so this ends one run a day with a failure.
+            bot.alerts.add(
+                "no_prize_value",
+                detail=f"{target}: open questions without a prize value; add their slug to {PRIZES_ENV}",
+            )
     if max_questions is not None:
         questions = questions[:max_questions]
     return await bot.forecast_questions(questions, return_exceptions=True)
@@ -2019,6 +2078,17 @@ def run(
     if args.max_questions is not None and args.max_questions < 1:
         raise SystemExit("--max-questions must be at least 1")
     publish_to_metaculus = not args.dry_run
+    # The season: which tournaments, and what a question in each is worth
+    # (season.py). A value the bot cannot use stops the run here.
+    try:
+        season = season_from_env()
+    except ValueError as error:
+        raise SystemExit(f"Stopped before forecasting: {error}") from error
+    pulse_on = market_pulse_on()
+    if args.list_only:
+        show(describe_season(season, pulse_on))
+        _run_listing_test(season, pulse_on)
+        return []
     # Settings from the repository variables. A value the bot cannot use stops
     # the run here, before anything is fetched or spent; it never falls back.
     try:
@@ -2042,6 +2112,7 @@ def run(
     step_summary = os.getenv("GITHUB_STEP_SUMMARY")
     print_startup_banner(run_mode, will_publish=publish_to_metaculus, out=show)
     show(setup_text(ensemble_size, high_value_model))
+    show(describe_season(season, pulse_on))
 
     # What is left on the OpenRouter key, from OpenRouter's free key check. A
     # check that fails gives Unknown and the run carries on; the key's own
@@ -2125,20 +2196,21 @@ def run(
             bot.forecast_questions(questions, return_exceptions=True)
         )
     elif run_mode == "tournament":
-        forecast_reports = asyncio.run(
-            _forecast_target(bot, client.CURRENT_AI_COMPETITION_ID, args.max_questions)
-        )
-        forecast_reports += asyncio.run(
-            _forecast_target(bot, client.CURRENT_MINIBENCH_ID, args.max_questions)
-        )
-        if os.getenv(MARKET_PULSE_ENV, "").strip().lower() == "true":
+        # The season's tournaments (season.py), the bot tournament first.
+        forecast_reports = []
+        for name, target in season.targets(pulse_on):
             forecast_reports += asyncio.run(
-                _forecast_target(bot, client.CURRENT_MARKET_PULSE_ID, args.max_questions)
+                _forecast_target(
+                    bot,
+                    target,
+                    args.max_questions,
+                    season if name == "FutureEval" else None,
+                )
             )
     elif run_mode == "market_pulse":
         # Market Pulse questions are forecast again on a schedule (reforecast.py).
         forecast_reports = asyncio.run(
-            _forecast_target(bot, client.CURRENT_MARKET_PULSE_ID, args.max_questions)
+            _forecast_target(bot, season.market_pulse, args.max_questions)
         )
     elif run_mode == "metaculus_cup":
         # The Metaculus Cup may be uninitialized near the start of a season
@@ -2174,7 +2246,7 @@ def run(
     print_run_summary_banner(
         forecast_reports,
         will_publish=publish_to_metaculus,
-        tournament_url=TOURNAMENT_URLS.get(run_mode),
+        tournament_url=tournament_url(run_mode, season),
     )
     show(meter.summary_line())
     if bot.skipped_not_due:

@@ -1,0 +1,42 @@
+name: Day-1 listing test
+
+# Run by hand on the first day of a new season, after setting the season
+# variables (season.py). It lists each tournament the bot would forecast with
+# those settings and fails unless the season tournament has open questions
+# that each carry a prize value. It calls no model, posts nothing and spends
+# nothing: one read-only listing per tournament, with the bot's own token.
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: glass-earth-listing-test
+  cancel-in-progress: false
+
+jobs:
+  listing_test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.3.0
+        with:
+          version: "0.13.1"
+      - name: Install dependencies
+        run: uv sync --locked
+      - name: List the season's tournaments
+        run: |
+          uv run --locked python main.py --list-only
+        env:
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+          GLASS_EARTH_MARKET_PULSE: ${{ vars.GLASS_EARTH_MARKET_PULSE }}
+          GLASS_EARTH_SEASON_TOURNAMENT: ${{ vars.GLASS_EARTH_SEASON_TOURNAMENT }}
+          GLASS_EARTH_MINIBENCH_TOURNAMENT: ${{ vars.GLASS_EARTH_MINIBENCH_TOURNAMENT }}
+          GLASS_EARTH_MARKET_PULSE_TOURNAMENT: ${{ vars.GLASS_EARTH_MARKET_PULSE_TOURNAMENT }}
+          GLASS_EARTH_PRIZE_VALUES: ${{ vars.GLASS_EARTH_PRIZE_VALUES }}

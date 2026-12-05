@@ -72,7 +72,13 @@ class WorkflowGateTests(unittest.TestCase):
             self.assertIn("GLASS_EARTH_HIGH_VALUE_MODEL: ${{ vars.GLASS_EARTH_HIGH_VALUE_MODEL }}", body, name)
 
     def test_workflows_that_run_the_bot_pass_the_ledger_key_and_commit_the_boxes(self):
-        runs_bot = sorted(p.name for p in WORKFLOWS.glob("*.yaml") if "main.py" in text(p))
+        uses_main = sorted(p.name for p in WORKFLOWS.glob("*.yaml") if "main.py" in text(p))
+        # The day-1 listing test runs main.py only with --list-only, which
+        # stops before any model call or post (tests/test_season.py), so it
+        # is not a workflow that runs the bot and must hold no ledger key.
+        listing = text(WORKFLOWS / "listing_test.yaml")
+        self.assertEqual(re.findall(r"main\.py[^\n]*", listing), ["main.py --list-only"])
+        runs_bot = [name for name in uses_main if name != "listing_test.yaml"]
         self.assertEqual(runs_bot, ["run_bot_on_metaculus_cup.yaml", "run_bot_on_tournament.yaml", "test_bot.yaml"])
         for path in WORKFLOWS.glob("*.yaml"):
             body = text(path)

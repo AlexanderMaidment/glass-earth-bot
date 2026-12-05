@@ -18,6 +18,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
+from season import Season, season_from_env
+
 
 @dataclass(frozen=True)
 class ReforecastPolicy:
@@ -32,21 +34,19 @@ MARKET_PULSE_POLICY = ReforecastPolicy(
     final_min_gap=timedelta(hours=20),
 )
 
-REFORECAST_POLICIES: dict[str, ReforecastPolicy] = {
-    "market-pulse-26q4": MARKET_PULSE_POLICY,
-}
-
-# Tournaments whose rules allow one forecast per question. A question in any
-# of these is never forecast twice, whatever else it belongs to.
-ONE_FORECAST_ONLY = frozenset({"fall-futureeval-2026", "minibench"})
-
-
-def policy_for(tournament_slugs: list[str]) -> ReforecastPolicy | None:
-    if any(slug in ONE_FORECAST_ONLY for slug in tournament_slugs):
+def policy_for(tournament_slugs: list[str], season: Season | None = None) -> ReforecastPolicy | None:
+    """
+    The re-forecast policy for a question, from the season settings
+    (season.py). A question in any tournament whose rules allow one forecast
+    per question (the FutureEval bot tournaments, MiniBench) is never forecast
+    twice, whatever else it belongs to. A Market Pulse question, this
+    quarter's or any other's, is forecast again on the schedule above.
+    """
+    season = season if season is not None else season_from_env()
+    if season.forecast_once(tournament_slugs):
         return None
-    for slug in tournament_slugs:
-        if slug in REFORECAST_POLICIES:
-            return REFORECAST_POLICIES[slug]
+    if season.is_market_pulse(tournament_slugs):
+        return MARKET_PULSE_POLICY
     return None
 
 

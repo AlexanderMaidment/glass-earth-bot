@@ -53,6 +53,8 @@ ALLOWED_STARTS = (
     "Live run on GitHub Actions: ",
     "\U0001f916  Running mode=",
     "Setup: ",
+    # The season settings (season.py): ids, slugs and a count.
+    "Season: ",
     "OpenRouter credit left on the bot's key: ",
     "::warning title=Low OpenRouter credit::",
     "Daily cap: ",

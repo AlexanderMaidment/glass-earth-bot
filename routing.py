@@ -34,6 +34,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Literal
 
+from season import Season, season_from_env
 from spend import ZERO, money_display
 
 DEFAULT_FORECASTER = "openrouter/anthropic/claude-opus-5.5"
@@ -96,26 +97,16 @@ def high_value_model_from_env(override: str | None = None) -> bool:
         "Leave it unset to keep Fable off."
     )
 
-# Prize pool and planned question count, as the tournament pages and the
-# FutureEval announcement stated them when read on 2026-11-03 (observed):
-# - Fall 2026 FutureEval: US$50,000, 300 to 400 questions (350 used).
-# - Market Pulse 26Q4: US$7,500, 65 questions planned.
-# - MiniBench: US$1,000 per two-week round of about 60 questions. Its
-#   questions sit in a series whose slug changes each round, so they match no
-#   entry here and count as low value, which is the intent.
-PRIZE_PER_QUESTION_USD: dict[str, Decimal] = {
-    "fall-futureeval-2026": Decimal(50000) / Decimal(350),
-    "market-pulse-26q4": Decimal(7500) / Decimal(65),
-}
+# The prize per question by tournament is a setting (season.py): the built-in
+# table plus GLASS_EARTH_PRIZE_VALUES, so a new season needs no code change.
 HIGH_VALUE_THRESHOLD_USD = Decimal(100)
 
 
-def prize_value_usd(tournament_slugs: list[str], question_weight: float | None) -> Decimal:
+def prize_value_usd(
+    tournament_slugs: list[str], question_weight: float | None, season: Season | None = None
+) -> Decimal:
     """The prize money a question carries, before anyone's share of it."""
-    base = max(
-        (PRIZE_PER_QUESTION_USD[slug] for slug in tournament_slugs if slug in PRIZE_PER_QUESTION_USD),
-        default=ZERO,
-    )
+    base = (season if season is not None else season_from_env()).prize_for(tournament_slugs)
     if question_weight is None:
         return base
     # The weight comes from Metaculus as a float; its text form is exact enough.

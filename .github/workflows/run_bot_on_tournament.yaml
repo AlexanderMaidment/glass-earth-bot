@@ -92,6 +92,15 @@ jobs:
           # Market Pulse (re-forecast on a schedule) joins the run only when the
           # repository variable GLASS_EARTH_MARKET_PULSE is true.
           GLASS_EARTH_MARKET_PULSE: ${{ vars.GLASS_EARTH_MARKET_PULSE }}
+          # The season (season.py): the bot tournament, MiniBench and Market
+          # Pulse by number or slug, and the prize per question by slug
+          # (slug=pool/questions, comma separated). Unset means the library's
+          # current tournaments and the built-in prize table. A new season is
+          # a change here, checked with the "Day-1 listing test" workflow.
+          GLASS_EARTH_SEASON_TOURNAMENT: ${{ vars.GLASS_EARTH_SEASON_TOURNAMENT }}
+          GLASS_EARTH_MINIBENCH_TOURNAMENT: ${{ vars.GLASS_EARTH_MINIBENCH_TOURNAMENT }}
+          GLASS_EARTH_MARKET_PULSE_TOURNAMENT: ${{ vars.GLASS_EARTH_MARKET_PULSE_TOURNAMENT }}
+          GLASS_EARTH_PRIZE_VALUES: ${{ vars.GLASS_EARTH_PRIZE_VALUES }}
           # Alerts (alerts.py): every skip, failed question and fallback is
           # said in the run and recorded in forecasts/alerts.jsonl. A new
           # error-level alert ends the run with a failing exit code, so that

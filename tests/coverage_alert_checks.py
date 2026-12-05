@@ -282,9 +282,25 @@ class CoverageAlertTest(OfflineTestCase):
     def test_the_tournaments_match_main_pys_tournament_mode(self):
         source = (REPO / "main.py").read_text(encoding="utf-8")
         branch = source.split('elif run_mode == "tournament":', 1)[1].split("elif run_mode ==", 1)[0]
-        in_main = re.findall(r"client\.(CURRENT_\w+_ID)", branch)
-        self.assertEqual(in_main, list(coverage_alert.TOURNAMENT_ATTRIBUTES))
-        self.assertIn(coverage_alert.MARKET_PULSE_ENV, source)
+        # Both read the same season settings (season.py), so they cannot drift apart.
+        self.assertIn("season.targets(pulse_on)", branch)
+        self.assertEqual(re.findall(r"client\.(CURRENT_\w+_ID)", branch), [])
+        alert_source = (REPO / "scripts" / "coverage_alert.py").read_text(encoding="utf-8")
+        self.assertIn("season_from_env(environ).targets(market_pulse_on(environ))", alert_source)
+
+    def test_the_tournaments_follow_the_season_settings(self):
+        spring = {
+            "GLASS_EARTH_SEASON_TOURNAMENT": "spring-futureeval-2027",
+            "GLASS_EARTH_MARKET_PULSE_TOURNAMENT": "market-pulse-27q1",
+            "GLASS_EARTH_MARKET_PULSE": "true",
+        }
+        self.assertEqual(coverage_alert.tournaments(spring), [
+            ("FutureEval", "spring-futureeval-2027"), ("MiniBench", MB), ("Market Pulse", "market-pulse-27q1")])
+        self.environ.update(GLASS_EARTH_SEASON_TOURNAMENT="Not A Slug")
+        code, text, _ = self.run_alert()
+        self.assertEqual(code, 1)
+        self.assertIn("Coverage check failed", text)
+        self.assertEqual(self.api.calls, [])
 
     # The workflow: daily, on GitHub, off until a repository variable says so.
 

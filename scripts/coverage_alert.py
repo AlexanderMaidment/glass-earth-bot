@@ -54,6 +54,7 @@ import requests  # noqa: E402
 from forecasting_tools import MetaculusClient  # noqa: E402
 
 from ledger import LEDGER_PATH, ForecastLedger  # noqa: E402
+from season import MARKET_PULSE_ENV, market_pulse_on, season_from_env  # noqa: E402,F401
 
 API_BASE = "https://www.metaculus.com/api"
 PAUSE_SECONDS = 4.0
@@ -62,15 +63,6 @@ PAGE_SIZE = 100
 MAX_PAGES = 20
 ALERT_AFTER_HOURS = 24
 MISSED_LOOKBACK_HOURS = 36
-# main.py's MARKET_PULSE_ENV: Market Pulse joins a tournament run only when true.
-MARKET_PULSE_ENV = "GLASS_EARTH_MARKET_PULSE"
-# The MetaculusClient attributes main.py's tournament mode forecasts, in order
-# (a test checks the two agree), with the names this alert shows.
-TOURNAMENT_ATTRIBUTES = {
-    "CURRENT_AI_COMPETITION_ID": "FutureEval",
-    "CURRENT_MINIBENCH_ID": "MiniBench",
-    "CURRENT_MARKET_PULSE_ID": "Market Pulse",
-}
 NOT_SCORED = ("annulled", "ambiguous")
 
 
@@ -79,13 +71,13 @@ class CheckStopped(RuntimeError):
 
 
 def tournaments(environ: Mapping[str, str]) -> list[tuple[str, int | str]]:
-    """The tournaments the bot's tournament mode forecasts, as (name, id or slug)."""
-    found = []
-    for attribute, name in TOURNAMENT_ATTRIBUTES.items():
-        if attribute == "CURRENT_MARKET_PULSE_ID" and environ.get(MARKET_PULSE_ENV, "").strip().lower() != "true":
-            continue
-        found.append((name, getattr(MetaculusClient, attribute)))
-    return found
+    """
+    The tournaments the bot's tournament mode forecasts, as (name, id or
+    slug): the same season settings main.py reads (season.py), so the alert
+    follows the bot into a new season. Market Pulse joins only while its
+    switch is true.
+    """
+    return season_from_env(environ).targets(market_pulse_on(environ))
 
 
 class MetaculusReader:
@@ -283,12 +275,19 @@ def run(
         print(f"::error title=Coverage check failed::{_workflow_text(message)}")
         _summary(step_summary, [f"**Coverage check failed.** {message}"])
         return 1
+    try:
+        targets = tournaments(environ)
+    except ValueError as error:  # a season setting the bot cannot use (season.py)
+        message = f"{error} Metaculus was not asked. Nothing was checked."
+        print(f"::error title=Coverage check failed::{_workflow_text(message)}")
+        _summary(step_summary, [f"**Coverage check failed.** {message}"])
+        return 1
     ours = ForecastLedger(Path(ledger_path)).question_ids()
     reader = MetaculusReader(token, get=get, pause=pause)
     gaps: list[Gap] = []
     checked: dict[str, int] = {}
     try:
-        for name, tournament in tournaments(environ):
+        for name, tournament in targets:
             open_posts = reader.posts(tournament, ["open"])
             closed_posts = reader.posts(tournament, ["closed", "resolved"])
             found, count = find_gaps(name, open_posts, closed_posts, ours, now)
