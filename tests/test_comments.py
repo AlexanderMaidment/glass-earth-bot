@@ -237,6 +237,18 @@ class FailedCommentTests(RunCase):
         self.assertIn("given up after waiting 7 days", details[0])
         self.assertIn("does not open with the ledger key", details[1])
 
+    def test_a_waiting_file_that_cannot_be_written_or_read_never_fails_the_run(self):
+        # SYNTHETIC damage: a folder where the file should be.
+        Path(PENDING).mkdir(parents=True)
+        self.metaculus.refuse_comments_on = {7001}
+        console, stop = self.run_main()
+        self.assertIsNone(stop)
+        self.assertEqual(len(self.metaculus.forecasts()), 3)
+        self.assertEqual(self.alerts("question_failed"), [])
+        details = [a["detail"] for a in self.alerts("comment_missing")]
+        self.assertTrue(any("the waiting comments could not be handled" in d for d in details), details)
+        self.assertTrue(any("could not be kept for the next run" in d for d in details), details)
+
     def test_a_dry_run_posts_no_waiting_comment(self):
         PendingComments(PENDING).add(post_id=7001, question_id=70001, text="SYNTHETIC waiting", key=FAKE_LEDGER_KEY)
         with contextlib.redirect_stdout(io.StringIO()):
@@ -308,6 +320,25 @@ class ReadBackTests(RunCase):
                 self.assertEqual(len(self.alerts("read_back_unavailable")), 1)
                 self.assertEqual(self.alerts("question_failed"), [])
                 self.assertEqual(sorted(self.comment_posts()), [7001, 7002, 7003])
+
+    def test_read_back_that_breaks_never_fails_a_question(self):
+        def broken(listing, text):
+            raise RuntimeError("SYNTHETIC failure inside read-back")
+
+        original = main.comment_in_listing
+        main.comment_in_listing = broken
+        try:
+            console, stop = self.run_main()
+        finally:
+            main.comment_in_listing = original
+        self.assertIsNone(stop)
+        self.assertEqual(len(self.metaculus.forecasts()), 3)
+        self.assertEqual(self.alerts("question_failed"), [])
+        unavailable = self.alerts("read_back_unavailable")
+        self.assertEqual(len(unavailable), 1)
+        self.assertIn("read-back itself failed (RuntimeError)", unavailable[0]["detail"])
+        self.assertNotIn("SYNTHETIC", unavailable[0]["detail"])
+        self.assertEqual(sorted(self.comment_posts()), [7001, 7002, 7003])
 
     def test_a_different_or_absent_forecast_is_an_error_alert_with_no_number_in_it(self):
         self.metaculus._my_forecasts = lambda question_id: (

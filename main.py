@@ -1646,7 +1646,12 @@ class GlassEarthBot(ForecastBot):
 
     def _comment_accepted(self, post_id: int, text: str) -> None:
         if self.read_back and not self._read_back_stopped:
-            self._read_back(post_id, text)
+            try:
+                self._read_back(post_id, text)
+            except Exception as error:
+                # This runs inside publishing, after the forecast and comment
+                # are in: nothing read-back does may fail the question.
+                self._stop_read_back(post_id, f"read-back itself failed ({error_kind(error)})")
 
     def _stop_read_back(self, post_id: int, why: str) -> None:
         self._read_back_stopped = True
@@ -1711,6 +1716,18 @@ class GlassEarthBot(ForecastBot):
         ):
             return
         self._waiting_comments_tried = True
+        try:
+            self._post_each_waiting_comment(client)
+        except Exception as error:
+            # A waiting file that cannot be read or written must not stop a
+            # forecast run: say so and carry on.
+            self.alerts.add(
+                "comment_missing",
+                detail=f"the waiting comments could not be handled ({error_kind(error)}); see {PENDING_FILE}",
+            )
+
+    def _post_each_waiting_comment(self, client: LedgerClient) -> None:
+        assert self._ledger_key is not None
         tried = 0
         blocked = False
         for line in self.pending_comments.waiting():
@@ -1777,13 +1794,17 @@ class GlassEarthBot(ForecastBot):
                         f"posted at the end of the run; the first try: {why}",
                     )
                     continue
+            where = "it could not be kept for the next run (no ledger key)"
             if self._ledger_key is not None:
-                self.pending_comments.add(
-                    post_id=post_id, question_id=question_id, text=text, key=self._ledger_key
-                )
-                where = f"it waits, sealed, in {PENDING_FILE} for the next run"
-            else:
-                where = "it could not be kept for the next run (no ledger key)"
+                try:
+                    self.pending_comments.add(
+                        post_id=post_id, question_id=question_id, text=text, key=self._ledger_key
+                    )
+                    where = f"it waits, sealed, in {PENDING_FILE} for the next run"
+                except Exception as error:
+                    # The run's forecasts are in; a file that cannot be
+                    # written must not turn that into a failed run.
+                    where = f"it could not be kept for the next run ({error_kind(error)})"
             self._alert_post(
                 "comment_missing",
                 post_id,

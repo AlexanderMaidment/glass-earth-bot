@@ -151,13 +151,11 @@ class PendingComments:
     def waiting(self) -> list[dict[str, Any]]:
         """
         Comments added and not yet settled, oldest first. An unreadable line
-        is skipped (read_json_lines); a file that cannot be read gives none,
-        so a damaged file never stops a forecast run.
+        is skipped (read_json_lines). A file that cannot be read at all
+        raises OSError; the bot turns that into an alert and carries on
+        (main.py), so a damaged file is said and never stops a forecast run.
         """
-        try:
-            lines = read_json_lines(self.path)
-        except (OSError, ValueError):
-            return []
+        lines = read_json_lines(self.path)
         settled = {line.get("seal_sha256") for line in lines if "settled" in line}
         return [
             line
