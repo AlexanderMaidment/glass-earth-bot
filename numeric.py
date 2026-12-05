@@ -52,6 +52,8 @@ TAIL_FLOOR = 0.02
 OUR_MAX_STEP = 0.95 * MAX_STEP
 # P2: a median this many times the latest value, or that fraction of it, is taken for a units slip.
 UNITS_FACTOR = 1000.0
+# On a linear scale, a median this many range-widths beyond a bound is taken for a slip of units too.
+UNITS_WIDTHS = 10.0
 # P2: this much of the mass beyond one bound gets a re-ask.
 RANGE_SHARE = 0.5
 
@@ -615,6 +617,16 @@ def units_slip(median: float, bounds: Bounds, latest: float | None = None) -> st
         return f"the median {median:g} is {abs(median) / largest:g} times the largest value in the question's range"
     if bounds.lower > 0 and 0 < median <= bounds.lower / UNITS_FACTOR:
         return f"the median {median:g} is under a thousandth of the question's lower bound, {bounds.lower:g}"
+    if bounds.zero_point is None:
+        # On a linear scale a value from inside the range, times 1,000, can still be under 1,000 times the upper
+        # bound (250 in a range of 0 to 500 becomes 250,000). It is far outside all the same.
+        width = bounds.upper - bounds.lower
+        beyond = max(median - bounds.upper, bounds.lower - median)
+        if beyond >= UNITS_WIDTHS * width:
+            return (
+                f"the median {median:g} lies {beyond / width:g} times the width of the question's range "
+                f"beyond it ({bounds.lower:g} to {bounds.upper:g})"
+            )
     return None
 
 

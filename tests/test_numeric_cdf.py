@@ -330,6 +330,14 @@ class OneMemberTests(unittest.TestCase):
         self.assertIsNone(numeric.units_slip(47.0, bounds, latest=45.0))
         high = Bounds(100, 500, True, True)
         self.assertIn("under a thousandth", numeric.units_slip(0.0003, high))
+        # 250 in a range of 0 to 500, written a thousand times too large, is under 1,000 times the upper bound
+        # and still a slip: it lies far more than ten range-widths outside. Seven widths outside is not.
+        wide = Bounds(0, 500, False, True)
+        self.assertIn("times the width of the question's range", numeric.units_slip(250_000.0, wide))
+        self.assertIsNone(numeric.units_slip(4_000.0, wide))
+        self.assertIn("times the width", numeric.units_slip(-6_000.0, Bounds(0, 500, True, True)))
+        # A log scale spans factors, so only the factor of 1,000 counts there.
+        self.assertIsNone(numeric.units_slip(20_000.0, Bounds(1, 1000, True, True, zero_point=0.0)))
         self.assertEqual(numeric.units_slip(float("inf"), bounds), "the median is not a number")
 
     def test_member_problem_names_the_kind(self):
@@ -425,6 +433,88 @@ class OneMemberTests(unittest.TestCase):
                 self.assertGreaterEqual(1 - cdf[-1], numeric.TAIL_FLOOR - 1e-9)
         with self.assertRaises(DistributionError):
             numeric.pooled_submission([numeric.settle_member(WRONG_UNITS, None, GRIDS["open"])], GRIDS["open"])
+
+
+class WholePathSweepTests(unittest.TestCase):
+    """
+    Many SYNTHETIC questions through the whole P2 path: three members each, stated tails, the checks, the pooled
+    forecast. Every CDF that would be sent must meet the site's limits, checked here a second way: straight from
+    the numbers guardrails.py records from Metaculus's API documentation, not through numeric.check_site_limits.
+    """
+
+    def assert_the_site_would_accept(self, cdf, bounds):
+        outcomes = len(cdf) - 1
+        steps = steps_of(cdf)
+        self.assertGreaterEqual(min(steps), guardrails.METACULUS_MIN_STEP / outcomes - guardrails.CDF_TOLERANCE)
+        self.assertLessEqual(max(steps), guardrails.METACULUS_MAX_STEP / outcomes + guardrails.CDF_TOLERANCE)
+        for is_open, value, closed_at in ((bounds.open_lower, cdf[0], 0.0), (bounds.open_upper, cdf[-1], 1.0)):
+            if is_open:
+                self.assertGreaterEqual(value, guardrails.METACULUS_OPEN_BOUND_MIN)
+                self.assertLessEqual(value, 1 - guardrails.METACULUS_OPEN_BOUND_MIN)
+            else:
+                self.assertEqual(value, closed_at)
+
+    def test_the_live_guardrails_check_is_stricter_than_the_site_and_refuses_a_p2_forecast(self):
+        # A fact for the wiring. guardrails.check_cdf, which main.py runs today, also demands the live guardrail's
+        # own floor: every step at least 5% / outcomes (its even spread). Plan 1.7 keeps only the site's
+        # 0.01 / outcomes, so a sharp P2 forecast fails the live check while the site would take it. P2 forecasts
+        # need check_site_limits as their last check; spring-bot's to_submission, which keeps the 5%, passes both.
+        grid = GRIDS["open"]
+        sharp = {1: 40, 5: 44, 10: 46, 20: 48, 35: 49, 50: 50, 65: 51, 80: 52, 90: 54, 95: 56, 99: 60}
+        raw = cdf_from_percentiles(sharp, grid)
+        p2 = to_submission_p2(raw, grid)
+        self.assert_the_site_would_accept(p2, grid.bounds)
+        with self.assertRaises(ValueError):
+            guardrails.check_cdf(p2, open_lower=True, open_upper=True)
+        guardrails.check_cdf(to_submission(raw, grid), open_lower=True, open_upper=True)
+
+    def test_every_pooled_forecast_meets_the_sites_limits(self):
+        rng = random.Random(20261206)
+        for name, grid in GRIDS.items():
+            bounds, sent = grid.bounds, 0
+            for _ in range(80):
+                members = []
+                for _member in range(3):
+                    stated = numeric.with_tails(
+                        random_stated(rng, name),
+                        bounds,
+                        below=rng.choice([None, 0.002, 0.03]),
+                        above=rng.choice([None, 0.002, 0.03]),
+                    )
+                    members.append(numeric.settle_member(stated, None, grid))
+                if all(m.dropped for m in members):
+                    continue
+                with self.subTest(name=name, kinds=[m.kind for m in members]):
+                    cdf = numeric.pooled_submission(members, grid)
+                    self.assertEqual(len(cdf), grid.points)
+                    self.assert_the_site_would_accept(cdf, bounds)
+                    check_site_limits(cdf, bounds)
+                    if bounds.open_lower:
+                        self.assertGreaterEqual(cdf[0], numeric.TAIL_FLOOR - 1e-9)
+                    if bounds.open_upper:
+                        self.assertGreaterEqual(1 - cdf[-1], numeric.TAIL_FLOOR - 1e-9)
+                    sent += 1
+            self.assertGreaterEqual(sent, 40, f"{name}: too few forecasts reached the check to mean anything")
+
+    def test_a_date_question_is_the_same_path_on_timestamps(self):
+        # SYNTHETIC: a date range of one year, open above, as seconds since 1970 (how main.py holds a date).
+        start, year = 1_800_000_000.0, 365 * 86400.0
+        grid = Grid(Bounds(start, start + year, False, True))
+        shares = (0.02, 0.06, 0.10, 0.18, 0.30, 0.42, 0.55, 0.70, 0.84, 0.93, 1.05)
+        first = {p: start + share * year for p, share in zip(PERCENTILES, shares)}
+        second = {p: v + 20 * 86400.0 for p, v in first.items()}
+        self.assertIsNone(numeric.member_problem(first, grid))
+        # A date a thousand times too large (milliseconds for seconds) is a slip of units.
+        self.assertEqual(numeric.member_problem({p: v * 1000 for p, v in first.items()}, grid)[0], "units")
+        members = [numeric.settle_member(first, None, grid), numeric.settle_member(second, None, grid)]
+        cdf = numeric.pooled_submission(members, grid)
+        self.assert_the_site_would_accept(cdf, grid.bounds)
+        self.assertEqual(cdf[0], 0.0)
+        self.assertGreaterEqual(1 - cdf[-1], numeric.TAIL_FLOOR - 1e-9)
+        # The pooled median lies between the two members' medians.
+        middle = next(i for i, v in enumerate(cdf) if v >= 0.5) / (grid.points - 1)
+        self.assertGreater(middle, 0.40)
+        self.assertLess(middle, 0.50)
 
 
 if __name__ == "__main__":
