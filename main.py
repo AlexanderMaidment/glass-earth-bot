@@ -88,8 +88,11 @@ from reforecast import forecast_due, latest, policy_for
 from routing import (
     DEFAULT_FORECASTER,
     ENSEMBLE_SIZE_ENV,
+    DEGRADE_ENV,
+    DEGRADED_RESERVATION_SHARE,
     FALLBACK_FORECASTER_ENV,
     check_fallback_forecaster,
+    degrade_from_env,
     fallback_forecaster_from_env,
     HIGH_VALUE_FORECASTER,
     HIGH_VALUE_MODEL_ENV,
@@ -207,6 +210,11 @@ _MODEL_MARKER = "Model: "
 MAIN_FORECAST_ATTEMPTS = 2
 # GlassEarthBot's default for its fallback forecaster: read the setting.
 FALLBACK_FROM_ENV = "from the environment"
+# Degrade before skip (routing.py): the research model of the cheaper path.
+# Research still happens: a question is never forecast without it.
+DEGRADED_RESEARCH_MODEL = "openrouter/openai/gpt-6-luna:online"
+# Whether the question being forecast is on the cheaper path.
+_degraded: ContextVar[bool] = ContextVar("degraded", default=False)
 # Whether the forecast being made is the last one this question will get. Only
 # then may a multiple choice forecast that cannot be read fall back to every
 # option equal; before that it fails, so the next try can do better.
@@ -287,6 +295,19 @@ def fallback_text(fallback_forecaster: str | None) -> str:
     return (
         f"Fallback forecaster: {_model_label(fallback_forecaster)} ({FALLBACK_FORECASTER_ENV}). "
         f"{tries}, then one from the fallback."
+    )
+
+
+def degrade_text(degrade: bool, fallback_forecaster: str | None, question_reservation_usd: Decimal) -> str:
+    """Degrade before skip in one line, for the run log."""
+    if not degrade or fallback_forecaster is None:
+        why = DEGRADE_ENV if not degrade else f"the fallback forecaster is off ({FALLBACK_FORECASTER_ENV})"
+        return f"Degrade before skip: off ({why}). A question the cap has no room for is skipped."
+    return (
+        f"Degrade before skip: on ({DEGRADE_ENV}). A question the cap has no room for is forecast on the "
+        f"cheaper path (research by {_model_label(DEGRADED_RESEARCH_MODEL)}, forecast by "
+        f"{_model_label(fallback_forecaster)}) when US${money_text(question_reservation_usd * DEGRADED_RESERVATION_SHARE)} "
+        "per forecast fits, and skipped only when that does not."
     )
 
 
@@ -535,8 +556,17 @@ class GlassEarthBot(ForecastBot):
         alerts: AlertBook | None = None,
         run_budget: RunBudget | None = None,
         fallback_forecaster: str | None = FALLBACK_FROM_ENV,
+        degrade_before_skip: bool | None = None,
         **kwargs: Any,
     ) -> None:
+        # Whether a question the cap has no room for is forecast on the
+        # cheaper path before it is skipped (routing.py). Unless given, from
+        # the environment.
+        if degrade_before_skip is None:
+            degrade_before_skip = degrade_from_env()
+        if not isinstance(degrade_before_skip, bool):
+            raise TypeError("degrade_before_skip must be True or False")
+        self.degrade_before_skip = degrade_before_skip
         # The forecaster that takes over when the question's own model gives
         # no usable forecast (routing.py). Unless given, from the
         # environment; None means no fallback.
@@ -625,6 +655,17 @@ class GlassEarthBot(ForecastBot):
             if self.fallback_forecaster is not None
             else None
         )
+        # The cheaper path's research model, metered too.
+        self._degraded_researcher = MeteredLlm(
+            DEGRADED_RESEARCH_MODEL,
+            purpose="researcher_degraded",
+            meter=spend_meter,
+            max_tokens=RESEARCH_MAX_TOKENS,
+            max_searches=RESEARCH_MAX_SEARCHES,
+            search_context_tokens=RESEARCH_SEARCH_CONTEXT_TOKENS,
+            timeout=300,
+            allowed_tries=2,
+        )
         super().__init__(**kwargs)
         unmetered = [
             purpose for purpose, llm in self._llms.items() if not isinstance(llm, MeteredLlm)
@@ -707,6 +748,9 @@ class GlassEarthBot(ForecastBot):
         }
 
     def _forecaster_llm(self, route: Route | None = None) -> GeneralLlm:
+        if _degraded.get() and self._fallback_llm is not None:
+            # On the cheaper path the fallback forecaster is the question's model.
+            return self._fallback_llm
         route = route if route is not None else _current_route.get()
         if route is not None and route.tier == "high_value":
             return self.get_llm("forecaster_high_value", "llm")
@@ -801,6 +845,9 @@ class GlassEarthBot(ForecastBot):
         times, then the fallback forecaster once, when there is one.
         """
         steps: list[tuple[GeneralLlm | None, str]] = [(None, "main")] * MAIN_FORECAST_ATTEMPTS
+        if _degraded.get():
+            # The cheaper path's model is already the fallback forecaster.
+            return steps
         if self._fallback_llm is not None:
             steps.append((self._fallback_llm, "fallback"))
         return steps
@@ -920,11 +967,19 @@ class GlassEarthBot(ForecastBot):
         # comment and the ledger never credit a model with another's forecast.
         from_fallback = self._fallback_forecasts.get(question.id_of_question, 0)
         fallback = _model_label(self.fallback_forecaster or "")
+        # So is a question forecast on the cheaper path (degrade before skip).
+        cheaper_path = (
+            f" on the cheaper path (the daily cap had no room for {_model_label(DEFAULT_FORECASTER)}; "
+            f"research by {_model_label(DEGRADED_RESEARCH_MODEL)})"
+            if _degraded.get()
+            else ""
+        )
         if self.ensemble_size == 1:
             # One forecast: say so, rather than "the median of 1".
             source = f"1 forecast from {model}"
             if from_fallback:
                 source = f"1 forecast from {fallback}, the fallback forecaster ({model} gave no usable forecast)"
+            source += cheaper_path
             if isinstance(question, BinaryQuestion):
                 return f"{source}, {binary_guardrail}."
             if isinstance(question, MultipleChoiceQuestion):
@@ -938,6 +993,7 @@ class GlassEarthBot(ForecastBot):
         source = f"{self.ensemble_size} independent forecasts from {model}"
         if from_fallback:
             source += f" ({from_fallback} of them from the fallback forecaster {fallback})"
+        source += cheaper_path
         if isinstance(question, BinaryQuestion):
             return f"the median of {source}, each {binary_guardrail}."
         if isinstance(question, MultipleChoiceQuestion):
@@ -1142,7 +1198,7 @@ class GlassEarthBot(ForecastBot):
         )
 
     def _worst_case_question_cost(
-        self, question: MetaculusQuestion, forecaster_model: str
+        self, question: MetaculusQuestion, forecaster_model: str, research_model: str = RESEARCH_MODEL
     ) -> Decimal:
         """
         The most forecasting this question could cost: every call at its
@@ -1163,7 +1219,7 @@ class GlassEarthBot(ForecastBot):
         research_out = math.ceil(RESEARCH_MAX_TOKENS * 4 / 3)
         member_out = math.ceil(FORECASTER_MAX_TOKENS * 4 / 3)
         research = worst_case_call_cost(
-            RESEARCH_MODEL,
+            research_model,
             question_tokens + RESEARCH_SEARCH_CONTEXT_TOKENS,
             RESEARCH_MAX_TOKENS,
             RESEARCH_MAX_SEARCHES,
@@ -1196,6 +1252,37 @@ class GlassEarthBot(ForecastBot):
             HELPER_MODEL, member_out + FORECAST_TEMPLATE_TOKENS, HELPER_MAX_TOKENS
         )
         return research + summary + members + parser
+
+    def _degraded_route(self, question: MetaculusQuestion) -> Route | None:
+        """
+        The cheaper path for a question the cap has no room for, or None
+        when it is switched off or does not fit either. The same rule decides
+        as for any question (choose_route), with the cheaper path's smaller
+        reservation: a low-value question still may not start in the reserve
+        kept for high-value ones.
+        """
+        if not self.degrade_before_skip or self._fallback_llm is None:
+            return None
+        self.meter.refresh_day()
+        reservation = self._question_reservation(question) * DEGRADED_RESERVATION_SHARE
+        route = choose_route(
+            value_usd=prize_value_usd(question.tournament_slugs, question.question_weight),
+            default_question_usd=reservation,
+            high_value_question_usd=None,
+            spent_today_usd=self.meter.spent_today + self.meter.in_flight,
+            cap_usd=self.meter.cap,
+            reserve_usd=self.meter.reserve,
+            use_high_value_model=False,
+        )
+        if route.action != "forecast":
+            return None
+        return Route(
+            "forecast",
+            "default",
+            self.fallback_forecaster,
+            reservation,
+            f"cheaper path, because the daily cap had no room for {_model_label(DEFAULT_FORECASTER)}",
+        )
 
     def _route_for(self, question: MetaculusQuestion) -> Route:
         self.meter.refresh_day()
@@ -1273,6 +1360,23 @@ class GlassEarthBot(ForecastBot):
                 worst_case = self._worst_case_question_cost(
                     question, route.model or DEFAULT_FORECASTER
                 )
+                degraded = False
+                if route.action == "skip":
+                    # Degrade before skip: the cheaper path, when it fits.
+                    cheaper = self._degraded_route(question)
+                    if cheaper is not None:
+                        # The route's reason holds amounts of money only.
+                        self._alert(
+                            "degraded",
+                            question,
+                            f"{route.reason}; forecast on the cheaper path: research by "
+                            f"{_model_label(DEGRADED_RESEARCH_MODEL)}, forecast by "
+                            f"{_model_label(cheaper.model or '')}",
+                        )
+                        route, degraded = cheaper, True
+                        worst_case = self._worst_case_question_cost(
+                            question, cheaper.model or DEFAULT_FORECASTER, DEGRADED_RESEARCH_MODEL
+                        )
                 if route.action == "skip":
                     logger.warning(
                         f"Spend cap: skipping {question.page_url}"
@@ -1293,6 +1397,7 @@ class GlassEarthBot(ForecastBot):
                     _current_route.set(route),
                     _forecast_reason.set(reason),
                     current_question.set(tag),
+                    _degraded.set(degraded),
                 )
                 try:
                     with self.meter.question_running(
@@ -1315,6 +1420,7 @@ class GlassEarthBot(ForecastBot):
                     _current_route.reset(tokens[0])
                     _forecast_reason.reset(tokens[1])
                     current_question.reset(tokens[2])
+                    _degraded.reset(tokens[3])
             if left_for_next_run:
                 assert self.run_budget is not None
                 logger.warning(f"Run budget reached: {left_for_next_run} question(s) left for the next run")
@@ -1488,7 +1594,9 @@ class GlassEarthBot(ForecastBot):
     async def run_research(self, question: MetaculusQuestion) -> str:
         async with self._concurrency_limiter:
             research = ""
-            researcher = self.get_llm("researcher")
+            # On the cheaper path (degrade before skip) the research is the
+            # cheaper model's; it is still research, with web search.
+            researcher = self._degraded_researcher if _degraded.get() else self.get_llm("researcher")
 
             prompt = self._get_research_prompt(question, researcher)
 
@@ -2279,6 +2387,7 @@ def run(
         alerts_on = alerts_enabled_from_env()
         run_budget_minutes = run_budget_minutes_from_env()
         fallback_forecaster = fallback_forecaster_from_env()
+        degrade = degrade_from_env()
     except ValueError as error:
         raise SystemExit(f"Stopped before forecasting: {error}") from error
 
@@ -2291,6 +2400,7 @@ def run(
     print_startup_banner(run_mode, will_publish=publish_to_metaculus, out=show)
     show(setup_text(ensemble_size, high_value_model))
     show(fallback_text(fallback_forecaster))
+    show(degrade_text(degrade, fallback_forecaster, question_reservation))
     show(describe_season(season, pulse_on))
     # The run's clock starts here, so the budget covers every target.
     run_budget = RunBudget(run_budget_minutes)
@@ -2340,6 +2450,7 @@ def run(
         alerts=alert_book,
         run_budget=run_budget,
         fallback_forecaster=fallback_forecaster,
+        degrade_before_skip=degrade,
         research_reports_per_question=1,
         use_research_summary_to_forecast=False,
         publish_reports_to_metaculus=publish_to_metaculus,

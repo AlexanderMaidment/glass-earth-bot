@@ -128,6 +128,10 @@ jobs:
           # no usable forecast after its tries (routing.py). Unset: the
           # default, openai/gpt-6.1-terra. "off" switches it off.
           GLASS_EARTH_FALLBACK_FORECASTER: ${{ vars.GLASS_EARTH_FALLBACK_FORECASTER }}
+          # Degrade before skip: a question the cap has no room for is forecast
+          # on a cheaper path (cheaper research, the fallback forecaster)
+          # when that fits. Unset or true: on. false: skip as before.
+          GLASS_EARTH_DEGRADE_BEFORE_SKIP: ${{ vars.GLASS_EARTH_DEGRADE_BEFORE_SKIP }}
           # Minutes a run keeps starting questions (default 30); keep it well
           # under this step's timeout-minutes.
           GLASS_EARTH_RUN_BUDGET_MINUTES: ${{ vars.GLASS_EARTH_RUN_BUDGET_MINUTES }}

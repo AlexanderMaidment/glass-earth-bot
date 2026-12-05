@@ -61,8 +61,36 @@ FALLBACK_FORECASTER_ENV = "GLASS_EARTH_FALLBACK_FORECASTER"
 DEFAULT_FALLBACK_FORECASTER = "openrouter/openai/gpt-6.1-terra"
 
 
+# Degrade before skip: a question the daily cap has no room for at its usual
+# cost is forecast on a cheaper path (cheaper research, the fallback
+# forecaster) when that fits, and skipped only when even that does not.
+# "false" switches it off, and so does a fallback forecaster that is off.
+DEGRADE_ENV = "GLASS_EARTH_DEGRADE_BEFORE_SKIP"
+DEFAULT_DEGRADE = True
+# What a question on the cheaper path needs left of the cap to start, as a
+# share of an Opus question's reservation. An estimate, not a measurement:
+# the cheaper forecaster costs a quarter of Opus per token and the cheaper
+# research a tenth per token plus the same search fees, which puts a typical
+# question near US$0.04 against US$0.12 (calculated from the typical-token
+# assumption in GLASS_EARTH.md). Measure it on the first live uses.
+DEGRADED_RESERVATION_SHARE = Decimal("0.3")
+
+
 class SettingError(ValueError):
     """A setting has a value the bot cannot use, so the run stops."""
+
+
+def degrade_from_env(override: str | None = None) -> bool:
+    """Whether a question the cap has no room for is forecast on the cheaper path (default: yes)."""
+    raw = override if override is not None else os.getenv(DEGRADE_ENV)
+    if raw is None or raw.strip() == "":
+        return DEFAULT_DEGRADE
+    text = raw.strip().lower()
+    if text == "true":
+        return True
+    if text == "false":
+        return False
+    raise SettingError(f"{DEGRADE_ENV} must be true or false, but it is {raw!r}. Leave it unset for true.")
 
 
 def check_fallback_forecaster(model: str | None) -> str | None:

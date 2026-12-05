@@ -61,6 +61,7 @@ for _name in (
     "GLASS_EARTH_PRIZE_VALUES",
     "GLASS_EARTH_RUN_BUDGET_MINUTES",
     "GLASS_EARTH_FALLBACK_FORECASTER",
+    "GLASS_EARTH_DEGRADE_BEFORE_SKIP",
 ):
     os.environ.pop(_name, None)
 
@@ -323,6 +324,10 @@ class OfflineTestCase(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         os.chdir(self._tmp.name)
         os.environ["METACULUS_TOKEN"] = FAKE_TOKEN
+        # The cap tests are about the skip itself, so the cheaper path that
+        # now comes before a skip (degrade before skip) is off unless a test
+        # switches it on; tests/test_degrade.py tests it on, as it is by default.
+        os.environ["GLASS_EARTH_DEGRADE_BEFORE_SKIP"] = "false"
         self.models = SyntheticModels()
         self._real_acompletion = general_llm.acompletion
         general_llm.acompletion = self.models.acompletion  # type: ignore[assignment]
@@ -339,6 +344,7 @@ class OfflineTestCase(unittest.TestCase):
         requests.get, requests.post = self._real_get, self._real_post  # type: ignore[assignment]
         credit.fetch_key_info = self._previous_fetch_key_info  # type: ignore[assignment]
         os.environ.pop("METACULUS_TOKEN", None)
+        os.environ.pop("GLASS_EARTH_DEGRADE_BEFORE_SKIP", None)
         os.chdir(self._cwd)
         self._tmp.cleanup()
 
