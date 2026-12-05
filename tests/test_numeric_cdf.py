@@ -1,0 +1,306 @@
+"""
+numeric.py: the full-distribution numeric adapter taken from the spring-bot
+branch, with the Spring plan's section 1.7 changes (P2). The first class is
+spring-bot's own numeric tests, ported; the rest are new. Every number here is
+SYNTHETIC: no question of ours, no forecast of ours, no network. The module is
+not wired into main.py, so nothing here tests the live bot.
+"""
+
+import math
+import random
+import unittest
+
+import support  # noqa: F401  (blocks the network)
+import guardrails
+import numeric
+from numeric import (
+    PERCENTILES,
+    Bounds,
+    DistributionError,
+    Grid,
+    cap_steps,
+    cdf_from_percentiles,
+    cdf_from_pmf,
+    check_site_limits,
+    floor_cdf,
+    mass_at,
+    mixture,
+    pchip,
+    pchip_slopes,
+    range_check,
+    to_submission,
+    to_submission_p2,
+    units_check,
+    widen,
+)
+
+GRIDS = {
+    "open": Grid(Bounds(0, 100, True, True)),
+    "closed": Grid(Bounds(0, 100, False, False)),
+    "half": Grid(Bounds(0, 100, False, True)),
+    "log": Grid(Bounds(1, 1000, True, True, zero_point=0.0)),
+    "discrete": Grid(Bounds(-0.5, 10.5, False, True, inbound_outcome_count=11)),
+}
+
+
+def random_stated(rng, name):
+    low, high = (1.01, 1400) if name == "log" else (0, 10) if name == "discrete" else (0.1, 99)
+    values = sorted(rng.uniform(low, high) for _ in PERCENTILES)
+    if name == "discrete":
+        values = [float(round(v)) for v in values]
+    return dict(zip(PERCENTILES, values))
+
+
+def steps_of(cdf):
+    return [b - a for a, b in zip(cdf, cdf[1:])]
+
+
+class SpringBotNumericTests(unittest.TestCase):
+    """spring/checks/test_forecast.py, NumericTests, as on the spring-bot branch."""
+
+    grids = GRIDS
+
+    def test_random_forecasts_are_always_submittable(self):
+        rng = random.Random(7)
+        for name, grid in self.grids.items():
+            for _ in range(150):
+                stated = random_stated(rng, name)
+                with self.subTest(name=name, values=list(stated.values())):
+                    cdf = to_submission(cdf_from_percentiles(stated, grid), grid)
+                    self.assertEqual(len(cdf), grid.points)
+                    total = cdf[0] + sum(steps_of(cdf)) + 1 - cdf[-1]
+                    self.assertAlmostEqual(total, 1.0, places=9)
+
+    def test_stated_percentiles_are_kept_before_widening(self):
+        grid = self.grids["open"]
+        stated = dict(zip(PERCENTILES, (5, 12, 18, 25, 33, 40, 48, 60, 70, 78, 90)))
+        cdf = cdf_from_percentiles(stated, grid)
+        for p, v in stated.items():
+            self.assertAlmostEqual(cdf[round(v * 2)], p / 100, places=6)
+
+    def test_a_repeated_whole_number_keeps_its_mass_in_its_own_cell(self):
+        grid = self.grids["discrete"]
+        stated = dict(zip(PERCENTILES, (2, 2, 3, 3, 3, 3, 3, 3, 4, 4, 6)))
+        self.assertGreaterEqual(mass_at(cdf_from_percentiles(stated, grid), 3, grid), 0.70 - 1e-6)
+
+    def test_a_list_of_outcomes_says_what_it_means(self):
+        grid = self.grids["discrete"]
+        pmf = [0.01] * 11
+        pmf[3] = 0.90
+        self.assertGreater(mass_at(to_submission(cdf_from_pmf(pmf, grid), grid), 3, grid), 0.84)
+
+    def test_mixture_keeps_the_spread(self):
+        grid = self.grids["open"]
+        a = cdf_from_percentiles(dict(zip(PERCENTILES, (18, 19, 19.3, 19.6, 19.8, 20, 20.2, 20.4, 20.7, 21, 22))), grid)
+        b = cdf_from_percentiles(dict(zip(PERCENTILES, (78, 79, 79.3, 79.6, 79.8, 80, 80.2, 80.4, 80.7, 81, 82))), grid)
+        mixed = mixture([a, b])
+        self.assertLess(mass_at(mixed, 50, grid), 0.01)
+        self.assertGreater(mixed[42] - mixed[38], 0.3)
+        with self.assertRaises(DistributionError):
+            mixture([a, b[:-1]])
+
+    def test_cap_steps_keeps_the_total(self):
+        wide = widen([0.01] * 100 + [0.99] * 101, self.grids["open"].bounds)
+        out = cap_steps(wide)
+        self.assertLessEqual(max(steps_of(out)), 0.2)
+        self.assertAlmostEqual(out[-1], wide[-1])
+
+    def test_masses_add_up_over_every_outcome(self):
+        grid = self.grids["discrete"]
+        cdf = to_submission(cdf_from_pmf([1 / 11] * 11, grid), grid)
+        self.assertAlmostEqual(sum(mass_at(cdf, k, grid) for k in range(11)) + mass_at(cdf, "above_upper_bound", grid), 1.0)
+
+    def test_widen_equals_the_live_guardrail(self):
+        rng = random.Random(11)
+        for lower in (True, False):
+            for upper in (True, False):
+                for points in (201, 7, 41):
+                    for _ in range(20):
+                        raw = sorted(rng.random() for _ in range(points))
+                        ours = widen(raw, Bounds(0, 1, lower, upper, inbound_outcome_count=points - 1))
+                        theirs = guardrails.widen_cdf(raw, open_lower=lower, open_upper=upper)
+                        for a, b in zip(ours, theirs):
+                            self.assertAlmostEqual(a, b, places=9)
+
+    def test_the_sites_limits_are_the_guardrails_numbers(self):
+        self.assertEqual(numeric.MIN_STEP, guardrails.METACULUS_MIN_STEP)
+        self.assertEqual(numeric.MAX_STEP, guardrails.METACULUS_MAX_STEP)
+        self.assertEqual(numeric.OPEN_BOUND_MIN, guardrails.METACULUS_OPEN_BOUND_MIN)
+
+
+class PchipTests(unittest.TestCase):
+    def test_it_passes_through_every_knot_and_never_leaves_the_band_between_two(self):
+        rng = random.Random(3)
+        for _ in range(200):
+            n = rng.randint(2, 12)
+            xs = sorted(rng.uniform(-0.5, 1.5) for _ in range(n))
+            if any(b - a < 1e-6 for a, b in zip(xs, xs[1:])):
+                continue
+            ys = sorted(rng.random() for _ in range(n))
+            slopes = pchip_slopes(xs, ys)
+            for x, y in zip(xs, ys):
+                self.assertAlmostEqual(pchip(xs, ys, slopes, x), y, places=12)
+            previous = -math.inf
+            for k in range(401):
+                x = xs[0] + (xs[-1] - xs[0]) * k / 400
+                value = pchip(xs, ys, slopes, x)
+                self.assertGreaterEqual(value, previous - 1e-12, "a CDF never falls")
+                self.assertGreaterEqual(value, ys[0] - 1e-12)
+                self.assertLessEqual(value, ys[-1] + 1e-12)
+                previous = value
+
+    def test_two_knots_are_a_straight_line_and_the_ends_are_flat(self):
+        xs, ys = [0.0, 1.0], [0.2, 0.8]
+        slopes = pchip_slopes(xs, ys)
+        self.assertAlmostEqual(pchip(xs, ys, slopes, 0.25), 0.35)
+        self.assertEqual(pchip(xs, ys, slopes, -3), 0.2)
+        self.assertEqual(pchip(xs, ys, slopes, 7), 0.8)
+
+    def test_a_flat_stretch_stays_flat(self):
+        xs, ys = [0.0, 1.0, 2.0, 3.0], [0.1, 0.5, 0.5, 0.9]
+        slopes = pchip_slopes(xs, ys)
+        for k in range(11):
+            self.assertAlmostEqual(pchip(xs, ys, slopes, 1 + k / 10), 0.5, places=12)
+
+    def test_knots_that_do_not_rise_are_refused(self):
+        for xs in ([0.0, 0.0, 1.0], [1.0, 0.5], [0.0]):
+            with self.assertRaises(DistributionError):
+                pchip_slopes(xs, [0.1] * len(xs))
+
+    def test_the_cdf_is_the_cubic_between_distinct_percentiles_and_lines_where_values_tie(self):
+        grid = GRIDS["open"]
+        stated = dict(zip(PERCENTILES, (5, 12, 18, 25, 33, 40, 48, 60, 70, 78, 90)))
+        cdf = cdf_from_percentiles(stated, grid)
+        # At 34, a seventh of the way from the 35th percentile (33) to the
+        # median (40), a straight line gives 0.35 + 0.15 / 7; the cubic bends
+        # away from it. (Half way, a cubic with like slopes meets the line.)
+        between = cdf[68]
+        self.assertTrue(0.35 < between < 0.50)
+        self.assertGreater(abs(between - (0.35 + 0.15 / 7)), 5e-4)
+        self.assertEqual(cdf, sorted(cdf))
+        # A tie is a point mass: straight lines keep the jump at the value.
+        tied = dict(zip(PERCENTILES, (5, 12, 18, 25, 40, 40, 40, 60, 70, 78, 90)))
+        jump = cdf_from_percentiles(tied, grid)
+        self.assertAlmostEqual(jump[80], 0.65, places=6)
+        self.assertLess(jump[79], 0.36)
+
+    def test_a_log_scale_is_interpolated_on_its_own_scale(self):
+        grid = GRIDS["log"]
+        stated = dict(zip(PERCENTILES, (2, 4, 6, 10, 18, 30, 55, 100, 200, 400, 800)))
+        cdf = cdf_from_percentiles(stated, grid)
+        self.assertEqual(cdf, sorted(cdf))
+        for p, v in stated.items():
+            place = grid.location(v) * 200
+            low, high = cdf[math.floor(place)], cdf[min(200, math.ceil(place))]
+            self.assertTrue(low - 1e-9 <= p / 100 <= high + 1e-9, (p, v, low, high))
+
+
+class FloorsAndLimitsTests(unittest.TestCase):
+    def test_random_forecasts_meet_the_sites_limits_and_the_tail_floor(self):
+        rng = random.Random(21)
+        for name, grid in GRIDS.items():
+            for _ in range(150):
+                stated = random_stated(rng, name)
+                with self.subTest(name=name, values=list(stated.values())):
+                    cdf = to_submission_p2(cdf_from_percentiles(stated, grid), grid)
+                    check_site_limits(cdf, grid.bounds)
+                    steps = steps_of(cdf)
+                    self.assertGreaterEqual(min(steps), 0.01 / grid.outcomes - 1e-9)
+                    self.assertLessEqual(max(steps), 38 / grid.outcomes + 1e-9)
+                    if grid.bounds.open_lower:
+                        self.assertGreaterEqual(cdf[0], 0.02 - 1e-9)
+                    else:
+                        self.assertEqual(cdf[0], 0.0)
+                    if grid.bounds.open_upper:
+                        self.assertGreaterEqual(1 - cdf[-1], 0.02 - 1e-9)
+                    else:
+                        self.assertEqual(cdf[-1], 1.0)
+
+    def test_the_floor_is_two_percent_a_side_and_a_larger_stated_tail_is_kept(self):
+        bounds = Bounds(0, 100, True, True)
+        thin = floor_cdf([0.001 + 0.998 * i / 200 for i in range(201)], bounds)
+        self.assertAlmostEqual(thin[0], 0.02)
+        self.assertAlmostEqual(thin[-1], 0.98)
+        fat = floor_cdf([0.10 + 0.60 * i / 200 for i in range(201)], bounds)
+        self.assertAlmostEqual(fat[0], 0.10)
+        self.assertAlmostEqual(fat[-1], 0.70)
+
+    def test_there_is_no_blanket_widening(self):
+        # A narrow forecast keeps its width: only 1% is spread evenly (the
+        # site's smallest step), against the live guardrail's 5%.
+        bounds = Bounds(0, 100, False, False)
+        narrow = [0.0] * 100 + [1.0] * 101
+        floored = floor_cdf(narrow, bounds)
+        self.assertGreater(floored[100] - floored[99], 0.98)
+        widened = widen(narrow, bounds)
+        self.assertLess(widened[100] - widened[99], 0.96)
+
+    def test_the_step_cap_comes_from_the_questions_own_grid(self):
+        # 201 points: one step may hold at most 38 / 200 = 0.19.
+        spike = [0.0] * 100 + [1.0] * 101
+        sent = to_submission_p2(spike, GRIDS["closed"])
+        self.assertLessEqual(max(steps_of(sent)), 0.19 + 1e-9)
+        # 11 points: the cap is 38 / 10, more than everything, so a 90% step
+        # is sent as it is. A flat 0.2 here is the mistake the plan names.
+        small = Grid(Bounds(0, 10, False, False, inbound_outcome_count=10))
+        pmf = [0.9] + [0.1 / 9] * 9
+        sent = to_submission_p2(cdf_from_pmf(pmf, small), small)
+        self.assertGreater(max(steps_of(sent)), 0.85)
+        check_site_limits(sent, small.bounds)
+
+    def test_the_sites_limits_refuse_what_the_site_would(self):
+        open_both = Bounds(0, 100, True, True)
+        closed = Bounds(0, 100, False, False)
+        good = [0.02 + 0.96 * i / 200 for i in range(201)]
+        check_site_limits(good, open_both)
+        flat = list(good)
+        flat[50] = flat[49]
+        spike = [0.02] * 100 + [0.98] * 101
+        cases = (
+            (flat, open_both, "under the least allowed"),
+            (spike, open_both, "under the least allowed"),
+            ([0.0005 + 0.9990 * i / 200 for i in range(201)], open_both, "open lower bound"),
+            ([0.02 + 0.9799 * i / 200 for i in range(201)], open_both, "open upper bound"),
+            (good, closed, "must be 0 at a closed lower bound"),
+            ([i / 200 * 0.99 for i in range(201)], closed, "must be 1 at a closed upper bound"),
+        )
+        for cdf, bounds, message in cases:
+            with self.assertRaisesRegex(DistributionError, message):
+                check_site_limits(cdf, bounds)
+        too_tall = floor_cdf([0.0] * 100 + [1.0] * 101, closed)
+        with self.assertRaisesRegex(DistributionError, "over the limit"):
+            check_site_limits(too_tall, closed)
+
+    def test_a_forecast_with_nothing_inside_the_range_is_refused(self):
+        for cdf in ([0.5] * 201, [0.995 + 0.004 * i / 200 for i in range(201)]):
+            with self.assertRaises(DistributionError):
+                floor_cdf(cdf, Bounds(0, 100, True, True))
+        with self.assertRaises(DistributionError):
+            floor_cdf([0.5, 0.4, 0.6], Bounds(0, 100, True, True))
+
+
+class ChecksBeforeAReAskTests(unittest.TestCase):
+    def test_units_check(self):
+        bounds = Bounds(0, 500, False, True)
+        self.assertIsNone(units_check(120.0, bounds))
+        self.assertIsNone(units_check(120.0, bounds, latest=95.0))
+        self.assertIn("outside the question's range", units_check(120000.0, bounds))
+        self.assertIn("outside the question's range", units_check(-1.0, bounds))
+        # In range, but a thousandth of the latest value: millions against billions.
+        self.assertIn("times the latest value", units_check(0.3, bounds, latest=310.0))
+        wide = Bounds(0, 10_000_000, False, True)
+        self.assertIn("times the latest value", units_check(4_200_000.0, wide, latest=4_100.0))
+        self.assertIsNone(units_check(4_200.0, wide, latest=4_100.0))
+        # A latest value of zero, or none, says nothing.
+        self.assertIsNone(units_check(0.3, bounds, latest=0.0))
+        self.assertEqual(units_check(float("nan"), bounds), "the median is not a number")
+
+    def test_range_check(self):
+        self.assertIsNone(range_check([0.1 + 0.8 * i / 200 for i in range(201)]))
+        self.assertIn("60% of the forecast lies below the lower bound", range_check([0.6 + 0.3 * i / 200 for i in range(201)]))
+        self.assertIn("50% of the forecast lies above the upper bound", range_check([0.1 + 0.4 * i / 200 for i in range(201)]))
+        self.assertEqual(range_check([]), "the forecast is empty")
+
+
+if __name__ == "__main__":
+    unittest.main()
