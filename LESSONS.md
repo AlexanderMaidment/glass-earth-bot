@@ -23,7 +23,7 @@ What glass-earth-bot learns from the questions it has forecast, once they resolv
 
 ## Calibration so far
 
-From the 80 resolved questions reported so far.
+From the 86 resolved questions reported so far.
 
 Yes/no questions, by our forecast of Yes. Each bin holds forecasts from its lower edge up to, not including, its upper edge; the last one includes 100%.
 
@@ -46,13 +46,31 @@ By question type:
 | --- | --- | --- | --- | --- |
 | Yes/no | 27 | 0.172 | -0.514 | 0.179 |
 | Multiple choice | 11 | n/a | -1.124 | 0.411 |
-| Numeric | 24 | n/a | -5.017 | 0.184 |
-| Discrete | 18 | n/a | -3.858 | 0.257 |
+| Numeric | 29 | n/a | -4.970 | 0.183 |
+| Discrete | 19 | n/a | -3.837 | 0.288 |
 | Date | 0 | n/a | n/a | n/a |
 
 ## Mornings
 
 Newest first.
+
+### 6 December 2026
+
+6 newly resolved questions.
+
+| Question | Type | Outcome | Our forecast | Brier | Log score | Above uniform | Metaculus baseline | Metaculus peer |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| [Question 46723](https://www.metaculus.com/questions/46467/) | Discrete | 14.0 | 3.2% in the outcome's bin | n/a | -3.457 | 0.838 | 39.3 | 22.3 |
+| [Question 46233](https://www.metaculus.com/questions/46013/) | Numeric | above the upper bound | 5.7% beyond the bound | n/a | -2.867 | 0.129 | 6.4 | 39.7 |
+| [Question 46227](https://www.metaculus.com/questions/46012/) | Numeric | 9.79 | 0.336% in the outcome's bin | n/a | -5.696 | -0.292 | -13.1 | 6.1 |
+| [Question 46221](https://www.metaculus.com/questions/46011/) | Numeric | 1.873 | 0.447% in the outcome's bin | n/a | -5.410 | -0.006 | 15.6 | 18.1 |
+| [Question 46209](https://www.metaculus.com/questions/46008/) | Numeric | 2.285 | 0.642% in the outcome's bin | n/a | -5.048 | 0.356 | 18.2 | -3.3 |
+| [Question 46203](https://www.metaculus.com/questions/46007/) | Numeric | -6.32 | 0.913% in the outcome's bin | n/a | -4.696 | 0.708 | 35.9 | 18.1 |
+
+Worst misses:
+
+1. [Question 46227](https://www.metaculus.com/questions/46012/): 0.336% in the outcome's bin, outcome 9.79, log score -5.696. Cause: The forecast likely underweighted large relative moves, leaving Nvidia’s outperformance of Apple far out in the predicted tail.
+2. [Question 46221](https://www.metaculus.com/questions/46011/): 0.447% in the outcome's bin, outcome 1.873, log score -5.410. Cause: The forecast underestimated the chance of a sizable period of Nasdaq outperformance over the S&P 500.
 
 ### 5 December 2026
 

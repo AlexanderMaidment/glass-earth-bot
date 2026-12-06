@@ -276,6 +276,21 @@
    "worst": [
     46752
    ]
+  },
+  "2026-12-06": {
+   "notes": [],
+   "questions": [
+    46723,
+    46233,
+    46227,
+    46221,
+    46209,
+    46203
+   ],
+   "worst": [
+    46227,
+    46221
+   ]
   }
  },
  "questions": {
@@ -323,6 +338,28 @@
    "score_note": null,
    "type": "numeric"
   },
+  "46203": {
+   "above_uniform": 0.7076525778736871,
+   "brier": null,
+   "cause": null,
+   "closed_at_utc": "2026-11-23T04:00:00Z",
+   "forecast_recorded_at_utc": "2026-11-22T21:59:20Z",
+   "forecast_source": "ledger",
+   "forecast_text": "0.913% in the outcome's bin",
+   "log_score": -4.696025304332176,
+   "metaculus_baseline_score": 35.91607773595104,
+   "metaculus_peer_score": 18.093183567296908,
+   "outcome": "-6.32",
+   "outcome_text": "-6.32",
+   "post_id": 46007,
+   "probability_on_outcome": 0.009131500000000015,
+   "probability_yes": null,
+   "question_id": 46203,
+   "reported_on": "2026-12-06",
+   "resolved_at_utc": "2026-12-05T20:01:00Z",
+   "score_note": null,
+   "type": "numeric"
+  },
   "46208": {
    "above_uniform": -1.174516776153669,
    "brier": null,
@@ -342,6 +379,28 @@
    "question_id": 46208,
    "reported_on": "2026-11-24",
    "resolved_at_utc": "2026-11-23T22:00:00Z",
+   "score_note": null,
+   "type": "numeric"
+  },
+  "46209": {
+   "above_uniform": 0.35566777024287344,
+   "brier": null,
+   "cause": null,
+   "closed_at_utc": "2026-11-23T04:00:00Z",
+   "forecast_recorded_at_utc": "2026-11-22T21:58:16Z",
+   "forecast_source": "ledger",
+   "forecast_text": "0.642% in the outcome's bin",
+   "log_score": -5.04801011196299,
+   "metaculus_baseline_score": 18.208125978134728,
+   "metaculus_peer_score": -3.2883600814748104,
+   "outcome": "2.285",
+   "outcome_text": "2.285",
+   "post_id": 46008,
+   "probability_on_outcome": 0.006422099999999986,
+   "probability_yes": null,
+   "question_id": 46209,
+   "reported_on": "2026-12-06",
+   "resolved_at_utc": "2026-12-05T20:06:00Z",
    "score_note": null,
    "type": "numeric"
   },
@@ -367,6 +426,28 @@
    "score_note": null,
    "type": "numeric"
   },
+  "46221": {
+   "above_uniform": -0.006007922589472692,
+   "brier": null,
+   "cause": "The forecast underestimated the chance of a sizable period of Nasdaq outperformance over the S&P 500.",
+   "closed_at_utc": "2026-11-23T04:00:00Z",
+   "forecast_recorded_at_utc": "2026-11-22T21:56:14Z",
+   "forecast_source": "ledger",
+   "forecast_text": "0.447% in the outcome's bin",
+   "log_score": -5.409685804795336,
+   "metaculus_baseline_score": 15.5881575234208,
+   "metaculus_peer_score": 18.06997720385965,
+   "outcome": "1.873",
+   "outcome_text": "1.873",
+   "post_id": 46011,
+   "probability_on_outcome": 0.004473045399999931,
+   "probability_yes": null,
+   "question_id": 46221,
+   "reported_on": "2026-12-06",
+   "resolved_at_utc": "2026-12-05T20:45:00Z",
+   "score_note": null,
+   "type": "numeric"
+  },
   "46226": {
    "above_uniform": 0.12878012319903576,
    "brier": null,
@@ -389,6 +470,28 @@
    "score_note": null,
    "type": "numeric"
   },
+  "46227": {
+   "above_uniform": -0.29234477783891144,
+   "brier": null,
+   "cause": "The forecast likely underweighted large relative moves, leaving Nvidia\u2019s outperformance of Apple far out in the predicted tail.",
+   "closed_at_utc": "2026-11-23T04:00:00Z",
+   "forecast_recorded_at_utc": "2026-11-22T21:55:14Z",
+   "forecast_source": "ledger",
+   "forecast_text": "0.336% in the outcome's bin",
+   "log_score": -5.6960226600447745,
+   "metaculus_baseline_score": -13.07861279092197,
+   "metaculus_peer_score": 6.089365503431064,
+   "outcome": "9.79",
+   "outcome_text": "9.79",
+   "post_id": 46012,
+   "probability_on_outcome": 0.003359299999999954,
+   "probability_yes": null,
+   "question_id": 46227,
+   "reported_on": "2026-12-06",
+   "resolved_at_utc": "2026-12-05T20:53:00Z",
+   "score_note": null,
+   "type": "numeric"
+  },
   "46232": {
    "above_uniform": 0.12878012319903576,
    "brier": null,
@@ -408,6 +511,28 @@
    "question_id": 46232,
    "reported_on": "2026-11-25",
    "resolved_at_utc": "2026-11-24T18:43:00Z",
+   "score_note": null,
+   "type": "numeric"
+  },
+  "46233": {
+   "above_uniform": 0.1287801231990362,
+   "brier": null,
+   "cause": null,
+   "closed_at_utc": "2026-11-23T04:00:00Z",
+   "forecast_recorded_at_utc": "2026-11-22T21:54:09Z",
+   "forecast_source": "ledger",
+   "forecast_text": "5.7% beyond the bound",
+   "log_score": -2.8669521503549547,
+   "metaculus_baseline_score": 6.429554966135138,
+   "metaculus_peer_score": 39.71847375091503,
+   "outcome": "above_upper_bound",
+   "outcome_text": "above the upper bound",
+   "post_id": 46013,
+   "probability_on_outcome": 0.056872000000000034,
+   "probability_yes": null,
+   "question_id": 46233,
+   "reported_on": "2026-12-06",
+   "resolved_at_utc": "2026-12-05T20:48:00Z",
    "score_note": null,
    "type": "numeric"
   },
@@ -1136,6 +1261,28 @@
    "resolved_at_utc": "2026-12-01T16:21:00Z",
    "score_note": null,
    "type": "numeric"
+  },
+  "46723": {
+   "above_uniform": 0.8380879617435815,
+   "brier": null,
+   "cause": null,
+   "closed_at_utc": "2026-11-13T00:00:00Z",
+   "forecast_recorded_at_utc": "2026-11-12T21:11:11Z",
+   "forecast_source": "ledger",
+   "forecast_text": "3.2% in the outcome's bin",
+   "log_score": -3.4569272959406705,
+   "metaculus_baseline_score": 39.3009526837189,
+   "metaculus_peer_score": 22.250805743151304,
+   "outcome": "14.0",
+   "outcome_text": "14.0",
+   "post_id": 46467,
+   "probability_on_outcome": 0.031526484899999985,
+   "probability_yes": null,
+   "question_id": 46723,
+   "reported_on": "2026-12-06",
+   "resolved_at_utc": "2026-12-05T18:52:00Z",
+   "score_note": null,
+   "type": "discrete"
   },
   "46725": {
    "above_uniform": 0.07696104113612834,
