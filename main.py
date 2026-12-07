@@ -172,6 +172,7 @@ from spend import (
     money_display,
     money_text,
     question_reservation_from_env,
+    side_allowance_from_env,
     spend_log_paths,
     worst_case_call_cost,
 )
@@ -724,6 +725,7 @@ class GlassEarthBot(ForecastBot):
                 read_paths=read_paths,
                 run_mode=run_mode,
                 dry_run=not kwargs.get("publish_reports_to_metaculus", False),
+                side_allowance=side_allowance_from_env(),
             )
         self.meter = spend_meter
         kwargs["llms"] = self._metered_llms(spend_meter)
@@ -1368,7 +1370,9 @@ class GlassEarthBot(ForecastBot):
             value_usd=prize_value_usd(question.tournament_slugs, question.question_weight),
             default_question_usd=reservation,
             high_value_question_usd=None,
-            spent_today_usd=self.meter.spent_today + self.meter.in_flight,
+            # What counts against the cap for this kind of run (the cap's two
+            # parts, spend.SIDE_ALLOWANCE_ENV); a side run keeps no reserve.
+            spent_today_usd=self.meter.counted_today + self.meter.in_flight,
             cap_usd=self.meter.cap,
             reserve_usd=self.meter.reserve,
             use_high_value_model=False,
@@ -1393,7 +1397,9 @@ class GlassEarthBot(ForecastBot):
                 if self.high_value_model
                 else None
             ),
-            spent_today_usd=self.meter.spent_today + self.meter.in_flight,
+            # What counts against the cap for this kind of run (the cap's two
+            # parts, spend.SIDE_ALLOWANCE_ENV); a side run keeps no reserve.
+            spent_today_usd=self.meter.counted_today + self.meter.in_flight,
             cap_usd=self.meter.cap,
             reserve_usd=self.meter.reserve,
             use_high_value_model=self.high_value_model,
@@ -1496,15 +1502,18 @@ class GlassEarthBot(ForecastBot):
                             question, cheaper.model or DEFAULT_FORECASTER, DEGRADED_RESEARCH_MODEL
                         )
                 if route.action == "skip":
+                    # With the cap split in two, what is left is what is left
+                    # for this kind of run, and the reason says so.
+                    why = route.reason + self.meter.part_note()
                     logger.warning(
                         f"Spend cap: skipping {question.page_url}"
-                        f"{' (' + question.group_question_option + ')' if question.group_question_option else ''}: {route.reason}"
+                        f"{' (' + question.group_question_option + ')' if question.group_question_option else ''}: {why}"
                     )
-                    self.meter.record_skip(tag, route.reason, route.reserved_usd, worst_case)
+                    self.meter.record_skip(tag, why, route.reserved_usd, worst_case)
                     skip_counts["daily cap"] += 1
                     note(self._outcome_line(question, skipped("daily cap")))
                     # The route's reason holds amounts of money only.
-                    self._alert("skipped_daily_cap", question, route.reason)
+                    self._alert("skipped_daily_cap", question, why)
                     continue
                 logger.info(
                     f"Forecasting {question.page_url} with {_model_label(route.model or '')}: "
@@ -2774,6 +2783,7 @@ def run(
         ensemble_size = ensemble_size_from_env()
         high_value_model = high_value_model_from_env()
         cap_setting = daily_cap_setting_from_env(args.daily_cap_usd, args.high_value_reserve_usd)
+        side_allowance = side_allowance_from_env()
         question_reservation = question_reservation_from_env()
         # A live run seals each forecast in the public ledger with this key
         # (sealed_ledger.py), so without a usable one it stops here. A dry
@@ -2823,8 +2833,10 @@ def run(
         read_paths=read_paths,
         run_mode=run_mode,
         dry_run=not publish_to_metaculus,
+        side_allowance=side_allowance,
     )
     show(cap_setting.describe(meter.day))
+    show(meter.describe_split())
     show(reservation_text(question_reservation, ensemble_size))
     show(meter.summary_line().replace(" in this run", " so far, before this run"))
     # Every skip, failure and fallback of this run is an alert (alerts.py).

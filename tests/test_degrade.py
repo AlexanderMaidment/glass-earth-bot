@@ -79,7 +79,9 @@ class DegradeInARunTests(OfflineTestCase):
             GITHUB_ACTIONS="true",
             OPENROUTER_API_KEY="sk-or-synthetic-degrade-key",
             GLASS_EARTH_LEDGER_KEY=FAKE_LEDGER_KEY_TEXT,
-            GLASS_EARTH_DAILY_CAP_USD="0.50",
+            # US$0.80 leaves forecast runs US$0.50: US$0.30 of the cap is
+            # kept for side runs (spend.py, tests/test_cap_split.py).
+            GLASS_EARTH_DAILY_CAP_USD="0.80",
             GLASS_EARTH_ALERTS="false",
             GLASS_EARTH_DEGRADE_BEFORE_SKIP="true",
         )

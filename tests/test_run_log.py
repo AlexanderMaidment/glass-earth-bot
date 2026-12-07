@@ -62,6 +62,9 @@ ALLOWED_STARTS = (
     "OpenRouter credit left on the bot's key: ",
     "::warning title=Low OpenRouter credit::",
     "Daily cap: ",
+    # The cap's two parts (spend.py, SpendMeter.describe_split): amounts only.
+    "The daily cap is split so that ",
+    "The daily cap is one total for every run ",
     "An Opus question needs ",
     "Spend (UTC day ",
     "Ledger reveals: ",

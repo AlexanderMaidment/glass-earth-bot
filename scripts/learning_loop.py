@@ -76,6 +76,7 @@ from spend import (  # noqa: E402
     current_question,
     daily_cap_from_env,
     money_display,
+    side_allowance_from_env,
     spend_log_paths,
 )
 
@@ -1284,6 +1285,9 @@ def review_worst_misses(
             read_paths=read_paths,
             run_mode="learning_loop",
             dry_run=False,
+            # A side run: it spends from the side runs' part of the cap
+            # (spend.SIDE_ALLOWANCE_ENV) and keeps no high-value reserve.
+            side_allowance=side_allowance_from_env(),
         )
     except (ValueError, SpendRecordUnreadable) as error:
         return not_reviewed(f"today's spending could not be read ({type(error).__name__})")
@@ -1296,16 +1300,22 @@ def review_worst_misses(
         allowed_tries=1,
     )
     # Checked first at the longest the reasoning can be, so the cap is known
-    # to have room before Metaculus is asked for the reasoning. The reviews,
-    # like low-value questions, leave the high-value reserve free.
+    # to have room before Metaculus is asked for the reasoning. With the cap
+    # split in two (spend.SIDE_ALLOWANCE_ENV) the reviews spend from the side
+    # runs' part and the meter keeps no reserve for them; with one total
+    # they, like low-value questions, leave the high-value reserve free.
     worst_case = sum(
         (llm.worst_case_for_prompt(review_prompt(item, "x" * REASONING_CHARS)) for item in items),
         start=Decimal("0"),
     )
     if not meter.can_afford(worst_case, keep_free=meter.reserve):
+        kept = (
+            "with the high-value reserve kept free"
+            if meter.side_allowance is None
+            else f"of the US${money_display(meter.part_cap)} a day that side runs may spend"
+        )
         return not_reviewed(
-            f"the daily cap had no room for them (up to US${money_display(worst_case)}, "
-            "with the high-value reserve kept free)"
+            f"the daily cap had no room for them (up to US${money_display(worst_case)}, {kept})"
         )
 
     reasoning: dict[int, str | None] = {}
@@ -1355,6 +1365,7 @@ def run(
     # anything is fetched or spent.
     try:
         daily_cap_from_env()
+        side_allowance_from_env()
     except ValueError as error:
         raise SetupError(f"Stopped before checking anything: {error}") from error
     token = os.getenv("METACULUS_TOKEN", "").strip()

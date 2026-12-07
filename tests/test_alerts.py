@@ -167,7 +167,9 @@ class AlertsInARunTests(OfflineTestCase):
         return self.read_jsonl(path)
 
     def test_every_cap_skip_alerts_in_the_run_and_fails_it_once_a_day(self):
-        self.set_env(GLASS_EARTH_DAILY_CAP_USD="0.50")
+        # US$0.80 leaves forecast runs US$0.50: US$0.30 of the cap is kept
+        # for side runs (spend.py, tests/test_cap_split.py).
+        self.set_env(GLASS_EARTH_DAILY_CAP_USD="0.80")
         console, stop = self.run_main()
         posted = len(self.metaculus.forecasts())
         self.assertEqual(posted, 2)
@@ -249,7 +251,8 @@ class AlertsInARunTests(OfflineTestCase):
         self.assertTrue(str(stop.code).startswith("Alert:"))
 
     def test_alerts_off_keeps_the_lines_and_drops_the_failing_exit(self):
-        self.set_env(GLASS_EARTH_DAILY_CAP_USD="0.50", GLASS_EARTH_ALERTS="false")
+        # As above: US$0.50 of this cap for the forecast run.
+        self.set_env(GLASS_EARTH_DAILY_CAP_USD="0.80", GLASS_EARTH_ALERTS="false")
         console, stop = self.run_main()
         self.assertIsNone(stop)
         self.assertEqual(len(self.alert_lines()), 16)

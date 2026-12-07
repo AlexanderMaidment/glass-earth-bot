@@ -35,10 +35,12 @@ class UnreadableSpendLineInARunTests(RunCase):
         self.assertGreater(len(lines), 1)
 
     def test_the_line_is_counted_so_the_cap_stops_the_run_sooner(self):
-        # A cap of US$0.50 has room for a question's reservation (US$0.27) on
-        # a clean day (SYNTHETIC calls cost next to nothing, so all three
-        # run). With the line counted as US$0.27, US$0.23 is left: no room.
-        self.set_env(GLASS_EARTH_DAILY_CAP_USD="0.50", GLASS_EARTH_HIGH_VALUE_RESERVE_USD="0")
+        # A cap of US$0.80 leaves forecast runs US$0.50 (US$0.30 is kept for
+        # side runs, spend.py), which has room for a question's reservation
+        # (US$0.27) on a clean day (SYNTHETIC calls cost next to nothing, so
+        # all three run). With the line counted as US$0.27, US$0.23 is left:
+        # no room.
+        self.set_env(GLASS_EARTH_DAILY_CAP_USD="0.80", GLASS_EARTH_HIGH_VALUE_RESERVE_USD="0")
         console, stop = self.run_main()
         self.assertEqual(len(self.metaculus.forecasts()), 3)
         for name in ("spend.jsonl", "ledger.jsonl", "sealed_boxes.jsonl", "alerts.jsonl"):

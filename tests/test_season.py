@@ -166,6 +166,9 @@ class SeasonInARunTests(OfflineTestCase):
             OPENROUTER_API_KEY="sk-or-synthetic-season-key",
             GLASS_EARTH_LEDGER_KEY=FAKE_LEDGER_KEY_TEXT,
             GLASS_EARTH_DAILY_CAP_USD="0.50",
+            # No part of this small cap is kept for side runs, so the forecast
+            # run has all of it (the cap's two parts: tests/test_cap_split.py).
+            GLASS_EARTH_SIDE_ALLOWANCE_USD="0",
             GLASS_EARTH_ALERTS="false",
             GLASS_EARTH_SEASON_TOURNAMENT=SPRING,
         )

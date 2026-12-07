@@ -911,12 +911,33 @@ class ReviewTests(LearningLoopCase):
         self.assertEqual(self.state()["questions"]["830001"]["cause"], "Unknown (not reviewed)")
         self.assertIn("the daily cap had no room", self.lessons())
 
-    def test_the_reviews_leave_the_high_value_reserve_free(self):
+    def test_with_one_total_the_reviews_leave_the_high_value_reserve_free(self):
         self.with_model()
         # SYNTHETIC: a cap of US$0.80 with all of it reserved leaves no room.
-        self.set_env(GLASS_EARTH_DAILY_CAP_USD="0.80", GLASS_EARTH_HIGH_VALUE_RESERVE_USD="0.80")
+        self.set_env(
+            GLASS_EARTH_DAILY_CAP_USD="0.80",
+            GLASS_EARTH_HIGH_VALUE_RESERVE_USD="0.80",
+            GLASS_EARTH_SIDE_ALLOWANCE_USD="off",
+        )
         self.run_loop()
         self.assertEqual(self.review_prompts, [])
+
+    def test_with_the_cap_split_the_reviews_spend_from_the_side_allowance(self):
+        self.with_model()
+        # The same cap and reserve with the cap split in two, as it is unless
+        # switched off: the reviews have the side runs' part (US$0.30) and
+        # keep no reserve, so they run (tests/test_cap_split.py).
+        self.set_env(GLASS_EARTH_DAILY_CAP_USD="0.80", GLASS_EARTH_HIGH_VALUE_RESERVE_USD="0.80")
+        self.run_loop()
+        self.assertEqual(len(self.review_prompts), 1)
+
+    def test_a_side_allowance_of_zero_means_not_reviewed_and_no_call(self):
+        self.with_model()
+        self.set_env(GLASS_EARTH_SIDE_ALLOWANCE_USD="0")
+        self.run_loop()
+        self.assertEqual(self.review_prompts, [])
+        self.assertIn("the daily cap had no room", self.lessons())
+        self.assertIn("a day that side runs may spend", self.lessons())
 
     def test_dashes_never_reach_the_written_files(self):
         self.with_model()

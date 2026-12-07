@@ -22,6 +22,13 @@ Brisbane). Spending is read back from forecasts/spend.jsonl, which the
 GitHub workflows commit after each run, so the cap holds across runs. Runs on
 your own computer write to forecasts/dry_run/spend.jsonl (ignored by git) and
 count both files.
+
+Two kinds of run can be going at once on GitHub: a forecast run (the
+tournament workflow, in its own concurrency group) and a side run (the
+learning loop, the test bot, the Cup, in the other group). Neither can see
+what the other is spending while both run, so the cap is split in two parts,
+one for each kind (see SIDE_ALLOWANCE_ENV). Each part holds by itself, so the
+two together cannot pass the cap, whatever the timing.
 """
 
 from __future__ import annotations
@@ -64,6 +71,33 @@ CAP_ENV = "GLASS_EARTH_DAILY_CAP_USD"
 CAP_UNTIL_ENV = "GLASS_EARTH_DAILY_CAP_UNTIL_UTC"
 RESERVE_ENV = "GLASS_EARTH_HIGH_VALUE_RESERVE_USD"
 QUESTION_RESERVATION_ENV = "GLASS_EARTH_QUESTION_RESERVATION_USD"
+
+# The cap's two parts. A forecast run and a side run can be going at the same
+# time (their workflows are in two concurrency groups), and each reads the
+# spend log once, at its start, so neither sees what the other spends while
+# both run. With one total they could pass the cap between them by whatever
+# the other spends in the overlap. So each kind of run has its own part of the
+# cap: side runs may book at most the side allowance a UTC day, forecast runs
+# at most the cap less the side allowance. Runs of one kind never overlap (one
+# concurrency group) and each sees the committed lines of the runs of its kind
+# before it, so each part holds by itself and the two cannot pass the cap
+# together. No lock, no call to GitHub, no waiting.
+# What it costs: forecast runs cannot use the side allowance on a day no side
+# run happens. Raise the cap by the allowance to keep their room.
+# The setting is an amount in US dollars (0 gives side runs nothing), or "off"
+# for one total as before the split. Unset, it is DEFAULT_SIDE_ALLOWANCE_USD:
+# room for one question of the test bot, and for the learning loop's three
+# short calls many times over.
+SIDE_ALLOWANCE_ENV = "GLASS_EARTH_SIDE_ALLOWANCE_USD"
+DEFAULT_SIDE_ALLOWANCE_USD = Decimal("0.30")
+SIDE_ALLOWANCE_OFF = "off"
+# The run modes of forecast runs: the modes run by the workflow in the
+# concurrency group glass-earth-forecast (run_bot_on_tournament.yaml). Every
+# other run mode is a side run, and its workflow must be in the group
+# glass-earth-model-spend (tests/test_cap_split.py checks both).
+FORECAST_RUN_MODES = frozenset({"tournament"})
+FORECAST_PART = "forecast runs"
+SIDE_PART = "side runs"
 
 # The measured cost of one real question (observed): OpenRouter reported
 # US$0.13286552 used on the bot's key after the 3 November 2026 dry run of one
@@ -548,6 +582,33 @@ def question_reservation_from_env(override: str | None = None) -> Decimal:
     return amount
 
 
+def is_side_run(run_mode: Any) -> bool:
+    """Whether a run in this mode spends from the side runs' part of the cap."""
+    return run_mode not in FORECAST_RUN_MODES
+
+
+def side_allowance_from_env() -> Decimal | None:
+    """
+    What side runs may book of the cap in a UTC day
+    (GLASS_EARTH_SIDE_ALLOWANCE_USD), or None when the split is switched off
+    ("off": one total for every run). Unset means
+    DEFAULT_SIDE_ALLOWANCE_USD. Anything else stops the run.
+    """
+    raw = os.getenv(SIDE_ALLOWANCE_ENV)
+    # GitHub passes an unset repository variable as an empty string.
+    if raw is None or raw.strip() == "":
+        return DEFAULT_SIDE_ALLOWANCE_USD
+    if raw.strip().lower() == SIDE_ALLOWANCE_OFF:
+        return None
+    try:
+        amount = amount_setting(raw, SIDE_ALLOWANCE_ENV)
+    except ValueError as error:
+        raise ValueError(f'{error} Or "{SIDE_ALLOWANCE_OFF}" for one total for every run.') from error
+    if amount < ZERO:
+        raise ValueError(f"{SIDE_ALLOWANCE_ENV} cannot be negative, but it is {raw!r}.")
+    return amount
+
+
 @dataclass
 class Reservation:
     amount: Decimal
@@ -590,6 +651,7 @@ class SpendMeter:
         run_mode: str,
         dry_run: bool,
         clock: Callable[[], datetime] = _now,
+        side_allowance: Decimal | None = None,
     ) -> None:
         # Either a cap and reserve for every day, or a setting that can change
         # the cap from one UTC day to the next (an end date).
@@ -599,14 +661,23 @@ class SpendMeter:
             cap_setting = DailyCapSetting(cap=cap, reserve=reserve)
         elif cap is not None or reserve is not None:
             raise TypeError("Give the meter a cap and reserve, or a cap setting, not both")
+        # What side runs may book of the cap in a day (SIDE_ALLOWANCE_ENV), or
+        # None for one total for every run.
+        if side_allowance is not None:
+            if not isinstance(side_allowance, Decimal):
+                raise TypeError("The side allowance must be Decimal")
+            if not side_allowance.is_finite() or side_allowance < ZERO:
+                raise ValueError("The side allowance must be a finite amount, zero or more")
+        self.side_allowance = side_allowance
         self.cap_setting = cap_setting
         self.log_path = log_path
         self.read_paths = list(dict.fromkeys([*read_paths, log_path]))
         self.run_mode = run_mode
+        self.is_side_run = is_side_run(run_mode)
         self.dry_run = dry_run
         self.clock = clock
         self.day = utc_day(clock())
-        self.cap, self.reserve = cap_setting.for_day(self.day)
+        self._set_day_limits()
         # Models refused in this run because they are rested (ModelRested),
         # and how (RESTED_FOR_NOW or RESTED_FOR_THE_DAY), for the run to
         # alert on (main.py).
@@ -627,6 +698,27 @@ class SpendMeter:
         self.over_cap_allowance = ZERO
         self._question_running = False
 
+    def _set_day_limits(self) -> None:
+        """
+        The cap and reserve in force on self.day, and the cap's two parts
+        when it is split (SIDE_ALLOWANCE_ENV). self.kept_for_other_runs is
+        the part of the cap this run may not book: the side allowance for a
+        forecast run, the rest of the cap for a side run, zero with no split.
+        """
+        self.cap, self.reserve = self.cap_setting.for_day(self.day)
+        if self.side_allowance is None:
+            self.kept_for_other_runs = ZERO
+            return
+        side_part = min(self.side_allowance, self.cap)
+        if self.is_side_run:
+            self.kept_for_other_runs = self.cap - side_part
+            # The reserve keeps room for high-value questions, which forecast
+            # runs take from their own part: a side run keeps none.
+            self.reserve = ZERO
+        else:
+            self.kept_for_other_runs = side_part
+            self.reserve = min(self.reserve, self.cap - side_part)
+
     # ------------------------------------------------------------ reading
 
     def _read_spent_today(self) -> Decimal:
@@ -644,9 +736,13 @@ class SpendMeter:
 
         It also notes what today's failed calls have booked, and for each
         model whose last call today failed, when that was (see
-        FAILED_CALL_SHARE).
+        FAILED_CALL_SHARE); and what runs of this run's kind have booked
+        today (self.part_before_run, see SIDE_ALLOWANCE_ENV). A lost line
+        that is counted is counted in both parts, and so is a line whose run
+        mode cannot be read.
         """
         total = ZERO
+        in_part = ZERO
         self.unreadable_lines = []
         # The dearest worst case of one call on record, on any day.
         dearest_call = ZERO
@@ -683,10 +779,13 @@ class SpendMeter:
                     failed = str(record.get("outcome") or "").startswith("failed")
                     worst_case = record.get("worst_case_usd")
                     recorded_at = record.get("recorded_at_utc")
+                    mode = record.get("run_mode")
                 except (json.JSONDecodeError, ValueError, TypeError, AttributeError, ArithmeticError):
                     days.append((line_number, None))
                     continue
                 total += booked
+                if not isinstance(mode, str) or is_side_run(mode) == self.is_side_run:
+                    in_part += booked
                 if isinstance(event, str) and event in _CALL_EVENTS:
                     dearest_call = max(dearest_call, _amount_or_zero(worst_case))
                 if day == self.day and is_call:
@@ -718,7 +817,10 @@ class SpendMeter:
         # Known only now, with every log read: what each counted line counts as.
         self.unreadable_line_counts_as = max(UNREADABLE_LINE_COUNTS_AS_USD, dearest_call)
         counted = sum(1 for bad in self.unreadable_lines if bad.counted)
-        return total + counted * self.unreadable_line_counts_as
+        lost = counted * self.unreadable_line_counts_as
+        # What runs of this run's kind had booked today before this run.
+        self.part_before_run = in_part + lost
+        return total + lost
 
     def refresh_day(self) -> None:
         today = utc_day(self.clock())
@@ -726,7 +828,7 @@ class SpendMeter:
             self.day = today
             # A run still going at midnight takes the new day's cap, which an
             # end date (GLASS_EARTH_DAILY_CAP_UNTIL_UTC) can make different.
-            self.cap, self.reserve = self.cap_setting.for_day(today)
+            self._set_day_limits()
             self.spent_before_run = self._read_spent_today()
             self.spent_this_run = ZERO
             self.failed_this_run = ZERO
@@ -736,6 +838,32 @@ class SpendMeter:
     @property
     def spent_today(self) -> Decimal:
         return self.spent_before_run + self.spent_this_run
+
+    @property
+    def part_spent_today(self) -> Decimal:
+        """What runs of this run's kind have booked today (everything, with no split)."""
+        return self.part_before_run + self.spent_this_run
+
+    @property
+    def part_cap(self) -> Decimal:
+        """The most runs of this run's kind may book today (the cap, with no split)."""
+        return self.cap - self.kept_for_other_runs
+
+    @property
+    def part_name(self) -> str:
+        return SIDE_PART if self.is_side_run else FORECAST_PART
+
+    @property
+    def counted_today(self) -> Decimal:
+        """
+        What counts against today's cap for this run, and what every cap
+        check uses: everything spent today or, when it is more, what runs of
+        this run's kind have spent plus the whole of the part kept for the
+        other kind, spent or not (SIDE_ALLOWANCE_ENV). So a call must fit in
+        what is left of this run's part and in what is left of the cap. With
+        no split it is spent_today.
+        """
+        return max(self.spent_today, self.part_spent_today + self.kept_for_other_runs)
 
     @property
     def failed_today(self) -> Decimal:
@@ -779,11 +907,25 @@ class SpendMeter:
         return self.rest_state(model) is not None
 
     def remaining(self) -> Decimal:
-        return self.cap - self.spent_today - self.in_flight
+        return self.cap - self.counted_today - self.in_flight
 
     def can_afford(self, amount: Decimal, keep_free: Decimal = ZERO) -> bool:
         self.refresh_day()
-        return self.spent_today + self.in_flight + amount + keep_free <= self.cap
+        return self.counted_today + self.in_flight + amount + keep_free <= self.cap
+
+    def _spent_text(self) -> str:
+        """What is spent of what this run may spend today, for a refusal."""
+        text = (
+            f"US${money_display(self.spent_today)} of the "
+            f"US${money_display(self.cap)} daily cap is already spent"
+        )
+        if self.side_allowance is None:
+            return text
+        return (
+            f"{text}, and US${money_display(self.part_spent_today)} of the "
+            f"US${money_display(self.part_cap)} of it that {self.part_name} may spend "
+            f"({SIDE_ALLOWANCE_ENV})"
+        )
 
     def question_cost(self, question_id: int | None) -> QuestionCost:
         return self.by_question.setdefault(question_id, QuestionCost())
@@ -866,7 +1008,7 @@ class SpendMeter:
         if self.can_afford(amount):
             return ZERO
         allowance = self.over_cap_allowance
-        if allowance > ZERO and self.spent_today + self.in_flight + amount <= self.cap + allowance:
+        if allowance > ZERO and self.counted_today + self.in_flight + amount <= self.cap + allowance:
             return allowance
         self._record_refusal(amount, model, purpose)
         past = (
@@ -877,8 +1019,7 @@ class SpendMeter:
         )
         raise SpendCapReached(
             f"Refused a {purpose} call to {price_key(model)}: it could cost up to "
-            f"US${money_display(amount)}, and US${money_display(self.spent_today)} of the "
-            f"US${money_display(self.cap)} daily cap is already spent.{past}"
+            f"US${money_display(amount)}, and {self._spent_text()}.{past}"
         )
 
     def reserve_call(self, amount: Decimal, model: str, purpose: str) -> Reservation:
@@ -1022,6 +1163,8 @@ class SpendMeter:
             "dry_run": self.dry_run,
             **fields,
             "daily_cap_usd": money_text(self.cap),
+            # With the cap split in two: the part runs of this kind may book.
+            **({} if self.side_allowance is None else {"part_cap_usd": money_text(self.part_cap)}),
             "prices_retrieved_at_utc": PRICES_RETRIEVED_AT_UTC,
             "code_commit": os.getenv("GITHUB_SHA"),
             "run_url": run_url,
@@ -1033,10 +1176,38 @@ class SpendMeter:
     # ------------------------------------------------------------ summary
 
     def summary_line(self) -> str:
-        return (
+        text = (
             f"Spend (UTC day {self.day}): US${money_display(self.spent_today)} of the "
             f"US${money_display(self.cap)} daily cap, US${money_display(self.spent_this_run)} in this run; "
             f"{len(self.skips)} question(s) skipped by the cap."
+        )
+        if self.side_allowance is None:
+            return text
+        return (
+            f"{text} Of the cap, {self.part_name} may spend US${money_display(self.part_cap)} a day "
+            f"and have spent US${money_display(self.part_spent_today)}."
+        )
+
+    def part_note(self) -> str:
+        """For a skip's reason: whose part of the cap ran out. Empty with no split."""
+        if self.side_allowance is None:
+            return ""
+        return (
+            f" (left of the US${money_display(self.part_cap)} a day that {self.part_name} "
+            f"may spend, {SIDE_ALLOWANCE_ENV})"
+        )
+
+    def describe_split(self) -> str:
+        """The cap's two parts, in one line for the run log."""
+        if self.side_allowance is None:
+            return f"The daily cap is one total for every run ({SIDE_ALLOWANCE_ENV} is off)."
+        side_part = self.part_cap if self.is_side_run else self.kept_for_other_runs
+        return (
+            f"The daily cap is split so that runs going at the same time cannot pass it: "
+            f"forecast runs may spend US${money_display(self.cap - side_part)} of it a UTC day, and "
+            f"side runs (learning loop, test bot, Cup) US${money_display(side_part)} "
+            f"({SIDE_ALLOWANCE_ENV}). This is one of the {self.part_name}."
+            + (" A side run keeps no reserve for high-value questions." if self.is_side_run else "")
         )
 
 
