@@ -17,6 +17,14 @@ Every such event is now an alert, raised inside the run it happened in:
   same question and kind fail a run at most once per UTC day, so a question
   the cap skips in every run of a day sends one email, not 72.
 
+A warning that is the same news in every run of a day (ONCE_A_DAY: the season
+tournament has no open question) is raised at most once per UTC day. The
+first run of the day that meets it says it, writes its line and commits it.
+Every later run of that day writes nothing for it, so a run with nothing new
+to record leaves nothing for the workflow's last step to commit
+(scripts/commit_and_push.sh commits only what changed). Its "Alerts:" line
+still says the warning was raised earlier today.
+
 GLASS_EARTH_ALERTS=false keeps the lines, the file and the summary and drops
 the failing exit code. Unset or true is the default. Any other value stops the
 run before it spends.
@@ -77,6 +85,14 @@ KINDS: dict[str, tuple[str, str]] = {
     "model_rested": ("error", "A model that keeps failing is rested"),
     "setting_ignored": ("warning", "A setting could not be used"),
 }
+
+# Kinds raised at most once per UTC day for the same detail. A season with no
+# open question is the same news in every run of a day. Written in each run it
+# was one line in the file and one commit on main every 20 minutes, up to 72 a
+# day (measured on 7 December 2026: each of the first two runs after P1 went
+# live pushed a commit for that one line). Every other kind is recorded each
+# time it happens, as before.
+ONCE_A_DAY: frozenset[str] = frozenset({"season_empty"})
 
 _SAFE_DETAIL = re.compile(r"[^A-Za-z0-9 .,:;()$%/_=+\-']")
 
@@ -164,6 +180,9 @@ class AlertBook:
         self._out = out
         self._clock = clock if clock is not None else (lambda: datetime.now(timezone.utc))
         self.alerts: list[Alert] = []
+        # Met in this run but raised earlier today (ONCE_A_DAY): not said, not
+        # written and not listed again, only counted on the "Alerts:" line.
+        self.raised_earlier_today: list[Alert] = []
         self._seen_today: set[tuple[str, int | None, str | None]] | None = None
 
     # ------------------------------------------------------------ reading
@@ -218,6 +237,12 @@ class AlertBook:
             new_today=key not in self._seen_today,
         )
         self._seen_today.add(key)
+        if kind in ONCE_A_DAY and not alert.new_today:
+            # Already on file today, from an earlier run or earlier in this
+            # one: no line, no workflow command, nothing new to commit.
+            self.raised_earlier_today.append(alert)
+            logger.info(f"Alert raised earlier today, not recorded again ({level}): {alert.text()}")
+            return alert
         self.alerts.append(alert)
         logger.warning(f"Alert ({level}): {alert.text()}")
         if self.github_actions:
@@ -262,11 +287,22 @@ class AlertBook:
             found[alert.kind] = found.get(alert.kind, 0) + 1
         return found
 
+    def _earlier_today_text(self) -> str:
+        """What this run met again but did not record (ONCE_A_DAY), or an empty string."""
+        found: dict[str, int] = {}
+        for alert in self.raised_earlier_today:
+            found[alert.kind] = found.get(alert.kind, 0) + 1
+        if not found:
+            return ""
+        parts = ", ".join(f"{count} {kind}" for kind, count in sorted(found.items()))
+        return f" Raised earlier today and not recorded again: {parts}."
+
     def summary_line(self) -> str:
+        earlier = self._earlier_today_text()
         if not self.alerts:
-            return "Alerts: none."
+            return ("Alerts: none new." if earlier else "Alerts: none.") + earlier
         parts = ", ".join(f"{count} {kind}" for kind, count in sorted(self.counts().items()))
-        return f"Alerts: {len(self.alerts)} ({parts})."
+        return f"Alerts: {len(self.alerts)} ({parts})." + earlier
 
     def finish(self, step_summary: str | None = None) -> str | None:
         """
@@ -276,7 +312,7 @@ class AlertBook:
         it publishes, only with GLASS_EARTH_ALERTS on, and only for an
         error-level alert that is new today.
         """
-        if not self.alerts:
+        if not self.alerts and not self.raised_earlier_today:
             return None
         if step_summary:
             lines = [f"**{self.summary_line()}**", ""]
@@ -312,6 +348,7 @@ __all__ = [
     "EXIT_START",
     "KINDS",
     "LOCAL_ALERTS_PATH",
+    "ONCE_A_DAY",
     "alerts_enabled_from_env",
     "alerts_path",
     "read_alerts",
