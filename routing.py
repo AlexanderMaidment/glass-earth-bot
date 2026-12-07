@@ -34,7 +34,8 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Literal
 
-from spend import ZERO, money_display
+from season import Season, season_from_env
+from spend import MODEL_PRICES, ZERO, is_web_search_model, money_display, price_key
 
 DEFAULT_FORECASTER = "openrouter/anthropic/claude-opus-5.5"
 HIGH_VALUE_FORECASTER = "openrouter/anthropic/claude-fable-5.1"
@@ -51,8 +52,79 @@ HIGH_VALUE_MODEL_ENV = "GLASS_EARTH_HIGH_VALUE_MODEL"
 DEFAULT_HIGH_VALUE_MODEL = False
 
 
+# The forecaster that takes over when the question's own model gives no
+# usable forecast after its tries: another lab's model, so an outage or a
+# refusal at one lab does not leave the question without a forecast. "off"
+# switches it off. Any other value must be an OpenRouter model whose price is
+# recorded in spend.MODEL_PRICES, so that its calls can be metered.
+FALLBACK_FORECASTER_ENV = "GLASS_EARTH_FALLBACK_FORECASTER"
+DEFAULT_FALLBACK_FORECASTER = "openrouter/openai/gpt-6.1-terra"
+
+
+# Degrade before skip: a question the daily cap has no room for at its usual
+# cost is forecast on a cheaper path (cheaper research, the fallback
+# forecaster) when that fits, and skipped only when even that does not.
+# "false" switches it off, and so does a fallback forecaster that is off.
+DEGRADE_ENV = "GLASS_EARTH_DEGRADE_BEFORE_SKIP"
+DEFAULT_DEGRADE = True
+# What a question on the cheaper path needs left of the cap to start, as a
+# share of an Opus question's reservation. An estimate, not a measurement:
+# the cheaper forecaster costs a quarter of Opus per token and the cheaper
+# research a tenth per token plus the same search fees, which puts a typical
+# question near US$0.04 against US$0.12 (calculated from the typical-token
+# assumption in GLASS_EARTH.md). Measure it on the first live uses.
+DEGRADED_RESERVATION_SHARE = Decimal("0.3")
+
+
 class SettingError(ValueError):
     """A setting has a value the bot cannot use, so the run stops."""
+
+
+def degrade_from_env(override: str | None = None) -> bool:
+    """Whether a question the cap has no room for is forecast on the cheaper path (default: yes)."""
+    raw = override if override is not None else os.getenv(DEGRADE_ENV)
+    if raw is None or raw.strip() == "":
+        return DEFAULT_DEGRADE
+    text = raw.strip().lower()
+    if text == "true":
+        return True
+    if text == "false":
+        return False
+    raise SettingError(f"{DEGRADE_ENV} must be true or false, but it is {raw!r}. Leave it unset for true.")
+
+
+def check_fallback_forecaster(model: str | None) -> str | None:
+    """A fallback forecaster the bot can meter, or None for no fallback."""
+    if model is None:
+        return None
+    if not isinstance(model, str) or not model.startswith("openrouter/") or is_web_search_model(model):
+        raise SettingError(
+            f"The fallback forecaster must be an OpenRouter model such as {DEFAULT_FALLBACK_FORECASTER}, not {model!r}"
+        )
+    if price_key(model) not in MODEL_PRICES:
+        raise SettingError(
+            f"The fallback forecaster {model!r} has no price recorded in spend.MODEL_PRICES, "
+            f"so its calls could not be metered. Priced models: {', '.join(sorted(MODEL_PRICES))}."
+        )
+    if model in (DEFAULT_FORECASTER, HIGH_VALUE_FORECASTER):
+        raise SettingError(f"The fallback forecaster must differ from the main forecasters, but it is {model!r}")
+    return model
+
+
+def fallback_forecaster_from_env(override: str | None = None) -> str | None:
+    """The fallback forecaster from the environment, the default, or None when it is "off"."""
+    raw = override if override is not None else os.getenv(FALLBACK_FORECASTER_ENV)
+    if raw is None or raw.strip() == "":
+        return DEFAULT_FALLBACK_FORECASTER
+    text = raw.strip()
+    if text.lower() == "off":
+        return None
+    try:
+        return check_fallback_forecaster(text)
+    except SettingError as error:
+        raise SettingError(
+            f"{FALLBACK_FORECASTER_ENV}: {error}. Leave it unset for the default, or set it to off."
+        ) from None
 
 
 def check_ensemble_size(size: object) -> int:
@@ -96,26 +168,16 @@ def high_value_model_from_env(override: str | None = None) -> bool:
         "Leave it unset to keep Fable off."
     )
 
-# Prize pool and planned question count, as the tournament pages and the
-# FutureEval announcement stated them when read on 2026-11-03 (observed):
-# - Fall 2026 FutureEval: US$50,000, 300 to 400 questions (350 used).
-# - Market Pulse 26Q4: US$7,500, 65 questions planned.
-# - MiniBench: US$1,000 per two-week round of about 60 questions. Its
-#   questions sit in a series whose slug changes each round, so they match no
-#   entry here and count as low value, which is the intent.
-PRIZE_PER_QUESTION_USD: dict[str, Decimal] = {
-    "fall-futureeval-2026": Decimal(50000) / Decimal(350),
-    "market-pulse-26q4": Decimal(7500) / Decimal(65),
-}
+# The prize per question by tournament is a setting (season.py): the built-in
+# table plus GLASS_EARTH_PRIZE_VALUES, so a new season needs no code change.
 HIGH_VALUE_THRESHOLD_USD = Decimal(100)
 
 
-def prize_value_usd(tournament_slugs: list[str], question_weight: float | None) -> Decimal:
+def prize_value_usd(
+    tournament_slugs: list[str], question_weight: float | None, season: Season | None = None
+) -> Decimal:
     """The prize money a question carries, before anyone's share of it."""
-    base = max(
-        (PRIZE_PER_QUESTION_USD[slug] for slug in tournament_slugs if slug in PRIZE_PER_QUESTION_USD),
-        default=ZERO,
-    )
+    base = (season if season is not None else season_from_env()).prize_for(tournament_slugs)
     if question_weight is None:
         return base
     # The weight comes from Metaculus as a float; its text form is exact enough.

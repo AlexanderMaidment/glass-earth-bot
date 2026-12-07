@@ -177,9 +177,9 @@ about US$0.19 for a short question and about US$0.20 for the measured one
 (calculated); it grows by about US$0.002 for every 1,000 characters of
 question text. A call that needed this allowance is marked in
 `forecasts/spend.jsonl`. No new question can start once the cap is passed,
-so a day ends at most one question's allowance over the cap: about US$0.20
-for a question of typical length (calculated). The OpenRouter key's own
-limit is the hard stop.
+so a day ends at most one question's allowance over the cap for each of the
+two kinds of run (below): about US$0.20 each for a question of typical
+length (calculated). The OpenRouter key's own limit is the hard stop.
 
 Low-value questions do not start in the part of the cap kept for high-value
 questions: 40% of the cap, at most US$2.00 (US$0.80 at the default cap). One
@@ -188,16 +188,38 @@ When Fable is switched on, it is used only while the cap still has room for
 a Fable question at its worst case plus one more Opus question's
 reservation.
 
-At the measured cost, the default cap lets about 14 high-value questions
-start in a UTC day, or about 7 low-value ones, which stay out of the US$0.80
-reserve. A US$4.00 cap lets about 29 high-value or 17 low-value questions
-start (its reserve is US$1.60). All four figures are calculated from the
-measured cost of one question.
+At the measured cost, and with the default side allowance of US$0.30 taken
+off (below), the default cap lets about 11 high-value questions start in a
+UTC day, or about 5 low-value ones, which stay out of the US$0.80 reserve. A
+US$4.00 cap lets about 26 high-value or 14 low-value questions start (its
+reserve is US$1.60). With the split off, or the cap raised by the allowance,
+the four figures are 14, 7, 29 and 17. All are calculated from the measured
+cost of one question.
 
 Questions run one at a time, so each cap check sees everything spent before
 it. The forecasts of one question run together, and the check counts all of
 them. A second batch started against the same cap while one is running is
 refused before it spends anything.
+
+Two runs on GitHub can still be going at the same time: a forecast run (the
+tournament workflow) and a side run (the learning loop, the Test Bot or the
+Cup), which wait in two separate queues. Each reads the spend record once,
+at its start, so neither sees what the other spends while both run. So the
+cap is split in two parts. Side runs may spend at most the **side
+allowance** in a UTC day (default **US$0.30**, the repository variable
+`GLASS_EARTH_SIDE_ALLOWANCE_USD`), and forecast runs at most the cap less
+the side allowance. Runs of one kind never overlap, so each part holds by
+itself and the two together cannot pass the cap, whatever the timing (the
+allowance for a question that has started, above, still applies to each).
+What it costs: forecast runs cannot use the side allowance on a day no side
+run happens, so raise the cap by it to keep their room (a cap of `4.30`
+leaves forecasts US$4.00). At US$0.30 a Test Bot run forecasts one question
+and skips the rest, and the learning loop's three short calls fit many times
+over; for a longer test, or a Cup that forecasts, raise the allowance for
+that day. Side runs keep no reserve for high-value questions. The value
+`off` gives one total for every run, as before the split. A run on your own
+computer is in neither queue, so nothing stops it from overlapping a run on
+GitHub.
 
 The cost of each call comes from OpenRouter's own report on the response
 where it gives one, otherwise from the token counts times the list price. A
@@ -205,6 +227,32 @@ cost that cannot be known is recorded as `Unknown`, never as zero, and the
 cap counts it at its worst case. Every call is a line in
 `forecasts/spend.jsonl`, which the workflows commit after each run so that
 the next run counts it.
+
+A call that fails reports no cost, so it is one of those: booked at its worst
+case (about US$0.25 for one Opus forecast call, calculated). So that an
+outage cannot book the whole cap away, a model that keeps failing is held
+back in two steps (`FAILED_CALL_SHARE` in `spend.py`):
+
+- Once failed calls have booked **a quarter of the day's cap**, a model whose
+  last call that day failed is **rested**: a call to it is refused before it
+  is made and books nothing, and its questions go to the fallback forecaster.
+  It gets one call again 60 minutes after its last failed call, so an outage
+  that ends is found, and from its first answer it is called as usual.
+- Once failed calls have booked **half the day's cap**, it is rested until
+  the next UTC day.
+
+A model that is answering is never rested, so the most failed calls can book
+in a day is half the cap plus one more failed call for each model. The run
+raises the error-level alert `model_rested` for each model it had to refuse,
+once a day for each of the two steps. The research model has no fallback:
+while it is rested its questions fail, at no cost, and are tried again by the
+next run. A larger cap has a larger quarter and half, so raising
+`GLASS_EARTH_DAILY_CAP_USD` lets a rested model be called again.
+
+A line of `forecasts/spend.jsonl` that cannot be read is skipped. If it could
+be today's, it counts against the cap as the dearest call the file still
+shows (its largest `worst_case_usd` for one call, on any day), and never as
+less than one question's reservation.
 
 At the start of each run the bot asks OpenRouter how much is left on its key
 (a free call to `https://openrouter.ai/api/v1/key`). With less than US$5.00
@@ -260,9 +308,10 @@ only after a change beats the old version on closed questions, with research
 search capped at each question's close date. Until such a search exists
 (AskNews is the planned one), no change is made because of a lesson.
 
-It runs only while `GLASS_EARTH_LIVE` is `true`, in the same queue as the
-forecasting workflows, after the offline tests, with the two secrets and the
-cap variables they use. The reviews leave the high-value reserve free. A
+It runs only while `GLASS_EARTH_LIVE` is `true`, in the side runs' queue
+(with the Test Bot and the Cup), after the offline tests, with the two
+secrets and the cap variables the forecasting workflows use. The reviews
+spend from the side allowance (Spending), not from the forecasts' part. A
 morning costs about US$0.001 (calculated from an assumption: three calls of
 about 2,000 tokens in and 300 out at US$0.10 and US$0.50 per million tokens)
 and at most US$0.0071 (calculated: three calls at their limits). The
@@ -300,6 +349,13 @@ forecasting: the tournament workflow stays off until you switch it on (step 5).
 testing area** unticked for a dry run, then click the green **Run workflow**
 button. The run uses OpenRouter credit. It forecasts one question at a time,
 so a run over every test question can take a while.
+
+A Test Bot run is a side run (Spending): with the default side allowance of
+US$0.30 it forecasts one question and skips the rest. Each skip is an alert,
+so that run ends with a red cross. For a run over every test question, first
+set the repository variable `GLASS_EARTH_SIDE_ALLOWANCE_USD` for the day:
+allow US$0.27 for each open test question (calculated; a question needs that
+much left to start), and set it back afterwards.
 
 A successful dry run:
 
@@ -342,6 +398,10 @@ Optional repository variables (the same page, **New repository variable**):
 - `GLASS_EARTH_HIGH_VALUE_RESERVE_USD`: the part of the cap kept for
   high-value questions (default 40% of the cap, at most `2.00`: `0.80` at the
   default cap, `1.60` at a cap of `4.00`).
+- `GLASS_EARTH_SIDE_ALLOWANCE_USD`: the part of the cap that side runs (the
+  learning loop, the Test Bot, the Cup) may spend in a UTC day (default
+  `0.30`). Forecast runs may spend the cap less this. `off` gives one total
+  for every run.
 - `GLASS_EARTH_QUESTION_RESERVATION_USD`: what a question needs left of the
   cap to start, per Opus forecast (default `0.27`, twice the measured cost of
   one question).
@@ -356,8 +416,8 @@ Optional repository variables (the same page, **New repository variable**):
   Market Pulse allows one entry per person, so decide first whether to enter
   as the bot.
 
-A value the bot cannot use for the cap, its end date, the reserve, the
-reservation, the ensemble size or the Fable switch stops the run with a
+A value the bot cannot use for the cap, its end date, the reserve, the side
+allowance, the reservation, the ensemble size or the Fable switch stops the run with a
 message naming the variable, before anything is fetched or spent; it never
 falls back to a default. Cost shows what each setup costs per question.
 
@@ -365,10 +425,15 @@ To pause, change `GLASS_EARTH_LIVE` to `false`. The Metaculus Cup workflow has
 its own switch, `GLASS_EARTH_CUP_LIVE`, and stays off without it. Bots win no
 prizes there, and it forecasts every open question again on each run.
 
-All workflows that can spend on models share one queue, so their runs never
-overlap and each sees what the runs before it spent. GitHub cancels an older
-waiting run when a newer one joins the queue, so a manual Test Bot run started
-during a long tournament run may need starting again.
+The workflows that can spend on models wait in two queues. Forecast runs
+(the tournament workflow) have their own, so no other workflow can cancel a
+waiting forecast run. Side runs (the learning loop, the Test Bot, the Cup)
+share the other. Runs in one queue never overlap, and each sees what the
+runs before it in its queue spent; a forecast run and a side run can be going
+at the same time, which is why the cap is split in two (Spending).
+GitHub cancels an older waiting run when a newer one joins the same queue,
+so a manual Test Bot run started while another side run is going may need
+starting again.
 
 Metaculus asks every participant to fill in the first part of its
 [participation form](https://forms.gle/aQdYMq9Pisrf1v7d8) before submitting
@@ -393,7 +458,10 @@ ignores. `--max-questions N` limits each target to N questions,
 `--daily-cap-usd X` and `--high-value-reserve-usd Y` set the cap and reserve
 for that run (a cap set this way has no end date). To try another setup, set
 `GLASS_EARTH_ENSEMBLE_SIZE` or `GLASS_EARTH_HIGH_VALUE_MODEL` in the shell
-first. To keep the Python environment out of a synced folder such as
+first. A run in any mode but the default (`tournament`) is a side run and
+spends from the side allowance, US$0.30 a day unless
+`GLASS_EARTH_SIDE_ALLOWANCE_USD` is set in the shell (Spending): enough for
+the one question above. To keep the Python environment out of a synced folder such as
 OneDrive, set `UV_PROJECT_ENVIRONMENT` to a folder elsewhere first.
 
 The offline tests use made-up questions and model answers (marked SYNTHETIC)

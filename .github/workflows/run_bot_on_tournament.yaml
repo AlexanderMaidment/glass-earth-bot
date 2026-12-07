@@ -5,12 +5,25 @@ on:
   schedule:
     - cron: "7,27,47 * * * *" # every 20 min, offset off the hour. Make sure to skip already-forecasted questions!
 
-# Glass Earth: one group for every workflow that can spend on models, so runs
-# never overlap and each one sees the spending of the runs before it (the
-# daily cap in spend.py reads forecasts/spend.jsonl). A run queued behind
-# another waits; GitHub cancels an older waiting run when a newer one queues.
+# Glass Earth: forecast runs have a group of their own. GitHub keeps one run
+# running and one waiting per group, and cancels the waiting run when a newer
+# one queues. While this workflow shared a group with the learning loop, the
+# Metaculus Cup and the test workflow, any of those could cancel a waiting
+# forecast run (and a forecast run could cancel theirs). Alone in its group, a
+# waiting forecast run can only be replaced by a newer forecast run, which
+# does the same work. Two forecast runs still never overlap, so each sees the
+# spending of the one before it (the daily cap in spend.py reads
+# forecasts/spend.jsonl).
+# The price: a forecast run may now overlap a run of another spending
+# workflow, and then neither sees what the other spends until it is
+# committed. The cap can be passed by at most what that other run spends.
+# Three workflows can overlap one: the learning loop (21:00 UTC, daily), the
+# Metaculus Cup run (00:00 UTC every second day, just as the day's spending
+# starts from zero for both runs) and the test bot (by hand). They still
+# share the group glass-earth-model-spend with each other. The OpenRouter
+# key's own limit is the hard stop either way.
 concurrency:
-  group: glass-earth-model-spend
+  group: glass-earth-forecast
   cancel-in-progress: false
 
 
@@ -23,6 +36,13 @@ jobs:
     # Actions > Variables). Set it to false to pause again.
     if: vars.GLASS_EARTH_LIVE == 'true'
     runs-on: ubuntu-latest # determines the machine that will run the job - keep as is
+    # A run that hangs would hold the group, and every later forecast run,
+    # for GitHub's default of 6 hours. The job stops at 60 minutes. The bot
+    # step stops at 45, which leaves the last step time to commit what was
+    # forecast and spent; and the bot stops starting questions at 30
+    # (GLASS_EARTH_RUN_BUDGET_MINUTES, run_budget.py), so the step limit is
+    # for a run that hangs, not one that is busy.
+    timeout-minutes: 60
     permissions:
       contents: write # lets the last step commit forecasts/ledger.jsonl
     steps: # sets up the steps that will be run in order
@@ -43,20 +63,13 @@ jobs:
           version: "0.13.1"
       - name: Install dependencies
         run: uv sync --locked
-      - name: Run the offline tests
-        # No network, no keys, no cost. A failing test stops the run before
-        # any model is called. The tests' own output stays in a file on the
-        # runner, which is never uploaded or committed; the log shows only the
-        # result and the names of any failing tests.
-        run: |
-          log="$RUNNER_TEMP/offline-tests.log"
-          if uv run --locked python -m unittest discover -s tests > "$log" 2>&1; then
-            grep -E '^(Ran |OK)' "$log"
-          else
-            grep -E '^(Ran |FAILED|FAIL: |ERROR: )' "$log" || true
-            exit 1
-          fi
+      # Glass Earth: the offline tests no longer run here. One failing test
+      # used to stop every forecast run, and the suite took minutes of each
+      # one. It runs when the code changes instead (offline_tests.yaml: every
+      # push and pull request), where a failure emails the owner and stops
+      # nothing that is forecasting.
       - name: Run bot
+        timeout-minutes: 45
         run: |
           uv run python main.py
         # this reads the environment variables from the github repository.
@@ -81,6 +94,12 @@ jobs:
           GLASS_EARTH_DAILY_CAP_USD: ${{ vars.GLASS_EARTH_DAILY_CAP_USD }}
           GLASS_EARTH_DAILY_CAP_UNTIL_UTC: ${{ vars.GLASS_EARTH_DAILY_CAP_UNTIL_UTC }}
           GLASS_EARTH_HIGH_VALUE_RESERVE_USD: ${{ vars.GLASS_EARTH_HIGH_VALUE_RESERVE_USD }}
+          # The part of the cap that side runs (learning loop, test bot, Cup)
+          # may spend in a UTC day (default 0.30; "off" for one total). This
+          # workflow's runs are forecast runs: they may spend the cap less
+          # this, so that a side run going at the same time cannot take the
+          # two past the cap. Raise the cap by it to keep their room.
+          GLASS_EARTH_SIDE_ALLOWANCE_USD: ${{ vars.GLASS_EARTH_SIDE_ALLOWANCE_USD }}
           # What a question needs left of the cap to start, per Opus forecast
           # (default 0.27: twice the measured cost of one question).
           GLASS_EARTH_QUESTION_RESERVATION_USD: ${{ vars.GLASS_EARTH_QUESTION_RESERVATION_USD }}
@@ -92,10 +111,41 @@ jobs:
           # Market Pulse (re-forecast on a schedule) joins the run only when the
           # repository variable GLASS_EARTH_MARKET_PULSE is true.
           GLASS_EARTH_MARKET_PULSE: ${{ vars.GLASS_EARTH_MARKET_PULSE }}
+          # The season (season.py): the bot tournament, MiniBench and Market
+          # Pulse by number or slug, and the prize per question by slug
+          # (slug=pool/questions, comma separated). Unset means the library's
+          # current tournaments and the built-in prize table. A new season is
+          # a change here, checked with the "Day-1 listing test" workflow.
+          GLASS_EARTH_SEASON_TOURNAMENT: ${{ vars.GLASS_EARTH_SEASON_TOURNAMENT }}
+          GLASS_EARTH_MINIBENCH_TOURNAMENT: ${{ vars.GLASS_EARTH_MINIBENCH_TOURNAMENT }}
+          GLASS_EARTH_MARKET_PULSE_TOURNAMENT: ${{ vars.GLASS_EARTH_MARKET_PULSE_TOURNAMENT }}
+          GLASS_EARTH_PRIZE_VALUES: ${{ vars.GLASS_EARTH_PRIZE_VALUES }}
+          # Alerts (alerts.py): every skip, failed question and fallback is
+          # said in the run and recorded in forecasts/alerts.jsonl. A new
+          # error-level alert ends the run with a failing exit code, so that
+          # GitHub emails the owner, unless this is false (default: on).
+          GLASS_EARTH_ALERTS: ${{ vars.GLASS_EARTH_ALERTS }}
+          # The forecaster that takes over when the question's own model gives
+          # no usable forecast after its tries (routing.py). Unset: the
+          # default, openai/gpt-6.1-terra. "off" switches it off.
+          GLASS_EARTH_FALLBACK_FORECASTER: ${{ vars.GLASS_EARTH_FALLBACK_FORECASTER }}
+          # Degrade before skip: a question the cap has no room for is forecast
+          # on a cheaper path (cheaper research, the fallback forecaster)
+          # when that fits. Unset or true: on. false: skip as before.
+          GLASS_EARTH_DEGRADE_BEFORE_SKIP: ${{ vars.GLASS_EARTH_DEGRADE_BEFORE_SKIP }}
+          # Minutes a run keeps starting questions (default 30); keep it well
+          # under this step's timeout-minutes.
+          GLASS_EARTH_RUN_BUDGET_MINUTES: ${{ vars.GLASS_EARTH_RUN_BUDGET_MINUTES }}
+          # Read-back (comments.py): read each forecast and comment back after
+          # posting. Unset or false: off, until the comments answer has been
+          # checked against the live site. A comment whose post fails is
+          # tried again and kept sealed for the next run either way.
+          GLASS_EARTH_READ_BACK: ${{ vars.GLASS_EARTH_READ_BACK }}
       - name: Commit the forecast ledger and spend record
         # Runs even if the bot step failed, so forecasts submitted and money
         # spent before the failure are still recorded, and so is the day a
         # run failed on purpose to warn of low OpenRouter credit.
         if: always()
+        timeout-minutes: 10
         run: |
-          bash scripts/commit_and_push.sh "Ledger: forecasts submitted in run ${{ github.run_id }}" forecasts/ledger.jsonl forecasts/sealed_boxes.jsonl forecasts/spend.jsonl forecasts/credit_warnings.jsonl
+          bash scripts/commit_and_push.sh "Ledger: forecasts submitted in run ${{ github.run_id }}" forecasts/ledger.jsonl forecasts/sealed_boxes.jsonl forecasts/spend.jsonl forecasts/credit_warnings.jsonl forecasts/alerts.jsonl forecasts/pending_comments.jsonl

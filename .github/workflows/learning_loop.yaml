@@ -5,10 +5,13 @@ on:
   schedule:
     - cron: "0 21 * * *" # every day at 21:00 UTC (07:00 in Brisbane)
 
-# Glass Earth: one group for every workflow that can spend on models, so runs
-# never overlap and each one sees the spending of the runs before it (the
-# daily cap in spend.py reads forecasts/spend.jsonl). A run queued behind
-# another waits; GitHub cancels an older waiting run when a newer one queues.
+# Glass Earth: one group for the side runs (this workflow, the test bot, the
+# Cup), so they never overlap and each one sees the spending of the side runs
+# before it (the daily cap in spend.py reads forecasts/spend.jsonl). Forecast
+# runs have their own group and can be going at the same time, so side runs
+# spend from their own part of the cap (GLASS_EARTH_SIDE_ALLOWANCE_USD). A run
+# queued behind another waits; GitHub cancels an older waiting run when a
+# newer one queues.
 concurrency:
   group: glass-earth-model-spend
   cancel-in-progress: false
@@ -31,6 +34,11 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          # The branch as it is now, not the commit that queued this run: a
+          # run that waited behind another side run must read the spend log
+          # that run committed.
+          ref: ${{ github.ref_name }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -51,10 +59,16 @@ jobs:
           METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           # Glass Earth spending: the same daily cap as the forecasting
-          # workflows (default 2.00) and its high-value reserve (default 40% of
-          # the cap, at most 2.00), which the reviews leave free.
+          # workflows (default 2.00), the last UTC day that cap applies, and
+          # its high-value reserve (default 40% of the cap, at most 2.00).
           GLASS_EARTH_DAILY_CAP_USD: ${{ vars.GLASS_EARTH_DAILY_CAP_USD }}
+          GLASS_EARTH_DAILY_CAP_UNTIL_UTC: ${{ vars.GLASS_EARTH_DAILY_CAP_UNTIL_UTC }}
           GLASS_EARTH_HIGH_VALUE_RESERVE_USD: ${{ vars.GLASS_EARTH_HIGH_VALUE_RESERVE_USD }}
+          # The part of the cap that side runs may spend in a UTC day (default
+          # 0.30; "off" for one total). This workflow's runs are side runs:
+          # the reviews spend from this part, so that a forecast run going at
+          # the same time cannot take the two past the cap.
+          GLASS_EARTH_SIDE_ALLOWANCE_USD: ${{ vars.GLASS_EARTH_SIDE_ALLOWANCE_USD }}
       - name: Commit the lessons, the learning state and the spend record
         # Runs even if the loop failed, so what it reported and spent before
         # the failure is still recorded.

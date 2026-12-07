@@ -47,9 +47,18 @@ class WorkflowGateTests(unittest.TestCase):
     def test_spending_workflows_share_one_queue_test_first_and_commit_spend(self):
         for name in ("run_bot_on_tournament.yaml", "run_bot_on_metaculus_cup.yaml", "test_bot.yaml"):
             body = text(WORKFLOWS / name)
-            self.assertIn("group: glass-earth-model-spend", body, name)
+            # The forecast workflow queues alone, so no other workflow can
+            # cancel a waiting forecast run; the rest share one queue.
+            group = "glass-earth-forecast" if name == "run_bot_on_tournament.yaml" else "glass-earth-model-spend"
+            self.assertEqual(re.findall(r"^\s*group:\s*(\S+)\s*$", body, re.M), [group], name)
+            self.assertIn("cancel-in-progress: false", body, name)
             self.assertIn("forecasts/spend.jsonl", body, name)
-            self.assertLess(body.index("Run the offline tests"), body.index("- name: Run bot"), name)
+            if name == "run_bot_on_tournament.yaml":
+                # A failing offline test must never stop a forecast run (plan
+                # guard 8): the suite runs on pushes instead (offline_tests.yaml).
+                self.assertNotIn("Run the offline tests", body, name)
+            else:
+                self.assertLess(body.index("Run the offline tests"), body.index("- name: Run bot"), name)
             self.assertIn("GLASS_EARTH_DAILY_CAP_USD: ${{ vars.GLASS_EARTH_DAILY_CAP_USD }}", body, name)
             # The cap's end date, after which it is the default US$2.00 again.
             self.assertIn(
@@ -72,7 +81,13 @@ class WorkflowGateTests(unittest.TestCase):
             self.assertIn("GLASS_EARTH_HIGH_VALUE_MODEL: ${{ vars.GLASS_EARTH_HIGH_VALUE_MODEL }}", body, name)
 
     def test_workflows_that_run_the_bot_pass_the_ledger_key_and_commit_the_boxes(self):
-        runs_bot = sorted(p.name for p in WORKFLOWS.glob("*.yaml") if "main.py" in text(p))
+        uses_main = sorted(p.name for p in WORKFLOWS.glob("*.yaml") if "main.py" in text(p))
+        # The day-1 listing test runs main.py only with --list-only, which
+        # stops before any model call or post (tests/test_season.py), so it
+        # is not a workflow that runs the bot and must hold no ledger key.
+        listing = text(WORKFLOWS / "listing_test.yaml")
+        self.assertEqual(re.findall(r"main\.py[^\n]*", listing), ["main.py --list-only"])
+        runs_bot = [name for name in uses_main if name != "listing_test.yaml"]
         self.assertEqual(runs_bot, ["run_bot_on_metaculus_cup.yaml", "run_bot_on_tournament.yaml", "test_bot.yaml"])
         for path in WORKFLOWS.glob("*.yaml"):
             body = text(path)
@@ -90,12 +105,22 @@ class WorkflowGateTests(unittest.TestCase):
             self.assertIn("forecasts/ledger.jsonl forecasts/sealed_boxes.jsonl", last_step, path.name)
 
     def test_the_bot_workflows_show_only_content_free_output(self):
-        for name in ("run_bot_on_tournament.yaml", "run_bot_on_metaculus_cup.yaml", "test_bot.yaml"):
+        for name in (
+            "run_bot_on_tournament.yaml",
+            "run_bot_on_metaculus_cup.yaml",
+            "test_bot.yaml",
+            "offline_tests.yaml",
+        ):
             body = text(WORKFLOWS / name)
+            if name == "run_bot_on_tournament.yaml":
+                # The forecast workflow runs no tests (offline_tests.yaml does).
+                self.assertNotIn("upload-artifact", body, name)
+                self.assertIn("uv run python main.py", body, name)
+                continue
             # The offline tests' own output goes to a file on the runner; the
             # log shows only the result and any failing test's name.
             step = body[body.index("- name: Run the offline tests"):]
-            step = step[: step.index("- name:", 1)]
+            step = (step + "\n- name: end")[: (step + "\n- name: end").index("- name:", 1)]
             self.assertIn('log="$RUNNER_TEMP/offline-tests.log"', step, name)
             self.assertIn('python -m unittest discover -s tests > "$log" 2>&1', step, name)
             shown = [
@@ -110,27 +135,55 @@ class WorkflowGateTests(unittest.TestCase):
             )
             # Nothing from the runner is uploaded, and the bot is run as main.py.
             self.assertNotIn("upload-artifact", body, name)
-            self.assertIn("uv run python main.py", body, name)
+            if name != "offline_tests.yaml":
+                self.assertIn("uv run python main.py", body, name)
         # main.py run as a script goes through main(), which keeps a live run
         # on GitHub Actions quiet (run_log.py).
         self.assertTrue(text(REPO / "main.py").rstrip().endswith('if __name__ == "__main__":\n    sys.exit(main())'))
 
     def test_every_workflow_given_the_model_key_shares_the_spend_queue(self):
-        # Any workflow that can call a model, now or later, is in the one
-        # queue, tests first, passes the cap and commits what it spent.
+        # Any workflow that can call a model, now or later, queues: the
+        # forecast workflow alone in its own group, so that nothing else can
+        # cancel a waiting forecast run, and every other one in the shared
+        # group. Each runs its tests first, passes the cap and commits what
+        # it spent.
         for path in sorted(WORKFLOWS.glob("*.yaml")):
             body = text(path)
             if "secrets.OPENROUTER_API_KEY" not in body:
                 continue
-            self.assertIn("group: glass-earth-model-spend", body, path.name)
+            group = "glass-earth-forecast" if path.name == "run_bot_on_tournament.yaml" else "glass-earth-model-spend"
+            self.assertIn(f"group: {group}", body, path.name)
+            self.assertIn("cancel-in-progress: false", body, path.name)
             self.assertIn("forecasts/spend.jsonl", body, path.name)
-            self.assertIn("- name: Run the offline tests", body, path.name)
+            if path.name != "run_bot_on_tournament.yaml":
+                self.assertIn("- name: Run the offline tests", body, path.name)
             self.assertIn("GLASS_EARTH_DAILY_CAP_USD: ${{ vars.GLASS_EARTH_DAILY_CAP_USD }}", body, path.name)
             self.assertIn(
                 "GLASS_EARTH_HIGH_VALUE_RESERVE_USD: ${{ vars.GLASS_EARTH_HIGH_VALUE_RESERVE_USD }}",
                 body,
                 path.name,
             )
+
+    def test_the_offline_suite_runs_on_pushes_and_never_before_a_forecast_run(self):
+        # Plan guard 8: one failing offline test must not stop a forecast run.
+        forecast = text(WORKFLOWS / "run_bot_on_tournament.yaml")
+        self.assertNotIn("unittest", forecast)
+        self.assertLess(forecast.index("- name: Install dependencies"), forecast.index("- name: Run bot"))
+        between = forecast[forecast.index("- name: Install dependencies"): forecast.index("- name: Run bot")]
+        self.assertEqual(between.count("- name:"), 1, "no step between installing and running the bot")
+        tests = text(WORKFLOWS / "offline_tests.yaml")
+        for trigger in ("  push:", "  pull_request:", "  workflow_dispatch:"):
+            self.assertIn(trigger, tests)
+        # Commits that only add forecast records do not start it.
+        self.assertIn('- "forecasts/**"', tests)
+        # It can spend nothing and write nothing: no secret, no variable, read-only.
+        self.assertNotIn("secrets.", tests)
+        self.assertNotIn("vars.", tests)
+        self.assertIn("contents: read", tests)
+        self.assertNotIn("contents: write", tests)
+        self.assertNotIn("main.py", tests)
+        self.assertIn("uv sync --locked", tests)
+        self.assertIn("timeout-minutes:", tests)
 
     def test_learning_loop_is_gated_queued_tested_first_and_commits_its_records(self):
         body = text(WORKFLOWS / "learning_loop.yaml")

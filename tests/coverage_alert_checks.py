@@ -282,9 +282,25 @@ class CoverageAlertTest(OfflineTestCase):
     def test_the_tournaments_match_main_pys_tournament_mode(self):
         source = (REPO / "main.py").read_text(encoding="utf-8")
         branch = source.split('elif run_mode == "tournament":', 1)[1].split("elif run_mode ==", 1)[0]
-        in_main = re.findall(r"client\.(CURRENT_\w+_ID)", branch)
-        self.assertEqual(in_main, list(coverage_alert.TOURNAMENT_ATTRIBUTES))
-        self.assertIn(coverage_alert.MARKET_PULSE_ENV, source)
+        # Both read the same season settings (season.py), so they cannot drift apart.
+        self.assertIn("season.targets(pulse_on)", branch)
+        self.assertEqual(re.findall(r"client\.(CURRENT_\w+_ID)", branch), [])
+        alert_source = (REPO / "scripts" / "coverage_alert.py").read_text(encoding="utf-8")
+        self.assertIn("season_from_env(environ).targets(market_pulse_on(environ))", alert_source)
+
+    def test_the_tournaments_follow_the_season_settings(self):
+        spring = {
+            "GLASS_EARTH_SEASON_TOURNAMENT": "spring-futureeval-2027",
+            "GLASS_EARTH_MARKET_PULSE_TOURNAMENT": "market-pulse-27q1",
+            "GLASS_EARTH_MARKET_PULSE": "true",
+        }
+        self.assertEqual(coverage_alert.tournaments(spring), [
+            ("FutureEval", "spring-futureeval-2027"), ("MiniBench", MB), ("Market Pulse", "market-pulse-27q1")])
+        self.environ.update(GLASS_EARTH_SEASON_TOURNAMENT="Not A Slug")
+        code, text, _ = self.run_alert()
+        self.assertEqual(code, 1)
+        self.assertIn("Coverage check failed", text)
+        self.assertEqual(self.api.calls, [])
 
     # The workflow: daily, on GitHub, off until a repository variable says so.
 
@@ -303,11 +319,17 @@ class CoverageAlertTest(OfflineTestCase):
         self.assertNotIn(chr(0x2014), text)
 
     def test_the_forecasting_runs_never_run_these_checks(self):
-        # Their test step is "unittest discover -s tests", which takes test*.py
-        # only, so nothing here can stop a forecasting run.
+        # The tournament forecast workflow runs no tests at all (the suite
+        # runs on pushes, offline_tests.yaml). Wherever a test step remains
+        # it is "unittest discover -s tests", which takes test*.py only, so
+        # nothing here can stop a forecasting run.
         self.assertFalse(fnmatch.fnmatch(Path(__file__).name, "test*.py"))
-        for name in ("run_bot_on_tournament.yaml", "run_bot_on_metaculus_cup.yaml", "learning_loop.yaml"):
-            text = (REPO / ".github" / "workflows" / name).read_text(encoding="utf-8")
+        workflows = REPO / ".github" / "workflows"
+        forecast = (workflows / "run_bot_on_tournament.yaml").read_text(encoding="utf-8")
+        self.assertNotIn("unittest", forecast)
+        self.assertNotIn(Path(__file__).name, forecast)
+        for name in ("run_bot_on_metaculus_cup.yaml", "learning_loop.yaml", "offline_tests.yaml"):
+            text = (workflows / name).read_text(encoding="utf-8")
             self.assertIn("unittest discover -s tests", text)
             self.assertNotIn(Path(__file__).name, text)
 

@@ -93,6 +93,9 @@ class TournamentWorkflowBatchTests(OfflineTestCase):
             GLASS_EARTH_ENSEMBLE_SIZE="",
             GLASS_EARTH_HIGH_VALUE_MODEL="",
             GLASS_EARTH_MARKET_PULSE="",
+            # These tests read what a run returns and writes. The failing exit
+            # code a new alert ends a run with is tested in test_alerts.py.
+            GLASS_EARTH_ALERTS="false",
         )
         # The fake serves this page for every tournament, so the MiniBench
         # pass after the FutureEval one sees the same 10 questions again.
@@ -186,28 +189,32 @@ class TournamentWorkflowBatchTests(OfflineTestCase):
     def test_a_cap_that_fits_only_some_skips_the_rest_with_a_reason(self):
         self.set_env(GLASS_EARTH_DAILY_CAP_USD="1.00")
         reports, console, logs = self.run_workflow()
-        cap = Decimal("1.00")
+        # With the side allowance unset, as here, US$0.30 of the cap is kept
+        # for side runs (spend.py), so this forecast run has US$0.70 of it.
+        cap = Decimal("1.00") - Decimal("0.30")
+        self.assertIn("forecast runs may spend US$0.7000 of it a UTC day", console)
 
         # Each question starts only if its reservation (US$0.27 for one Opus
         # forecast: twice the measured cost of one real question, rounded up
         # to the cent, calculated) fits in what is left. At US$0.1162 spent
-        # per question (SYNTHETIC), questions 1 to 7 fit (0.6972 + 0.27 is
-        # under 1.00) and question 8 does not (0.8134 + 0.27 is over).
+        # per question (SYNTHETIC), questions 1 to 4 fit (0.3486 + 0.27 is
+        # under 0.70) and question 5 does not (0.4648 + 0.27 is over).
         forecast_ids = [f["question"] for f in self.metaculus.forecasts()]
-        self.assertEqual(forecast_ids, QUESTION_IDS[:7])
-        self.assertEqual(len(reports), 7)
+        self.assertEqual(forecast_ids, QUESTION_IDS[:4])
+        self.assertEqual(len(reports), 4)
         self.assertFalse([r for r in reports if isinstance(r, BaseException)])
 
         records = self.spend_records()
         skips = [r for r in records if r["event"] == "question_skipped"]
         # Skipped in the FutureEval pass and again in the MiniBench pass.
-        self.assertEqual(sorted({s["question_id"] for s in skips}), QUESTION_IDS[7:])
+        self.assertEqual(sorted({s["question_id"] for s in skips}), QUESTION_IDS[4:])
         spent = Decimal("0")
         for record in records:
             if record["event"] == "model_call":
                 spent += Decimal(record["cap_basis_usd"])
             elif record["event"] == "question_skipped":
                 self.assertIn("daily cap", record["reason"])
+                self.assertIn("a day that forecast runs may spend", record["reason"])
                 # Skipped only because its reservation would not fit.
                 self.assertEqual(record["reservation_usd"], "0.27")
                 self.assertGreater(spent + Decimal(record["reservation_usd"]), cap)
@@ -217,7 +224,7 @@ class TournamentWorkflowBatchTests(OfflineTestCase):
         # Nothing was spent on a skipped question, and no call was refused
         # halfway through a question.
         self.assertFalse(
-            [r for r in records if r["event"] == "model_call" and r["question_id"] in QUESTION_IDS[7:]]
+            [r for r in records if r["event"] == "model_call" and r["question_id"] in QUESTION_IDS[4:]]
         )
         self.assertFalse([r for r in records if r["event"] == "call_refused"])
         # Each skip is logged with its reason, and counted in the summary.
@@ -231,7 +238,9 @@ class TournamentWorkflowBatchTests(OfflineTestCase):
         self.set_env(
             GLASS_EARTH_ENSEMBLE_SIZE="3",
             GLASS_EARTH_HIGH_VALUE_MODEL="true",
-            GLASS_EARTH_DAILY_CAP_USD="5.00",
+            # US$5.30 leaves forecast runs US$5.00: US$0.30 of the cap is
+            # kept for side runs (spend.py, tests/test_cap_split.py).
+            GLASS_EARTH_DAILY_CAP_USD="5.30",
         )
         reports, console, logs = self.run_workflow()
         self.assertIn("Setup: 3 forecasts (median submitted) per question", console)

@@ -18,6 +18,7 @@ from pathlib import Path
 
 from support import FAKE_TOKEN  # support also blocks the network
 
+import alerts
 import run_log
 from spend import SpendCapReached
 
@@ -52,9 +53,18 @@ ALLOWED_STARTS = (
     "Live run on GitHub Actions: ",
     "\U0001f916  Running mode=",
     "Setup: ",
+    # The season settings (season.py): ids, slugs and a count.
+    "Season: ",
+    "Run budget: ",
+    "Fallback forecaster: ",
+    "Degrade before skip: ",
+    "Read-back: ",
     "OpenRouter credit left on the bot's key: ",
     "::warning title=Low OpenRouter credit::",
     "Daily cap: ",
+    # The cap's two parts (spend.py, SpendMeter.describe_split): amounts only.
+    "The daily cap is split so that ",
+    "The daily cap is one total for every run ",
     "An Opus question needs ",
     "Spend (UTC day ",
     "Ledger reveals: ",
@@ -62,17 +72,27 @@ ALLOWED_STARTS = (
     "Forecasting on ",
     "Stopped: ",
     "Low OpenRouter credit: ",
+    # Alerts (alerts.py): the count, the message a run ends on, a listing
+    # that failed, and one workflow command per alert, by its fixed title.
+    "Alerts: ",
+    "Alert: ",
+    "Could not list ",
+    *(f"::{level} title={title}::" for level, title in alerts.KINDS.values()),
+)
+ALERT_LINE = re.compile(
+    r"^::(error|warning) title=[A-Za-z ]+::(Question \d+ \(https://www\.metaculus\.com/questions/\d+/?\)|Run): "
+    r"[a-z ]+(: [A-Za-z0-9 .,:;()$%/_=+\-']+)?$"
 )
 NOT_DUE_LINE = re.compile(r"^\d+ Market Pulse question\(s\) were not due for a new forecast\.$")
 QUESTION_LINE = re.compile(
     r"^Question (\d+|\?) \((https://www\.metaculus\.com/questions/\d+/?|no address)\): "
-    r"(posted|failed \([A-Za-z]+( \([A-Za-z, ]+\))?\)|skipped \((not open|already forecast|not due|daily cap)\))"
+    r"(posted|failed \([A-Za-z]+( \([A-Za-z, ]+\))?\)|skipped \((not open|already forecast|not due|daily cap|run time)\))"
     r"(, cost (US\$[0-9.]+ over \d+ model calls|Unknown \(\d+ of \d+ model calls had no reported cost; "
     r"at least US\$[0-9.]+\)))?$"
 )
 COUNTS_LINE = re.compile(
     r"^Questions: \d+ found, \d+ selected, \d+ skipped \(\d+ not open, \d+ already forecast, "
-    r"\d+ not due, \d+ daily cap\), \d+ posted, \d+ failed\.$"
+    r"\d+ not due, \d+ daily cap(, \d+ run time)?\), \d+ posted, \d+ failed\.$"
 )
 STOPPED_LINE = re.compile(r"^Stopped: [A-Za-z]+( \([A-Za-z, ]+\))?\. The details are only in the run's log file on the runner\.$")
 # Written while the test harness imports forecasting-tools, before the run
@@ -87,6 +107,7 @@ class LiveRunLogTests(unittest.TestCase):
         "batch": ("batch", []),
         "failure": ("failure", []),
         "crash": ("crash", []),
+        "listing": ("listing", []),
         "dry": ("batch", ["--mode", "test_questions", "--dry-run", "--max-questions", "1"]),
     }
 
@@ -137,6 +158,8 @@ class LiveRunLogTests(unittest.TestCase):
                 self.assertRegex(line, STOPPED_LINE)
             elif line[:1].isdigit():
                 self.assertRegex(line, NOT_DUE_LINE)
+            elif line.startswith("::") and "title=Low OpenRouter credit" not in line and "title=Sealed ledger" not in line:
+                self.assertRegex(line, ALERT_LINE)
             else:
                 self.assertTrue(line.startswith(ALLOWED_STARTS), f"Not an allowed line: {line!r}")
 
@@ -191,7 +214,25 @@ class LiveRunLogTests(unittest.TestCase):
             r"(?m)^Question 70002 \(https://www\.metaculus\.com/questions/7002\): failed \([A-Za-z]+( \([A-Za-z, ]+\))?\), cost ",
         )
         self.assertRegex(out, r"(?m)^Question 70001 \(https://www\.metaculus\.com/questions/7001\): posted, cost ")
-        self.assertIn("Stopped: RuntimeError. The details are only in the run's log file on the runner.", out)
+        # The failure is an alert, said in the run, and the run ends on it
+        # after the spend line (alerts.py).
+        self.assertRegex(
+            out,
+            r"(?m)^::error title=Question failed::Question 70002 \(https://www\.metaculus\.com/questions/7002\): "
+            r"question failed: [A-Za-z]+( \([A-Za-z, ]+\))?$",
+        )
+        self.assertRegex(out, r"(?m)^Alert: 1 new error-level alert\(s\) in this run \(question_failed\)\. ")
+        self.assertRegex(out, r"(?m)^Spend \(UTC day ")
+        self.assertIn(MARKER, log)
+        self.assertIn("Traceback", log)
+
+    def test_a_listing_that_fails_shows_only_its_type_and_the_run_carries_on(self):
+        code, out, log = self.assert_quiet("listing")
+        self.assertEqual(code, 1)
+        self.assertRegex(out, r"(?m)^Could not list \S+ \(RuntimeError\); the run carries on with the next target\.$")
+        self.assertRegex(out, r"(?m)^::error title=Tournament could not be listed::Run: tournament could not be listed: \S+: RuntimeError$")
+        self.assertRegex(out, r"(?m)^Alert: \d new error-level alert\(s\) in this run \(listing_failed\)\. ")
+        self.assertNotRegex(out, r"(?m)^Question ")
         self.assertIn(MARKER, log)
         self.assertIn("Traceback", log)
 

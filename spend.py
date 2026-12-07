@@ -22,6 +22,13 @@ Brisbane). Spending is read back from forecasts/spend.jsonl, which the
 GitHub workflows commit after each run, so the cap holds across runs. Runs on
 your own computer write to forecasts/dry_run/spend.jsonl (ignored by git) and
 count both files.
+
+Two kinds of run can be going at once on GitHub: a forecast run (the
+tournament workflow, in its own concurrency group) and a side run (the
+learning loop, the test bot, the Cup, in the other group). Neither can see
+what the other is spending while both run, so the cap is split in two parts,
+one for each kind (see SIDE_ALLOWANCE_ENV). Each part holds by itself, so the
+two together cannot pass the cap, whatever the timing.
 """
 
 from __future__ import annotations
@@ -34,7 +41,7 @@ import re
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
@@ -65,6 +72,33 @@ CAP_UNTIL_ENV = "GLASS_EARTH_DAILY_CAP_UNTIL_UTC"
 RESERVE_ENV = "GLASS_EARTH_HIGH_VALUE_RESERVE_USD"
 QUESTION_RESERVATION_ENV = "GLASS_EARTH_QUESTION_RESERVATION_USD"
 
+# The cap's two parts. A forecast run and a side run can be going at the same
+# time (their workflows are in two concurrency groups), and each reads the
+# spend log once, at its start, so neither sees what the other spends while
+# both run. With one total they could pass the cap between them by whatever
+# the other spends in the overlap. So each kind of run has its own part of the
+# cap: side runs may book at most the side allowance a UTC day, forecast runs
+# at most the cap less the side allowance. Runs of one kind never overlap (one
+# concurrency group) and each sees the committed lines of the runs of its kind
+# before it, so each part holds by itself and the two cannot pass the cap
+# together. No lock, no call to GitHub, no waiting.
+# What it costs: forecast runs cannot use the side allowance on a day no side
+# run happens. Raise the cap by the allowance to keep their room.
+# The setting is an amount in US dollars (0 gives side runs nothing), or "off"
+# for one total as before the split. Unset, it is DEFAULT_SIDE_ALLOWANCE_USD:
+# room for one question of the test bot, and for the learning loop's three
+# short calls many times over.
+SIDE_ALLOWANCE_ENV = "GLASS_EARTH_SIDE_ALLOWANCE_USD"
+DEFAULT_SIDE_ALLOWANCE_USD = Decimal("0.30")
+SIDE_ALLOWANCE_OFF = "off"
+# The run modes of forecast runs: the modes run by the workflow in the
+# concurrency group glass-earth-forecast (run_bot_on_tournament.yaml). Every
+# other run mode is a side run, and its workflow must be in the group
+# glass-earth-model-spend (tests/test_cap_split.py checks both).
+FORECAST_RUN_MODES = frozenset({"tournament"})
+FORECAST_PART = "forecast runs"
+SIDE_PART = "side runs"
+
 # The measured cost of one real question (observed): OpenRouter reported
 # US$0.13286552 used on the bot's key after the 3 November 2026 dry run of one
 # bot-testing-area question (question 46451, one Opus forecast). The bot's own
@@ -94,7 +128,55 @@ class SpendCapReached(RuntimeError):
 
 
 class SpendRecordUnreadable(RuntimeError):
-    """A spend record could not be read, so today's spending is unknown."""
+    """A spend log could not be read at all, so today's spending is unknown."""
+
+
+class ModelRested(RuntimeError):
+    """A call was refused before it was made: its model keeps failing (see FAILED_CALL_SHARE)."""
+
+
+# What calls that fail may take from a day's cap. A call that fails reports no
+# cost and may still have been charged, so it is booked at its worst case: the
+# cap never counts less than was spent. Left at that, an outage books the whole
+# cap away on calls that most likely cost nothing, and every question after it
+# is skipped. So a model that keeps failing is held back, in two steps:
+# - once failed calls have booked FAILED_CALL_SHARE of the day's cap, a model
+#   whose last call today failed is rested: a call to it is refused before it
+#   is made and books nothing (ModelRested). It gets one call again
+#   REST_MINUTES after its last failed call, so an outage that ends is found;
+# - once they have booked FAILED_CALL_LIMIT_SHARE, it is rested until the
+#   next UTC day.
+# A model that is answering is never rested. So the most failed calls can book
+# in a day is FAILED_CALL_LIMIT_SHARE of the cap plus one more failed call for
+# each model.
+FAILED_CALL_SHARE = Decimal("0.25")
+FAILED_CALL_LIMIT_SHARE = Decimal("0.50")
+REST_MINUTES = 60
+# The two ways a model is rested (SpendMeter.rest_state).
+RESTED_FOR_NOW = "for now"
+RESTED_FOR_THE_DAY = "for the day"
+
+
+# The least one unreadable line of a spend log counts as against today's cap
+# when it could be today's: one question's reservation. A line records one
+# call, and the most a call books is its worst case (a failed call is booked
+# at it). So a lost line counts as the dearest worst case of any call the logs
+# still show, on any day, and as this when they show none dearer
+# (SpendMeter.unreadable_line_counts_as). It is the dearest call on record,
+# not a proof: a call dearer than any the logs have seen could still be lost.
+UNREADABLE_LINE_COUNTS_AS_USD = QUESTION_RESERVATION_USD
+# The lines that record one call each, made or refused, with its worst case.
+_CALL_EVENTS = ("model_call", "call_refused", "call_rested")
+
+
+@dataclass(frozen=True)
+class UnreadableLine:
+    """One line of a spend log that was skipped because it could not be read."""
+
+    path: str
+    line: int
+    # Whether it could be today's, and so was counted against today's cap.
+    counted: bool
 
 
 class OverlappingBatchRefused(RuntimeError):
@@ -186,6 +268,15 @@ def is_web_search_model(model: str) -> bool:
     return model.endswith(":online")
 
 
+def rest_key(model: str) -> str:
+    """
+    What a model is rested as (FAILED_CALL_SHARE): its price key, and apart
+    from it the same model with web search, whose calls can fail on their own.
+    """
+    key = price_key(model)
+    return f"{key}:online" if is_web_search_model(model) else key
+
+
 def estimate_tokens(text: str) -> int:
     return math.ceil(len(text) / CHARS_PER_TOKEN_ESTIMATE) + 50
 
@@ -200,6 +291,23 @@ def to_decimal(value: Any) -> Decimal:
         return Decimal(str(value))
     except InvalidOperation as e:
         raise ValueError(f"Not an amount of money: {value!r}") from e
+
+
+def _amount_or_zero(value: Any) -> Decimal:
+    """An amount above zero from a record, or zero when it is not one (never raises)."""
+    try:
+        amount = to_decimal(value)
+    except (TypeError, ValueError, ArithmeticError):
+        return ZERO
+    return amount if amount.is_finite() and amount > ZERO else ZERO
+
+
+def _moment_or(value: Any, default: datetime) -> datetime:
+    """The UTC time a record was written at, or the default when it is not one."""
+    try:
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return default
 
 
 def money_text(amount: Decimal | str) -> str:
@@ -474,6 +582,33 @@ def question_reservation_from_env(override: str | None = None) -> Decimal:
     return amount
 
 
+def is_side_run(run_mode: Any) -> bool:
+    """Whether a run in this mode spends from the side runs' part of the cap."""
+    return run_mode not in FORECAST_RUN_MODES
+
+
+def side_allowance_from_env() -> Decimal | None:
+    """
+    What side runs may book of the cap in a UTC day
+    (GLASS_EARTH_SIDE_ALLOWANCE_USD), or None when the split is switched off
+    ("off": one total for every run). Unset means
+    DEFAULT_SIDE_ALLOWANCE_USD. Anything else stops the run.
+    """
+    raw = os.getenv(SIDE_ALLOWANCE_ENV)
+    # GitHub passes an unset repository variable as an empty string.
+    if raw is None or raw.strip() == "":
+        return DEFAULT_SIDE_ALLOWANCE_USD
+    if raw.strip().lower() == SIDE_ALLOWANCE_OFF:
+        return None
+    try:
+        amount = amount_setting(raw, SIDE_ALLOWANCE_ENV)
+    except ValueError as error:
+        raise ValueError(f'{error} Or "{SIDE_ALLOWANCE_OFF}" for one total for every run.') from error
+    if amount < ZERO:
+        raise ValueError(f"{SIDE_ALLOWANCE_ENV} cannot be negative, but it is {raw!r}.")
+    return amount
+
+
 @dataclass
 class Reservation:
     amount: Decimal
@@ -516,6 +651,7 @@ class SpendMeter:
         run_mode: str,
         dry_run: bool,
         clock: Callable[[], datetime] = _now,
+        side_allowance: Decimal | None = None,
     ) -> None:
         # Either a cap and reserve for every day, or a setting that can change
         # the cap from one UTC day to the next (an end date).
@@ -525,16 +661,34 @@ class SpendMeter:
             cap_setting = DailyCapSetting(cap=cap, reserve=reserve)
         elif cap is not None or reserve is not None:
             raise TypeError("Give the meter a cap and reserve, or a cap setting, not both")
+        # What side runs may book of the cap in a day (SIDE_ALLOWANCE_ENV), or
+        # None for one total for every run.
+        if side_allowance is not None:
+            if not isinstance(side_allowance, Decimal):
+                raise TypeError("The side allowance must be Decimal")
+            if not side_allowance.is_finite() or side_allowance < ZERO:
+                raise ValueError("The side allowance must be a finite amount, zero or more")
+        self.side_allowance = side_allowance
         self.cap_setting = cap_setting
         self.log_path = log_path
         self.read_paths = list(dict.fromkeys([*read_paths, log_path]))
         self.run_mode = run_mode
+        self.is_side_run = is_side_run(run_mode)
         self.dry_run = dry_run
         self.clock = clock
         self.day = utc_day(clock())
-        self.cap, self.reserve = cap_setting.for_day(self.day)
+        self._set_day_limits()
+        # Models refused in this run because they are rested (ModelRested),
+        # and how (RESTED_FOR_NOW or RESTED_FOR_THE_DAY), for the run to
+        # alert on (main.py).
+        self.rested: dict[str, str] = {}
+        # Calls now being made, by model: a rested model's one call after
+        # its rest must end before it gets another.
+        self._calls_in_flight: dict[str, int] = {}
         self.spent_before_run = self._read_spent_today()
         self.spent_this_run = ZERO
+        # What failed calls have booked in this run (see FAILED_CALL_SHARE).
+        self.failed_this_run = ZERO
         self.in_flight = ZERO
         self.by_question: dict[int | None, QuestionCost] = {}
         self.skips: list[dict[str, Any]] = []
@@ -544,29 +698,129 @@ class SpendMeter:
         self.over_cap_allowance = ZERO
         self._question_running = False
 
+    def _set_day_limits(self) -> None:
+        """
+        The cap and reserve in force on self.day, and the cap's two parts
+        when it is split (SIDE_ALLOWANCE_ENV). self.kept_for_other_runs is
+        the part of the cap this run may not book: the side allowance for a
+        forecast run, the rest of the cap for a side run, zero with no split.
+        """
+        self.cap, self.reserve = self.cap_setting.for_day(self.day)
+        if self.side_allowance is None:
+            self.kept_for_other_runs = ZERO
+            return
+        side_part = min(self.side_allowance, self.cap)
+        if self.is_side_run:
+            self.kept_for_other_runs = self.cap - side_part
+            # The reserve keeps room for high-value questions, which forecast
+            # runs take from their own part: a side run keeps none.
+            self.reserve = ZERO
+        else:
+            self.kept_for_other_runs = side_part
+            self.reserve = min(self.reserve, self.cap - side_part)
+
     # ------------------------------------------------------------ reading
 
     def _read_spent_today(self) -> Decimal:
+        """
+        Today's spending in the spend logs. One line that cannot be read no
+        longer stops the run: it is skipped and noted in
+        self.unreadable_lines, for the run to alert on (main.py). The logs
+        are appended in time order, so the readable lines around it say
+        whether it could be today's. If it could, it is counted as the
+        dearest call the logs show (self.unreadable_line_counts_as, at least
+        UNREADABLE_LINE_COUNTS_AS_USD), so the cap errs towards spending
+        less; if it sits between lines of earlier days it is not counted.
+        A file that cannot be read at all still stops the run: then today's
+        spending is unknown.
+
+        It also notes what today's failed calls have booked, and for each
+        model whose last call today failed, when that was (see
+        FAILED_CALL_SHARE); and what runs of this run's kind have booked
+        today (self.part_before_run, see SIDE_ALLOWANCE_ENV). A lost line
+        that is counted is counted in both parts, and so is a line whose run
+        mode cannot be read.
+        """
         total = ZERO
+        in_part = ZERO
+        self.unreadable_lines = []
+        # The dearest worst case of one call on record, on any day.
+        dearest_call = ZERO
+        self.failed_before_run = ZERO
+        # Per model: (when its last call today was recorded, whether it failed).
+        last_call: dict[str, tuple[datetime, bool]] = {}
+        started = self.clock()
         for path in self.read_paths:
             if not path.exists():
                 continue
-            for line_number, line in enumerate(
-                path.read_text(encoding="utf-8").splitlines(), start=1
-            ):
+            try:
+                # Bytes that are not UTF-8 spoil their own line only.
+                lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError as e:
+                raise SpendRecordUnreadable(
+                    f"{path} cannot be read, so today's spending is unknown. "
+                    "Nothing more will be spent until it is fixed."
+                ) from e
+            # Per line that has a day or cannot be read: (line number, its day or None).
+            days: list[tuple[int, str | None]] = []
+            for line_number, line in enumerate(lines, start=1):
                 if not line.strip():
                     continue
                 try:
                     record = json.loads(line)
-                    if record.get("utc_day") != self.day:
-                        continue
-                    total += to_decimal(record.get("cap_basis_usd", "0"))
-                except (json.JSONDecodeError, ValueError, TypeError, AttributeError) as e:
-                    raise SpendRecordUnreadable(
-                        f"Line {line_number} of {path} cannot be read, so today's spending is unknown. "
-                        "Nothing more will be spent until it is fixed."
-                    ) from e
-        return total
+                    day = record.get("utc_day")
+                    booked = (
+                        to_decimal(record.get("cap_basis_usd", "0")) if day == self.day else ZERO
+                    )
+                    event = record.get("event")
+                    is_call = event == "model_call"
+                    model = record.get("model")
+                    web_search = record.get("web_search") is True
+                    failed = str(record.get("outcome") or "").startswith("failed")
+                    worst_case = record.get("worst_case_usd")
+                    recorded_at = record.get("recorded_at_utc")
+                    mode = record.get("run_mode")
+                except (json.JSONDecodeError, ValueError, TypeError, AttributeError, ArithmeticError):
+                    days.append((line_number, None))
+                    continue
+                total += booked
+                if not isinstance(mode, str) or is_side_run(mode) == self.is_side_run:
+                    in_part += booked
+                if isinstance(event, str) and event in _CALL_EVENTS:
+                    dearest_call = max(dearest_call, _amount_or_zero(worst_case))
+                if day == self.day and is_call:
+                    if failed:
+                        self.failed_before_run += booked
+                    if isinstance(model, str):
+                        key = f"{model}:online" if web_search else model
+                        # A time that cannot be read counts as now: the rest then lasts its whole length.
+                        moment = _moment_or(recorded_at, started)
+                        if key not in last_call or moment >= last_call[key][0]:
+                            last_call[key] = (moment, failed)
+                if isinstance(day, str):
+                    days.append((line_number, day))
+            for index, (line_number, day) in enumerate(days):
+                if day is not None:
+                    continue
+                before = next((d for _, d in reversed(days[:index]) if d is not None), None)
+                after = next((d for _, d in days[index + 1 :] if d is not None), None)
+                could_be_today = (after is None or after >= self.day) and (
+                    before is None or before <= self.day
+                )
+                self.unreadable_lines.append(
+                    UnreadableLine(path=path.as_posix(), line=line_number, counted=could_be_today)
+                )
+        # The models whose last call today failed, and when (FAILED_CALL_SHARE).
+        self._last_failed_at: dict[str, datetime] = {
+            key: moment for key, (moment, failed) in last_call.items() if failed
+        }
+        # Known only now, with every log read: what each counted line counts as.
+        self.unreadable_line_counts_as = max(UNREADABLE_LINE_COUNTS_AS_USD, dearest_call)
+        counted = sum(1 for bad in self.unreadable_lines if bad.counted)
+        lost = counted * self.unreadable_line_counts_as
+        # What runs of this run's kind had booked today before this run.
+        self.part_before_run = in_part + lost
+        return total + lost
 
     def refresh_day(self) -> None:
         today = utc_day(self.clock())
@@ -574,9 +828,10 @@ class SpendMeter:
             self.day = today
             # A run still going at midnight takes the new day's cap, which an
             # end date (GLASS_EARTH_DAILY_CAP_UNTIL_UTC) can make different.
-            self.cap, self.reserve = self.cap_setting.for_day(today)
+            self._set_day_limits()
             self.spent_before_run = self._read_spent_today()
             self.spent_this_run = ZERO
+            self.failed_this_run = ZERO
 
     # ------------------------------------------------------------ totals
 
@@ -584,12 +839,93 @@ class SpendMeter:
     def spent_today(self) -> Decimal:
         return self.spent_before_run + self.spent_this_run
 
+    @property
+    def part_spent_today(self) -> Decimal:
+        """What runs of this run's kind have booked today (everything, with no split)."""
+        return self.part_before_run + self.spent_this_run
+
+    @property
+    def part_cap(self) -> Decimal:
+        """The most runs of this run's kind may book today (the cap, with no split)."""
+        return self.cap - self.kept_for_other_runs
+
+    @property
+    def part_name(self) -> str:
+        return SIDE_PART if self.is_side_run else FORECAST_PART
+
+    @property
+    def counted_today(self) -> Decimal:
+        """
+        What counts against today's cap for this run, and what every cap
+        check uses: everything spent today or, when it is more, what runs of
+        this run's kind have spent plus the whole of the part kept for the
+        other kind, spent or not (SIDE_ALLOWANCE_ENV). So a call must fit in
+        what is left of this run's part and in what is left of the cap. With
+        no split it is spent_today.
+        """
+        return max(self.spent_today, self.part_spent_today + self.kept_for_other_runs)
+
+    @property
+    def failed_today(self) -> Decimal:
+        """What failed calls have booked against today's cap."""
+        return self.failed_before_run + self.failed_this_run
+
+    @property
+    def failed_call_allowance(self) -> Decimal:
+        """What failed calls may book of today's cap before a failing model is rested (FAILED_CALL_SHARE)."""
+        return self.cap * FAILED_CALL_SHARE
+
+    @property
+    def failed_call_limit(self) -> Decimal:
+        """What failed calls may book of today's cap before a failing model is rested for the day."""
+        return self.cap * FAILED_CALL_LIMIT_SHARE
+
+    def is_failing(self, model: str) -> bool:
+        """Whether this model's last call today failed."""
+        return rest_key(model) in self._last_failed_at
+
+    def rest_state(self, model: str) -> str | None:
+        """
+        None when this model may be called. RESTED_FOR_NOW when a call to it
+        would be refused and it gets one call again REST_MINUTES after its
+        last failed call; RESTED_FOR_THE_DAY when it is refused until the
+        next UTC day (see FAILED_CALL_SHARE).
+        """
+        key = rest_key(model)
+        failed_at = self._last_failed_at.get(key)
+        if failed_at is None or self.failed_today < self.failed_call_allowance:
+            return None
+        if self.failed_today >= self.failed_call_limit:
+            return RESTED_FOR_THE_DAY
+        rested_long_enough = self.clock() - failed_at >= timedelta(minutes=REST_MINUTES)
+        if rested_long_enough and not self._calls_in_flight.get(key):
+            return None
+        return RESTED_FOR_NOW
+
+    def is_rested(self, model: str) -> bool:
+        """Whether a call to this model would be refused as rested."""
+        return self.rest_state(model) is not None
+
     def remaining(self) -> Decimal:
-        return self.cap - self.spent_today - self.in_flight
+        return self.cap - self.counted_today - self.in_flight
 
     def can_afford(self, amount: Decimal, keep_free: Decimal = ZERO) -> bool:
         self.refresh_day()
-        return self.spent_today + self.in_flight + amount + keep_free <= self.cap
+        return self.counted_today + self.in_flight + amount + keep_free <= self.cap
+
+    def _spent_text(self) -> str:
+        """What is spent of what this run may spend today, for a refusal."""
+        text = (
+            f"US${money_display(self.spent_today)} of the "
+            f"US${money_display(self.cap)} daily cap is already spent"
+        )
+        if self.side_allowance is None:
+            return text
+        return (
+            f"{text}, and US${money_display(self.part_spent_today)} of the "
+            f"US${money_display(self.part_cap)} of it that {self.part_name} may spend "
+            f"({SIDE_ALLOWANCE_ENV})"
+        )
 
     def question_cost(self, question_id: int | None) -> QuestionCost:
         return self.by_question.setdefault(question_id, QuestionCost())
@@ -652,12 +988,27 @@ class SpendMeter:
         Refuses (SpendCapReached) a call whose worst case could take the day's
         spending past the cap or, while a question runs, past the cap plus
         that question's allowance. Returns the allowance a call needed: zero
-        for a call that fits within the cap.
+        for a call that fits within the cap. A call to a rested model is
+        refused first (ModelRested), whatever room the cap has.
         """
+        self.refresh_day()
+        rest = self.rest_state(model)
+        if rest is not None:
+            self._record_rest(amount, model, purpose, rest)
+            until = (
+                "until the next UTC day"
+                if rest == RESTED_FOR_THE_DAY
+                else f"until {REST_MINUTES} minutes after that call"
+            )
+            raise ModelRested(
+                f"Refused a {purpose} call to {rest_key(model)}: its last call today failed, and "
+                f"failed calls have booked US${money_display(self.failed_today)} of today's "
+                f"US${money_display(self.cap)} cap. It is rested {until}."
+            )
         if self.can_afford(amount):
             return ZERO
         allowance = self.over_cap_allowance
-        if allowance > ZERO and self.spent_today + self.in_flight + amount <= self.cap + allowance:
+        if allowance > ZERO and self.counted_today + self.in_flight + amount <= self.cap + allowance:
             return allowance
         self._record_refusal(amount, model, purpose)
         past = (
@@ -668,13 +1019,14 @@ class SpendMeter:
         )
         raise SpendCapReached(
             f"Refused a {purpose} call to {price_key(model)}: it could cost up to "
-            f"US${money_display(amount)}, and US${money_display(self.spent_today)} of the "
-            f"US${money_display(self.cap)} daily cap is already spent.{past}"
+            f"US${money_display(amount)}, and {self._spent_text()}.{past}"
         )
 
     def reserve_call(self, amount: Decimal, model: str, purpose: str) -> Reservation:
         allowance = self.ensure_affordable(amount, model, purpose)
         self.in_flight += amount
+        key = rest_key(model)
+        self._calls_in_flight[key] = self._calls_in_flight.get(key, 0) + 1
         return Reservation(
             amount=amount,
             model=model,
@@ -715,6 +1067,15 @@ class SpendMeter:
         totals.calls += 1
         totals.cap_basis += cap_basis
         key = price_key(reservation.model)
+        # For FAILED_CALL_SHARE: what failed calls have booked, and whether
+        # this model's last call failed.
+        rested_as = rest_key(reservation.model)
+        self._calls_in_flight[rested_as] = max(0, self._calls_in_flight.get(rested_as, 0) - 1)
+        if outcome.startswith("failed"):
+            self.failed_this_run += cap_basis
+            self._last_failed_at[rested_as] = self.clock()
+        else:
+            self._last_failed_at.pop(rested_as, None)
         if cost is None:
             totals.unknown_calls += 1
         else:
@@ -755,6 +1116,24 @@ class SpendMeter:
             }
         )
 
+    def _record_rest(self, amount: Decimal, model: str, purpose: str, rest: str) -> None:
+        tag = current_question.get()
+        if self.rested.get(rest_key(model)) != RESTED_FOR_THE_DAY:
+            self.rested[rest_key(model)] = rest
+        self._append(
+            {
+                "event": "call_rested",
+                "question_id": tag.question_id if tag else None,
+                "post_id": tag.post_id if tag else None,
+                "purpose": purpose,
+                "model": price_key(model),
+                "web_search": is_web_search_model(model),
+                "rested": rest,
+                "worst_case_usd": money_text(amount),
+                "cap_basis_usd": "0",
+            }
+        )
+
     def record_skip(
         self, tag: QuestionTag, reason: str, reservation: Decimal, worst_case: Decimal
     ) -> None:
@@ -784,6 +1163,8 @@ class SpendMeter:
             "dry_run": self.dry_run,
             **fields,
             "daily_cap_usd": money_text(self.cap),
+            # With the cap split in two: the part runs of this kind may book.
+            **({} if self.side_allowance is None else {"part_cap_usd": money_text(self.part_cap)}),
             "prices_retrieved_at_utc": PRICES_RETRIEVED_AT_UTC,
             "code_commit": os.getenv("GITHUB_SHA"),
             "run_url": run_url,
@@ -795,10 +1176,38 @@ class SpendMeter:
     # ------------------------------------------------------------ summary
 
     def summary_line(self) -> str:
-        return (
+        text = (
             f"Spend (UTC day {self.day}): US${money_display(self.spent_today)} of the "
             f"US${money_display(self.cap)} daily cap, US${money_display(self.spent_this_run)} in this run; "
             f"{len(self.skips)} question(s) skipped by the cap."
+        )
+        if self.side_allowance is None:
+            return text
+        return (
+            f"{text} Of the cap, {self.part_name} may spend US${money_display(self.part_cap)} a day "
+            f"and have spent US${money_display(self.part_spent_today)}."
+        )
+
+    def part_note(self) -> str:
+        """For a skip's reason: whose part of the cap ran out. Empty with no split."""
+        if self.side_allowance is None:
+            return ""
+        return (
+            f" (left of the US${money_display(self.part_cap)} a day that {self.part_name} "
+            f"may spend, {SIDE_ALLOWANCE_ENV})"
+        )
+
+    def describe_split(self) -> str:
+        """The cap's two parts, in one line for the run log."""
+        if self.side_allowance is None:
+            return f"The daily cap is one total for every run ({SIDE_ALLOWANCE_ENV} is off)."
+        side_part = self.part_cap if self.is_side_run else self.kept_for_other_runs
+        return (
+            f"The daily cap is split so that runs going at the same time cannot pass it: "
+            f"forecast runs may spend US${money_display(self.cap - side_part)} of it a UTC day, and "
+            f"side runs (learning loop, test bot, Cup) US${money_display(side_part)} "
+            f"({SIDE_ALLOWANCE_ENV}). This is one of the {self.part_name}."
+            + (" A side run keeps no reserve for high-value questions." if self.is_side_run else "")
         )
 
 

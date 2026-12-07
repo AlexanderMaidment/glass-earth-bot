@@ -153,7 +153,11 @@ class EnsembleTests(OfflineTestCase):
 
         def answer(model, prompt, n):
             calls["n"] += 1
-            if n == 0:
+            # The three members' first tries are calls 0, 1 and 2. A failed
+            # try is tried again on the same research (tests/test_retries.py),
+            # so the first member fails for good only if call 3 fails too,
+            # and so does the fallback forecaster's try after it.
+            if n in (0, 3) or "gpt-6.1-terra" in model:
                 return "SYNTHETIC answer with no probability in it"
             return f"Reference class and base rate: SYNTHETIC.\nProbability: {[0, 35, 42][n % 3]}%"
 

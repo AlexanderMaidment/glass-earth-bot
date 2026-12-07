@@ -25,6 +25,12 @@ from option_parsing import (
 )
 from support import OfflineTestCase, SyntheticModels
 
+import main  # noqa: E402  (after support, which clears the environment)
+
+# How many tries one forecast gets before the bot gives up on it: its own
+# model's, then one from the fallback forecaster.
+TRIES = main.MAIN_FORECAST_ATTEMPTS + 1
+
 COMMON = dict(
     background_info="SYNTHETIC background.",
     resolution_criteria="SYNTHETIC criteria.",
@@ -230,8 +236,10 @@ class InsideTheBot(OfflineTestCase):
         for value in got.values():
             self.assertAlmostEqual(value, 1 / 12, places=9)
         self.assertIn(main.EQUAL_OPTIONS_NOTE, report.explanation)
-        # The raw list parsed first time, so still one parser call per sample.
-        self.assertEqual(len(self.parser_calls()), 2)
+        # The raw list parsed first time, so still one parser call per sample,
+        # for each try: equal options are the last resort, after every try
+        # at a real forecast (tests/test_retries.py).
+        self.assertEqual(len(self.parser_calls()), 2 * TRIES)
 
     def test_no_final_lines_give_every_option_the_same(self):
         import main
@@ -252,5 +260,9 @@ class InsideTheBot(OfflineTestCase):
                 final_lines(OPTIONS, shares), binary(), twelve_options(), binary(104, 1004)
             )
         self.assertEqual([type(r).__name__ for r in reports], ["BinaryReport", "MultipleChoiceReport", "BinaryReport"])
-        self.assertEqual([reports[0].prediction, reports[2].prediction], [0.3, 0.42])
+        # The synthetic forecaster answers 30%, 35%, 42% in turn. The first
+        # question takes call 0, the unreadable one a call per try, and the
+        # last question the call after those.
+        last = [0.3, 0.35, 0.42][(1 + TRIES) % 3]
+        self.assertEqual([reports[0].prediction, reports[2].prediction], [0.3, last])
         self.assert_forecast(reports[1])

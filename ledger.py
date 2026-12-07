@@ -18,12 +18,14 @@ and run that made each forecast.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+import requests
 from forecasting_tools import (
     BinaryReport,
     ForecastReport,
@@ -51,6 +53,13 @@ class LedgerClient(MetaculusClient):
     """A MetaculusClient that reports each forecast Metaculus accepts."""
 
     on_forecast_accepted: Callable[[int, dict[str, Any]], None] | None = None
+    # Called with (post_id, text, error) when a comment's post fails. The
+    # library posts the comment after the forecast, so the forecast is in by
+    # then; with this set the failure is handed over instead of raised, and
+    # the question is not counted as failed (comments.py).
+    on_comment_failed: Callable[[int, str, Exception], None] | None = None
+    # Called with (post_id, text) once a comment's post is accepted.
+    on_comment_accepted: Callable[[int, str], None] | None = None
 
     def _post_question_prediction(
         self, question_id: int, forecast_payload: dict
@@ -59,6 +68,55 @@ class LedgerClient(MetaculusClient):
         # Only reached once Metaculus has accepted the forecast.
         if self.on_forecast_accepted is not None:
             self.on_forecast_accepted(question_id, forecast_payload)
+
+    def post_comment_now(self, post_id: int, comment_text: str) -> None:
+        """Post a comment the way the library does, raising if it fails."""
+        super().post_question_comment(post_id, comment_text)
+
+    def post_question_comment(
+        self,
+        post_id: int,
+        comment_text: str,
+        is_private: bool = True,
+        included_forecast: bool = True,
+    ) -> None:
+        try:
+            super().post_question_comment(post_id, comment_text, is_private, included_forecast)
+        except Exception as error:
+            if self.on_comment_failed is None:
+                raise
+            self.on_comment_failed(post_id, comment_text, error)
+            return
+        if self.on_comment_accepted is not None:
+            self.on_comment_accepted(post_id, comment_text)
+
+    def get_post_json(self, post_id: int) -> Any:
+        """One post as /api/posts/<id>/ gives it (read-back, comments.py)."""
+        return self._get_json(f"{self.base_url}/posts/{post_id}/", None)
+
+    def get_comments_json(self, post_id: int) -> Any:
+        """
+        Our private comments on a post. The parameters and the answer's shape
+        are as the public API documents them and have not been checked
+        against the live site: comments.py treats any other shape as
+        "cannot tell".
+        """
+        return self._get_json(
+            f"{self.base_url}/comments/",
+            {"post": post_id, "is_private": "true", "limit": 20, "sort": "-created_at"},
+        )
+
+    def _get_json(self, url: str, params: dict[str, Any] | None) -> Any:
+        # One try, no retries: a read-back that fails is a warning, not a wait.
+        self._sleep_between_requests()
+        response = requests.get(
+            url,
+            params=params,
+            **self._get_auth_headers(),  # type: ignore[arg-type]
+            timeout=self.timeout,
+        )
+        response.raise_for_status()
+        return json.loads(response.content)
 
 
 class ForecastLedger:

@@ -15,3 +15,5 @@ forecasts/proofs/index.jsonl merge=union
 
 # The commit script runs under bash on the GitHub runner.
 *.sh text eol=lf
+forecasts/alerts.jsonl merge=union
+forecasts/pending_comments.jsonl merge=union

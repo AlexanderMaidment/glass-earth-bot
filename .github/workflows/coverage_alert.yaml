@@ -52,3 +52,8 @@ jobs:
           # The same switch as the tournament workflow: Market Pulse is checked
           # only while the bot forecasts it.
           GLASS_EARTH_MARKET_PULSE: ${{ vars.GLASS_EARTH_MARKET_PULSE }}
+          # The same season settings as the tournament workflow (season.py),
+          # so the check follows the bot into a new season.
+          GLASS_EARTH_SEASON_TOURNAMENT: ${{ vars.GLASS_EARTH_SEASON_TOURNAMENT }}
+          GLASS_EARTH_MINIBENCH_TOURNAMENT: ${{ vars.GLASS_EARTH_MINIBENCH_TOURNAMENT }}
+          GLASS_EARTH_MARKET_PULSE_TOURNAMENT: ${{ vars.GLASS_EARTH_MARKET_PULSE_TOURNAMENT }}
