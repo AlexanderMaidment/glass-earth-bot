@@ -23,7 +23,7 @@ What glass-earth-bot learns from the questions it has forecast, once they resolv
 
 ## Calibration so far
 
-From the 86 resolved questions reported so far.
+From the 90 resolved questions reported so far.
 
 Yes/no questions, by our forecast of Yes. Each bin holds forecasts from its lower edge up to, not including, its upper edge; the last one includes 100%.
 
@@ -45,14 +45,29 @@ By question type:
 | Type | Count | Mean Brier | Mean log score | Mean above uniform |
 | --- | --- | --- | --- | --- |
 | Yes/no | 27 | 0.172 | -0.514 | 0.179 |
-| Multiple choice | 11 | n/a | -1.124 | 0.411 |
-| Numeric | 29 | n/a | -4.970 | 0.183 |
-| Discrete | 19 | n/a | -3.837 | 0.288 |
+| Multiple choice | 12 | n/a | -1.146 | 0.395 |
+| Numeric | 30 | n/a | -4.952 | 0.209 |
+| Discrete | 21 | n/a | -3.900 | 0.221 |
 | Date | 0 | n/a | n/a | n/a |
 
 ## Mornings
 
 Newest first.
+
+### 7 December 2026
+
+4 newly resolved questions.
+
+| Question | Type | Outcome | Our forecast | Brier | Log score | Above uniform | Metaculus baseline | Metaculus peer |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| [Question 46724](https://www.metaculus.com/questions/46468/) | Multiple choice | option 2 of 5 | 25% on the outcome | n/a | -1.386 | 0.223 | 13.0 | -0.2 |
+| [Question 46727](https://www.metaculus.com/questions/46471/) | Discrete | 2.15 | 0.217% in the outcome's bin | n/a | -6.131 | -0.957 | -13.0 | -26.0 |
+| [Question 46728](https://www.metaculus.com/questions/46472/) | Discrete | above the upper bound | 5.7% beyond the bound | n/a | -2.867 | 0.129 | 4.1 | 18.6 |
+| [Question 46245](https://www.metaculus.com/questions/46015/) | Numeric | 35.08 | 1.2% in the outcome's bin | n/a | -4.441 | 0.962 | -48.2 | -25.5 |
+
+Worst misses:
+
+1. [Question 46727](https://www.metaculus.com/questions/46471/): 0.217% in the outcome's bin, outcome 2.15, log score -6.131. Cause: It overestimated November warming and treated the outlook as more reliable than it was, while keeping too little probability on a lower SON average.
 
 ### 6 December 2026
 

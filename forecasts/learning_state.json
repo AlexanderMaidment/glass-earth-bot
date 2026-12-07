@@ -291,6 +291,18 @@
     46227,
     46221
    ]
+  },
+  "2026-12-07": {
+   "notes": [],
+   "questions": [
+    46724,
+    46727,
+    46728,
+    46245
+   ],
+   "worst": [
+    46727
+   ]
   }
  },
  "questions": {
@@ -577,6 +589,28 @@
    "question_id": 46244,
    "reported_on": "2026-11-25",
    "resolved_at_utc": "2026-11-24T11:30:00Z",
+   "score_note": null,
+   "type": "numeric"
+  },
+  "46245": {
+   "above_uniform": 0.9624955463232228,
+   "brier": null,
+   "cause": null,
+   "closed_at_utc": "2026-11-23T04:00:00Z",
+   "forecast_recorded_at_utc": "2026-11-22T21:52:08Z",
+   "forecast_source": "ledger",
+   "forecast_text": "1.2% in the outcome's bin",
+   "log_score": -4.44118233588264,
+   "metaculus_baseline_score": -48.23455047977572,
+   "metaculus_peer_score": -25.46319490939657,
+   "outcome": "35.08",
+   "outcome_text": "35.08",
+   "post_id": 46015,
+   "probability_on_outcome": 0.011782000000000015,
+   "probability_yes": null,
+   "question_id": 46245,
+   "reported_on": "2026-12-07",
+   "resolved_at_utc": "2026-12-06T15:41:00Z",
    "score_note": null,
    "type": "numeric"
   },
@@ -1284,6 +1318,28 @@
    "score_note": null,
    "type": "discrete"
   },
+  "46724": {
+   "above_uniform": 0.2231435513142097,
+   "brier": null,
+   "cause": null,
+   "closed_at_utc": "2026-11-13T03:00:00Z",
+   "forecast_recorded_at_utc": "2026-11-13T00:11:27Z",
+   "forecast_source": "ledger",
+   "forecast_text": "25% on the outcome",
+   "log_score": -1.3862943611198906,
+   "metaculus_baseline_score": 12.982674849195371,
+   "metaculus_peer_score": -0.24326980931692124,
+   "outcome": null,
+   "outcome_text": "option 2 of 5",
+   "post_id": 46468,
+   "probability_on_outcome": 0.25,
+   "probability_yes": null,
+   "question_id": 46724,
+   "reported_on": "2026-12-07",
+   "resolved_at_utc": "2026-12-06T19:36:00Z",
+   "score_note": null,
+   "type": "multiple_choice"
+  },
   "46725": {
    "above_uniform": 0.07696104113612834,
    "brier": null,
@@ -1327,6 +1383,50 @@
    "resolved_at_utc": "2026-11-19T06:33:00Z",
    "score_note": null,
    "type": "binary"
+  },
+  "46727": {
+   "above_uniform": -0.9566444419594626,
+   "brier": null,
+   "cause": "It overestimated November warming and treated the outlook as more reliable than it was, while keeping too little probability on a lower SON average.",
+   "closed_at_utc": "2026-11-13T21:00:00Z",
+   "forecast_recorded_at_utc": "2026-11-13T20:11:05Z",
+   "forecast_source": "ledger",
+   "forecast_text": "0.217% in the outcome's bin",
+   "log_score": -6.13090915983752,
+   "metaculus_baseline_score": -12.995322128793761,
+   "metaculus_peer_score": -26.043191812073264,
+   "outcome": "2.15",
+   "outcome_text": "2.15",
+   "post_id": 46471,
+   "probability_on_outcome": 0.002174602999999997,
+   "probability_yes": null,
+   "question_id": 46727,
+   "reported_on": "2026-12-07",
+   "resolved_at_utc": "2026-12-06T15:56:00Z",
+   "score_note": null,
+   "type": "discrete"
+  },
+  "46728": {
+   "above_uniform": 0.1287801231990362,
+   "brier": null,
+   "cause": null,
+   "closed_at_utc": "2026-11-14T00:00:00Z",
+   "forecast_recorded_at_utc": "2026-11-13T22:04:34Z",
+   "forecast_source": "ledger",
+   "forecast_text": "5.7% beyond the bound",
+   "log_score": -2.8669521503549547,
+   "metaculus_baseline_score": 4.129243768628229,
+   "metaculus_peer_score": 18.55805395390723,
+   "outcome": "above_upper_bound",
+   "outcome_text": "above the upper bound",
+   "post_id": 46472,
+   "probability_on_outcome": 0.056872000000000034,
+   "probability_yes": null,
+   "question_id": 46728,
+   "reported_on": "2026-12-07",
+   "resolved_at_utc": "2026-12-06T19:27:00Z",
+   "score_note": null,
+   "type": "discrete"
   },
   "46752": {
    "above_uniform": -1.1259227815856274,
