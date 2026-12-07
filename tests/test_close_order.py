@@ -64,7 +64,12 @@ class InTheBot(TournamentWorkflowBatchTests):
 
     def test_the_cap_drops_the_questions_with_the_most_time_left(self):
         self.set_env(GLASS_EARTH_DAILY_CAP_USD="1.00")
-        self.serve([600 - 30 * n for n in range(10)])
+        # Four days out, so the result does not depend on the time of day the
+        # test runs at: a question that closes before the cap resets (00:00
+        # UTC, plus a margin) is forecast on the cheaper path and not dropped
+        # (tests/test_degrade.py), and with closes 5 to 10 hours out that was
+        # true or false by the hour. It passed only from 17:00 to 24:00 UTC.
+        self.serve([6000 - 30 * n for n in range(10)])
         self.run_workflow()
         self.assertEqual([f["question"] for f in self.metaculus.forecasts()], [70000 + n for n in range(10, 3, -1)])
 
