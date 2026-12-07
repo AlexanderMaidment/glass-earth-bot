@@ -74,6 +74,7 @@ KINDS: dict[str, tuple[str, str]] = {
     "forecast_mismatch": ("error", "Metaculus holds a different forecast from the one sent"),
     "read_back_unavailable": ("warning", "Read-back could not be done"),
     "spend_line_unreadable": ("error", "Unreadable line in the spend record"),
+    "model_rested": ("error", "A model that keeps failing is rested"),
     "setting_ignored": ("warning", "A setting could not be used"),
 }
 

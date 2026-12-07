@@ -206,6 +206,32 @@ cap counts it at its worst case. Every call is a line in
 `forecasts/spend.jsonl`, which the workflows commit after each run so that
 the next run counts it.
 
+A call that fails reports no cost, so it is one of those: booked at its worst
+case (about US$0.25 for one Opus forecast call, calculated). So that an
+outage cannot book the whole cap away, a model that keeps failing is held
+back in two steps (`FAILED_CALL_SHARE` in `spend.py`):
+
+- Once failed calls have booked **a quarter of the day's cap**, a model whose
+  last call that day failed is **rested**: a call to it is refused before it
+  is made and books nothing, and its questions go to the fallback forecaster.
+  It gets one call again 60 minutes after its last failed call, so an outage
+  that ends is found, and from its first answer it is called as usual.
+- Once failed calls have booked **half the day's cap**, it is rested until
+  the next UTC day.
+
+A model that is answering is never rested, so the most failed calls can book
+in a day is half the cap plus one more failed call for each model. The run
+raises the error-level alert `model_rested` for each model it had to refuse,
+once a day for each of the two steps. The research model has no fallback:
+while it is rested its questions fail, at no cost, and are tried again by the
+next run. A larger cap has a larger quarter and half, so raising
+`GLASS_EARTH_DAILY_CAP_USD` lets a rested model be called again.
+
+A line of `forecasts/spend.jsonl` that cannot be read is skipped. If it could
+be today's, it counts against the cap as the dearest call the file still
+shows (its largest `worst_case_usd` for one call, on any day), and never as
+less than one question's reservation.
+
 At the start of each run the bot asks OpenRouter how much is left on its key
 (a free call to `https://openrouter.ai/api/v1/key`). With less than US$5.00
 left, the run says so in its log, as a warning on the GitHub Actions run and

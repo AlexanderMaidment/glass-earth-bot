@@ -192,6 +192,9 @@ class AlertsInARunTests(OfflineTestCase):
         self.assertEqual(len(self.metaculus.forecasts()), posted)
 
     def test_a_failed_question_alerts_with_its_error_type_only(self):
+        # A cap with room for every failed call here at its worst case, so the
+        # model is not rested as well (tests/test_failed_calls.py tests that).
+        self.set_env(GLASS_EARTH_DAILY_CAP_USD="20.00")
         self.models.fail_models = {RESEARCH_MODEL}
         self.metaculus.posts_page["results"] = [binary_post(1)]
         console, stop = self.run_main()
@@ -211,7 +214,7 @@ class AlertsInARunTests(OfflineTestCase):
         self.assertIn("::error title=Question failed::Question 70001", console)
 
     def test_with_alerts_off_a_failed_question_ends_the_run_as_before(self):
-        self.set_env(GLASS_EARTH_ALERTS="false")
+        self.set_env(GLASS_EARTH_ALERTS="false", GLASS_EARTH_DAILY_CAP_USD="20.00")
         self.models.fail_models = {RESEARCH_MODEL}
         self.metaculus.posts_page["results"] = [binary_post(1)]
         import main

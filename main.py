@@ -159,8 +159,10 @@ from sealed_ledger import (
 from spend import (
     PRICES_RETRIEVED_AT_UTC,
     QUESTION_RESERVATION_ENV,
-    UNREADABLE_LINE_COUNTS_AS_USD,
+    REST_MINUTES,
+    RESTED_FOR_THE_DAY,
     ZERO,
+    ModelRested,
     QuestionTag,
     SpendCapReached,
     SpendMeter,
@@ -239,17 +241,22 @@ _last_attempt: ContextVar[bool] = ContextVar("last_attempt", default=True)
 _forecaster_override: ContextVar[GeneralLlm | None] = ContextVar("forecaster_override", default=None)
 
 
-def _caused_by_cap(error: BaseException) -> bool:
-    """Whether the daily cap's refusal is this error or anywhere in what caused it."""
+def _caused_by(error: BaseException, kind: type[BaseException]) -> bool:
+    """Whether an error of this kind is this error or anywhere in what caused it."""
     seen = 0
     item: BaseException | None = error
     while item is not None and seen < 10:
-        if isinstance(item, SpendCapReached):
+        if isinstance(item, kind):
             return True
-        if isinstance(item, BaseExceptionGroup) and any(_caused_by_cap(inner) for inner in item.exceptions):
+        if isinstance(item, BaseExceptionGroup) and any(_caused_by(inner, kind) for inner in item.exceptions):
             return True
         item, seen = item.__cause__ or item.__context__, seen + 1
     return False
+
+
+def _caused_by_cap(error: BaseException) -> bool:
+    """Whether the daily cap's refusal is this error or anywhere in what caused it."""
+    return _caused_by(error, SpendCapReached)
 
 
 class EmptyForecast(RuntimeError):
@@ -652,6 +659,9 @@ class GlassEarthBot(ForecastBot):
         )
         # Per question: how many of its forecasts came from the fallback.
         self._fallback_forecasts: dict[int, int] = {}
+        # Rested models this bot has already raised an alert for, and how
+        # each was rested.
+        self._rested_alerted: set[tuple[str, str]] = set()
         # How long this run may keep starting questions (run_budget.py). None
         # means no limit, which is what a bot built outside run() gets.
         self.run_budget = run_budget
@@ -883,11 +893,17 @@ class GlassEarthBot(ForecastBot):
         that fails (the model errors, returns nothing, or its answer cannot
         be read) is tried again on the same research, MAIN_FORECAST_ATTEMPTS
         times in all, and each failed try is an alert. A refusal by the daily
-        cap is never retried.
+        cap is never retried. A model the meter has rested (spend.py,
+        FAILED_CALL_SHARE) is refused before it is called, so it is not tried
+        a second time when the fallback forecaster can take the question.
         """
         _ensemble_member.set(member)
         steps = self._forecast_steps()
+        has_fallback = any(kind == "fallback" for _, kind in steps)
+        rested = False
         for number, (forecaster, kind) in enumerate(steps, start=1):
+            if rested and kind == "main":
+                continue
             final = number == len(steps)
             tokens = (_last_attempt.set(final), _forecaster_override.set(forecaster))
             label = _member_label(self._ensemble_llm().model, member, self.ensemble_size)
@@ -902,11 +918,13 @@ class GlassEarthBot(ForecastBot):
                     raise RuntimeError(f"{label} failed: {e.__class__.__name__}: {e}") from e
                 # The type only: the message can hold model output.
                 logger.warning(f"{label} failed on try {number} for {question.page_url}: {e.__class__.__name__}: {e}")
+                rested = has_fallback and kind == "main" and _caused_by(e, ModelRested)
                 self._alert(
                     "retry_used",
                     question,
                     f"try {number} of {len(steps)} with {_model_label(self._ensemble_llm().model)} "
-                    f"failed ({error_kind(e)}); the research is reused",
+                    f"failed ({error_kind(e)}); the research is reused"
+                    + (" by the fallback forecaster: this model is rested" if rested else ""),
                 )
                 continue
             finally:
@@ -1526,6 +1544,27 @@ class GlassEarthBot(ForecastBot):
             # A comment whose post failed gets one more try, then waits for
             # the next run (comments.py).
             self._retry_failed_comments()
+            # A model that keeps failing is rested once failed calls have
+            # booked their share of the day's cap (spend.py,
+            # FAILED_CALL_SHARE). Said once a run for each such model. The
+            # words are the same in every run of a day, so that a rested
+            # model fails one run a day and not every run (alerts.py).
+            for rested in sorted(set(self.meter.rested.items()) - self._rested_alerted):
+                self._rested_alerted.add(rested)
+                model, rest = rested
+                if rest == RESTED_FOR_THE_DAY:
+                    how = (
+                        "is rested until the next UTC day: its calls kept failing, and failed calls have "
+                        f"booked US${money_display(self.meter.failed_call_limit)} of today's cap, the "
+                        "most they may"
+                    )
+                else:
+                    how = (
+                        f"is rested and gets one call every {REST_MINUTES} minutes until it answers: its "
+                        "last call failed, and failed calls have booked "
+                        f"US${money_display(self.meter.failed_call_allowance)} of today's cap"
+                    )
+                self.alerts.add("model_rested", detail=f"{model} {how}. A call that is refused books nothing")
             if left_for_next_run:
                 assert self.run_budget is not None
                 logger.warning(f"Run budget reached: {left_for_next_run} question(s) left for the next run")
@@ -2804,7 +2843,7 @@ def run(
                 "spend_line_unreadable",
                 detail=(
                     f"line {bad.line} of {bad.path} cannot be read: skipped, and counted as "
-                    f"US${money_display(UNREADABLE_LINE_COUNTS_AS_USD)} of today's cap until it is fixed"
+                    f"US${money_display(meter.unreadable_line_counts_as)} of today's cap until it is fixed"
                 ),
             )
         else:

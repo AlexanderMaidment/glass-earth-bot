@@ -34,7 +34,7 @@ import re
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
@@ -97,12 +97,42 @@ class SpendRecordUnreadable(RuntimeError):
     """A spend log could not be read at all, so today's spending is unknown."""
 
 
-# What one unreadable line of a spend log counts as against today's cap when
-# it could be today's: one question's reservation. A line records one call,
-# and nearly every call costs far less; a failed call is booked at its worst
-# case, which for the dearest model can be more, so this is a fair count for
-# a lost line and not a strict ceiling.
+class ModelRested(RuntimeError):
+    """A call was refused before it was made: its model keeps failing (see FAILED_CALL_SHARE)."""
+
+
+# What calls that fail may take from a day's cap. A call that fails reports no
+# cost and may still have been charged, so it is booked at its worst case: the
+# cap never counts less than was spent. Left at that, an outage books the whole
+# cap away on calls that most likely cost nothing, and every question after it
+# is skipped. So a model that keeps failing is held back, in two steps:
+# - once failed calls have booked FAILED_CALL_SHARE of the day's cap, a model
+#   whose last call today failed is rested: a call to it is refused before it
+#   is made and books nothing (ModelRested). It gets one call again
+#   REST_MINUTES after its last failed call, so an outage that ends is found;
+# - once they have booked FAILED_CALL_LIMIT_SHARE, it is rested until the
+#   next UTC day.
+# A model that is answering is never rested. So the most failed calls can book
+# in a day is FAILED_CALL_LIMIT_SHARE of the cap plus one more failed call for
+# each model.
+FAILED_CALL_SHARE = Decimal("0.25")
+FAILED_CALL_LIMIT_SHARE = Decimal("0.50")
+REST_MINUTES = 60
+# The two ways a model is rested (SpendMeter.rest_state).
+RESTED_FOR_NOW = "for now"
+RESTED_FOR_THE_DAY = "for the day"
+
+
+# The least one unreadable line of a spend log counts as against today's cap
+# when it could be today's: one question's reservation. A line records one
+# call, and the most a call books is its worst case (a failed call is booked
+# at it). So a lost line counts as the dearest worst case of any call the logs
+# still show, on any day, and as this when they show none dearer
+# (SpendMeter.unreadable_line_counts_as). It is the dearest call on record,
+# not a proof: a call dearer than any the logs have seen could still be lost.
 UNREADABLE_LINE_COUNTS_AS_USD = QUESTION_RESERVATION_USD
+# The lines that record one call each, made or refused, with its worst case.
+_CALL_EVENTS = ("model_call", "call_refused", "call_rested")
 
 
 @dataclass(frozen=True)
@@ -204,6 +234,15 @@ def is_web_search_model(model: str) -> bool:
     return model.endswith(":online")
 
 
+def rest_key(model: str) -> str:
+    """
+    What a model is rested as (FAILED_CALL_SHARE): its price key, and apart
+    from it the same model with web search, whose calls can fail on their own.
+    """
+    key = price_key(model)
+    return f"{key}:online" if is_web_search_model(model) else key
+
+
 def estimate_tokens(text: str) -> int:
     return math.ceil(len(text) / CHARS_PER_TOKEN_ESTIMATE) + 50
 
@@ -218,6 +257,23 @@ def to_decimal(value: Any) -> Decimal:
         return Decimal(str(value))
     except InvalidOperation as e:
         raise ValueError(f"Not an amount of money: {value!r}") from e
+
+
+def _amount_or_zero(value: Any) -> Decimal:
+    """An amount above zero from a record, or zero when it is not one (never raises)."""
+    try:
+        amount = to_decimal(value)
+    except (TypeError, ValueError, ArithmeticError):
+        return ZERO
+    return amount if amount.is_finite() and amount > ZERO else ZERO
+
+
+def _moment_or(value: Any, default: datetime) -> datetime:
+    """The UTC time a record was written at, or the default when it is not one."""
+    try:
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return default
 
 
 def money_text(amount: Decimal | str) -> str:
@@ -551,8 +607,17 @@ class SpendMeter:
         self.clock = clock
         self.day = utc_day(clock())
         self.cap, self.reserve = cap_setting.for_day(self.day)
+        # Models refused in this run because they are rested (ModelRested),
+        # and how (RESTED_FOR_NOW or RESTED_FOR_THE_DAY), for the run to
+        # alert on (main.py).
+        self.rested: dict[str, str] = {}
+        # Calls now being made, by model: a rested model's one call after
+        # its rest must end before it gets another.
+        self._calls_in_flight: dict[str, int] = {}
         self.spent_before_run = self._read_spent_today()
         self.spent_this_run = ZERO
+        # What failed calls have booked in this run (see FAILED_CALL_SHARE).
+        self.failed_this_run = ZERO
         self.in_flight = ZERO
         self.by_question: dict[int | None, QuestionCost] = {}
         self.skips: list[dict[str, Any]] = []
@@ -570,14 +635,25 @@ class SpendMeter:
         longer stops the run: it is skipped and noted in
         self.unreadable_lines, for the run to alert on (main.py). The logs
         are appended in time order, so the readable lines around it say
-        whether it could be today's. If it could, it is counted as
-        UNREADABLE_LINE_COUNTS_AS_USD, so the cap errs towards spending
+        whether it could be today's. If it could, it is counted as the
+        dearest call the logs show (self.unreadable_line_counts_as, at least
+        UNREADABLE_LINE_COUNTS_AS_USD), so the cap errs towards spending
         less; if it sits between lines of earlier days it is not counted.
         A file that cannot be read at all still stops the run: then today's
         spending is unknown.
+
+        It also notes what today's failed calls have booked, and for each
+        model whose last call today failed, when that was (see
+        FAILED_CALL_SHARE).
         """
         total = ZERO
         self.unreadable_lines = []
+        # The dearest worst case of one call on record, on any day.
+        dearest_call = ZERO
+        self.failed_before_run = ZERO
+        # Per model: (when its last call today was recorded, whether it failed).
+        last_call: dict[str, tuple[datetime, bool]] = {}
+        started = self.clock()
         for path in self.read_paths:
             if not path.exists():
                 continue
@@ -597,11 +673,31 @@ class SpendMeter:
                 try:
                     record = json.loads(line)
                     day = record.get("utc_day")
-                    if day == self.day:
-                        total += to_decimal(record.get("cap_basis_usd", "0"))
+                    booked = (
+                        to_decimal(record.get("cap_basis_usd", "0")) if day == self.day else ZERO
+                    )
+                    event = record.get("event")
+                    is_call = event == "model_call"
+                    model = record.get("model")
+                    web_search = record.get("web_search") is True
+                    failed = str(record.get("outcome") or "").startswith("failed")
+                    worst_case = record.get("worst_case_usd")
+                    recorded_at = record.get("recorded_at_utc")
                 except (json.JSONDecodeError, ValueError, TypeError, AttributeError, ArithmeticError):
                     days.append((line_number, None))
                     continue
+                total += booked
+                if isinstance(event, str) and event in _CALL_EVENTS:
+                    dearest_call = max(dearest_call, _amount_or_zero(worst_case))
+                if day == self.day and is_call:
+                    if failed:
+                        self.failed_before_run += booked
+                    if isinstance(model, str):
+                        key = f"{model}:online" if web_search else model
+                        # A time that cannot be read counts as now: the rest then lasts its whole length.
+                        moment = _moment_or(recorded_at, started)
+                        if key not in last_call or moment >= last_call[key][0]:
+                            last_call[key] = (moment, failed)
                 if isinstance(day, str):
                     days.append((line_number, day))
             for index, (line_number, day) in enumerate(days):
@@ -615,9 +711,14 @@ class SpendMeter:
                 self.unreadable_lines.append(
                     UnreadableLine(path=path.as_posix(), line=line_number, counted=could_be_today)
                 )
-                if could_be_today:
-                    total += UNREADABLE_LINE_COUNTS_AS_USD
-        return total
+        # The models whose last call today failed, and when (FAILED_CALL_SHARE).
+        self._last_failed_at: dict[str, datetime] = {
+            key: moment for key, (moment, failed) in last_call.items() if failed
+        }
+        # Known only now, with every log read: what each counted line counts as.
+        self.unreadable_line_counts_as = max(UNREADABLE_LINE_COUNTS_AS_USD, dearest_call)
+        counted = sum(1 for bad in self.unreadable_lines if bad.counted)
+        return total + counted * self.unreadable_line_counts_as
 
     def refresh_day(self) -> None:
         today = utc_day(self.clock())
@@ -628,12 +729,54 @@ class SpendMeter:
             self.cap, self.reserve = self.cap_setting.for_day(today)
             self.spent_before_run = self._read_spent_today()
             self.spent_this_run = ZERO
+            self.failed_this_run = ZERO
 
     # ------------------------------------------------------------ totals
 
     @property
     def spent_today(self) -> Decimal:
         return self.spent_before_run + self.spent_this_run
+
+    @property
+    def failed_today(self) -> Decimal:
+        """What failed calls have booked against today's cap."""
+        return self.failed_before_run + self.failed_this_run
+
+    @property
+    def failed_call_allowance(self) -> Decimal:
+        """What failed calls may book of today's cap before a failing model is rested (FAILED_CALL_SHARE)."""
+        return self.cap * FAILED_CALL_SHARE
+
+    @property
+    def failed_call_limit(self) -> Decimal:
+        """What failed calls may book of today's cap before a failing model is rested for the day."""
+        return self.cap * FAILED_CALL_LIMIT_SHARE
+
+    def is_failing(self, model: str) -> bool:
+        """Whether this model's last call today failed."""
+        return rest_key(model) in self._last_failed_at
+
+    def rest_state(self, model: str) -> str | None:
+        """
+        None when this model may be called. RESTED_FOR_NOW when a call to it
+        would be refused and it gets one call again REST_MINUTES after its
+        last failed call; RESTED_FOR_THE_DAY when it is refused until the
+        next UTC day (see FAILED_CALL_SHARE).
+        """
+        key = rest_key(model)
+        failed_at = self._last_failed_at.get(key)
+        if failed_at is None or self.failed_today < self.failed_call_allowance:
+            return None
+        if self.failed_today >= self.failed_call_limit:
+            return RESTED_FOR_THE_DAY
+        rested_long_enough = self.clock() - failed_at >= timedelta(minutes=REST_MINUTES)
+        if rested_long_enough and not self._calls_in_flight.get(key):
+            return None
+        return RESTED_FOR_NOW
+
+    def is_rested(self, model: str) -> bool:
+        """Whether a call to this model would be refused as rested."""
+        return self.rest_state(model) is not None
 
     def remaining(self) -> Decimal:
         return self.cap - self.spent_today - self.in_flight
@@ -703,8 +846,23 @@ class SpendMeter:
         Refuses (SpendCapReached) a call whose worst case could take the day's
         spending past the cap or, while a question runs, past the cap plus
         that question's allowance. Returns the allowance a call needed: zero
-        for a call that fits within the cap.
+        for a call that fits within the cap. A call to a rested model is
+        refused first (ModelRested), whatever room the cap has.
         """
+        self.refresh_day()
+        rest = self.rest_state(model)
+        if rest is not None:
+            self._record_rest(amount, model, purpose, rest)
+            until = (
+                "until the next UTC day"
+                if rest == RESTED_FOR_THE_DAY
+                else f"until {REST_MINUTES} minutes after that call"
+            )
+            raise ModelRested(
+                f"Refused a {purpose} call to {rest_key(model)}: its last call today failed, and "
+                f"failed calls have booked US${money_display(self.failed_today)} of today's "
+                f"US${money_display(self.cap)} cap. It is rested {until}."
+            )
         if self.can_afford(amount):
             return ZERO
         allowance = self.over_cap_allowance
@@ -726,6 +884,8 @@ class SpendMeter:
     def reserve_call(self, amount: Decimal, model: str, purpose: str) -> Reservation:
         allowance = self.ensure_affordable(amount, model, purpose)
         self.in_flight += amount
+        key = rest_key(model)
+        self._calls_in_flight[key] = self._calls_in_flight.get(key, 0) + 1
         return Reservation(
             amount=amount,
             model=model,
@@ -766,6 +926,15 @@ class SpendMeter:
         totals.calls += 1
         totals.cap_basis += cap_basis
         key = price_key(reservation.model)
+        # For FAILED_CALL_SHARE: what failed calls have booked, and whether
+        # this model's last call failed.
+        rested_as = rest_key(reservation.model)
+        self._calls_in_flight[rested_as] = max(0, self._calls_in_flight.get(rested_as, 0) - 1)
+        if outcome.startswith("failed"):
+            self.failed_this_run += cap_basis
+            self._last_failed_at[rested_as] = self.clock()
+        else:
+            self._last_failed_at.pop(rested_as, None)
         if cost is None:
             totals.unknown_calls += 1
         else:
@@ -801,6 +970,24 @@ class SpendMeter:
                 "post_id": tag.post_id if tag else None,
                 "purpose": purpose,
                 "model": price_key(model),
+                "worst_case_usd": money_text(amount),
+                "cap_basis_usd": "0",
+            }
+        )
+
+    def _record_rest(self, amount: Decimal, model: str, purpose: str, rest: str) -> None:
+        tag = current_question.get()
+        if self.rested.get(rest_key(model)) != RESTED_FOR_THE_DAY:
+            self.rested[rest_key(model)] = rest
+        self._append(
+            {
+                "event": "call_rested",
+                "question_id": tag.question_id if tag else None,
+                "post_id": tag.post_id if tag else None,
+                "purpose": purpose,
+                "model": price_key(model),
+                "web_search": is_web_search_model(model),
+                "rested": rest,
                 "worst_case_usd": money_text(amount),
                 "cap_basis_usd": "0",
             }

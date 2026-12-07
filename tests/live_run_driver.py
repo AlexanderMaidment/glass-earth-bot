@@ -94,6 +94,11 @@ def main() -> int:
     )
     if scenario != "local":
         os.environ["GITHUB_ACTIONS"] = "true"
+    if scenario == "failure":
+        # A cap with room for every failed call of this scenario at its worst
+        # case, so no model is rested as well (spend.py, FAILED_CALL_SHARE;
+        # tests/test_failed_calls.py tests that).
+        os.environ["GLASS_EARTH_DAILY_CAP_USD"] = "20.00"
 
     import requests
 
