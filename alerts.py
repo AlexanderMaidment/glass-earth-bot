@@ -78,6 +78,10 @@ KINDS: dict[str, tuple[str, str]] = {
     "weak_forecast": ("error", "A last-resort forecast was sent on one question"),
     "degraded": ("warning", "Question forecast on the cheaper path"),
     "comment_missing": ("error", "Forecast stands without its comment"),
+    # L4: one model answered empty three times in a row (metered_llm.py).
+    "empty_answers": ("error", "A model answered empty three times in a row"),
+    # L4: research or a parse failed and the second lab did it instead.
+    "second_lab": ("warning", "Second lab stood in"),
     # A key-like string, or a secret's value, was taken out of a comment
     # before it was posted (comments.py, L5).
     "key_in_comment": ("error", "Key-like string removed from a comment"),

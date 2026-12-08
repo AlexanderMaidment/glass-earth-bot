@@ -59,6 +59,8 @@ ALLOWED_STARTS = (
     "Fallback forecaster: ",
     "Degrade before skip: ",
     "Read-back: ",
+    # The second lab switch (main.second_lab_text, L4): on or off, no content.
+    "Second lab: ",
     "OpenRouter credit left on the bot's key: ",
     "::warning title=Low OpenRouter credit::",
     "Daily cap: ",

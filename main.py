@@ -95,7 +95,7 @@ from ledger import (
     ledger_entry,
     payload_for,
 )
-from metered_llm import MeteredLlm
+from metered_llm import AnswerWatch, MeteredLlm
 from option_parsing import (
     RawPredictedOptionList,
     option_list_from_raw,
@@ -154,6 +154,7 @@ from season import (
     season_from_env,
 )
 from season import describe as describe_season
+from season import switch_setting
 from sealed_ledger import (
     KEY_ENV,
     LedgerKeyError,
@@ -245,6 +246,30 @@ FALLBACK_FROM_ENV = "from the environment"
 DEGRADED_RESEARCH_MODEL = "openrouter/openai/gpt-6-luna:online"
 # Whether the question being forecast is on the cheaper path.
 _degraded: ContextVar[bool] = ContextVar("degraded", default=False)
+# L4, off by default: research, parsing and the cheaper path are all one lab
+# (OpenAI) today. With GLASS_EARTH_SECOND_LAB true, a research call that fails
+# is made again by Claude Sonnet 5.5 with its own web search, and a parse that
+# fails by Claude Haiku 5.5: on failure only, metered like every other call.
+# The research keeps the ":online" suffix: OpenRouter's newer web search tool
+# needs its Responses API, a call path not yet built or checked.
+SECOND_LAB_ENV = "GLASS_EARTH_SECOND_LAB"
+SECOND_RESEARCH_MODEL = "openrouter/anthropic/claude-sonnet-5.5:online"
+SECOND_PARSER_MODEL = "openrouter/anthropic/claude-haiku-5.5"
+
+
+def second_lab_from_env(override: str | None = None) -> bool:
+    """GLASS_EARTH_SECOND_LAB: true or false, unset is false (L4)."""
+    raw = override if override is not None else os.getenv(SECOND_LAB_ENV)
+    return switch_setting(raw, SECOND_LAB_ENV)
+
+
+def second_lab_text(on: bool) -> str:
+    if on:
+        return (
+            f"Second lab: on ({SECOND_LAB_ENV}): research that fails goes to {SECOND_RESEARCH_MODEL}, "
+            f"a parse that fails to {SECOND_PARSER_MODEL}."
+        )
+    return f"Second lab: off ({SECOND_LAB_ENV}). Research and parsing have no other lab to turn to."
 # The model making the current forecast when it is not the route's own.
 _forecaster_override: ContextVar[GeneralLlm | None] = ContextVar("forecaster_override", default=None)
 
@@ -733,6 +758,7 @@ class GlassEarthBot(ForecastBot):
         fallback_forecaster: str | None = FALLBACK_FROM_ENV,
         degrade_before_skip: bool | None = None,
         read_back: bool | None = None,
+        second_lab: bool | None = None,
         clock: Callable[[], datetime] | None = None,
         parallel_questions: int | None = None,
         max_failed_runs: int | None | str = "from the environment",
@@ -750,6 +776,13 @@ class GlassEarthBot(ForecastBot):
             raise TypeError("read_back must be True or False")
         self.read_back = read_back
         self._read_back_stopped = False
+        # A second lab behind research and parsing (L4): off unless given or
+        # set in the environment.
+        if second_lab is None:
+            second_lab = second_lab_from_env()
+        if not isinstance(second_lab, bool):
+            raise TypeError("second_lab must be True or False")
+        self.second_lab = second_lab
         self.pending_comments = PendingComments()
         self._waiting_comments_tried = False
         # (post id, comment text, why it is being tried again)
@@ -865,7 +898,32 @@ class GlassEarthBot(ForecastBot):
         ):
             raise ValueError("max_failed_runs must be a whole number from 1, or None")
         self.max_failed_runs = max_failed_runs
-        kwargs["llms"] = self._metered_llms(spend_meter)
+        # Empty answers, counted per model across the run (metered_llm.py, L4).
+        self.answer_watch = AnswerWatch(on_streak=self._empty_answers)
+        kwargs["llms"] = self._metered_llms(spend_meter, self.answer_watch)
+        self._second_researcher: MeteredLlm | None = None
+        self._second_parser: MeteredLlm | None = None
+        if self.second_lab:
+            self._second_researcher = MeteredLlm(
+                SECOND_RESEARCH_MODEL,
+                purpose="researcher_second_lab",
+                meter=spend_meter,
+                max_tokens=RESEARCH_MAX_TOKENS,
+                max_searches=RESEARCH_MAX_SEARCHES,
+                search_context_tokens=RESEARCH_SEARCH_CONTEXT_TOKENS,
+                timeout=300,
+                allowed_tries=2,
+                watch=self.answer_watch,
+            )
+            self._second_parser = MeteredLlm(
+                SECOND_PARSER_MODEL,
+                purpose="parser_second_lab",
+                meter=spend_meter,
+                max_tokens=HELPER_MAX_TOKENS,
+                timeout=120,
+                allowed_tries=2,
+                watch=self.answer_watch,
+            )
         # Metered like every other model, so its calls count against the cap.
         self._fallback_llm: MeteredLlm | None = (
             MeteredLlm(
@@ -875,6 +933,7 @@ class GlassEarthBot(ForecastBot):
                 max_tokens=FORECASTER_MAX_TOKENS,
                 timeout=300,
                 allowed_tries=2,
+                watch=self.answer_watch,
             )
             if self.fallback_forecaster is not None
             else None
@@ -889,6 +948,7 @@ class GlassEarthBot(ForecastBot):
             search_context_tokens=RESEARCH_SEARCH_CONTEXT_TOKENS,
             timeout=300,
             allowed_tries=2,
+            watch=self.answer_watch,
         )
         super().__init__(**kwargs)
         unmetered = [
@@ -930,7 +990,7 @@ class GlassEarthBot(ForecastBot):
         return {purpose: None for purpose in cls._PURPOSES}
 
     @staticmethod
-    def _metered_llms(meter: SpendMeter) -> dict[str, str | GeneralLlm | None]:
+    def _metered_llms(meter: SpendMeter, watch: AnswerWatch | None = None) -> dict[str, str | GeneralLlm | None]:
         def forecaster(model: str, purpose: str) -> MeteredLlm:
             return MeteredLlm(
                 model,
@@ -939,6 +999,7 @@ class GlassEarthBot(ForecastBot):
                 max_tokens=FORECASTER_MAX_TOKENS,
                 timeout=300,
                 allowed_tries=2,
+                watch=watch,
             )
 
         default = forecaster(DEFAULT_FORECASTER, "forecaster")
@@ -953,6 +1014,7 @@ class GlassEarthBot(ForecastBot):
                 max_tokens=HELPER_MAX_TOKENS,
                 timeout=120,
                 allowed_tries=2,
+                watch=watch,
             ),
             "researcher": MeteredLlm(
                 RESEARCH_MODEL,
@@ -963,6 +1025,7 @@ class GlassEarthBot(ForecastBot):
                 search_context_tokens=RESEARCH_SEARCH_CONTEXT_TOKENS,
                 timeout=300,
                 allowed_tries=2,
+                watch=watch,
             ),
             "parser": MeteredLlm(
                 HELPER_MODEL,
@@ -971,6 +1034,7 @@ class GlassEarthBot(ForecastBot):
                 max_tokens=HELPER_MAX_TOKENS,
                 timeout=120,
                 allowed_tries=2,
+                watch=watch,
             ),
         }
 
@@ -2311,6 +2375,47 @@ class GlassEarthBot(ForecastBot):
 
     ##################################### RESEARCH #####################################
 
+    def _empty_answers(self, model: str, purpose: str, in_a_row: int) -> None:
+        """One model answered empty three times in a row (metered_llm.py, L4)."""
+        self.alerts.add("empty_answers", detail=f"{model} ({purpose}) answered empty {in_a_row} times in a row")
+
+    async def _research_with(self, researcher: GeneralLlm, prompt: str, question: MetaculusQuestion) -> str:
+        """The research; with the second lab on, its model does it when the first fails (L4)."""
+        try:
+            return await researcher.invoke(prompt)
+        except Exception as error:
+            second = self._second_researcher
+            if second is None or _caused_by(error, SpendCapReached):
+                raise
+            self._alert(
+                "second_lab",
+                question,
+                f"research by {researcher.model} failed ({type(error).__name__}); {second.model} did it",
+            )
+            return await second.invoke(prompt)
+
+    async def _structured(self, *args: Any, **kwargs: Any) -> Any:
+        """
+        structure_output with the parser. With the second lab on, its parser
+        tries once more when the first fails (L4), so a parse failure asks the
+        forecaster again only when both labs fail.
+        """
+        try:
+            return await structure_output(*args, model=self.get_llm("parser", "llm"), **kwargs)
+        except Exception as error:
+            second = self._second_parser
+            if second is None or _caused_by(error, SpendCapReached):
+                raise
+            tag = current_question.get()
+            self.alerts.add(
+                "second_lab",
+                question_id=tag.question_id if tag is not None else None,
+                post_id=tag.post_id if tag is not None else None,
+                url=tag.url if tag is not None else None,
+                detail=f"parsing failed ({type(error).__name__}); {second.model} did it",
+            )
+            return await structure_output(*args, model=second, **kwargs)
+
     async def run_research(self, question: MetaculusQuestion) -> str:
         async with self._concurrency_limiter:
             research = ""
@@ -2321,7 +2426,7 @@ class GlassEarthBot(ForecastBot):
             prompt = self._get_research_prompt(question, researcher)
 
             if isinstance(researcher, GeneralLlm):
-                research = await researcher.invoke(prompt)
+                research = await self._research_with(researcher, prompt, question)
             elif (
                 researcher == "asknews/news-summaries"
                 or researcher == "asknews/deep-research/low-depth"
@@ -2443,10 +2548,9 @@ class GlassEarthBot(ForecastBot):
             {self._create_resolved_question_parsing_message()}
             """
         )
-        binary_prediction: BinaryPrediction = await structure_output(
+        binary_prediction: BinaryPrediction = await self._structured(
             reasoning,
             BinaryPrediction,
-            model=self.get_llm("parser", "llm"),
             num_validation_samples=self._structure_output_validation_samples,
             additional_instructions=parsing_instructions,
         )
@@ -2526,10 +2630,9 @@ class GlassEarthBot(ForecastBot):
         # the names and the sum itself (option_parsing.py). Asking it for a
         # PredictedOptionList instead fails every try when the final lines sum
         # to, say, 98%, and the question then gets no forecast at all.
-        raw_option_list: RawPredictedOptionList = await structure_output(
+        raw_option_list: RawPredictedOptionList = await self._structured(
             text_to_structure=reasoning,
             output_type=RawPredictedOptionList,
-            model=self.get_llm("parser", "llm"),
             num_validation_samples=self._structure_output_validation_samples,
             additional_instructions=parsing_instructions,
         )
@@ -2629,10 +2732,9 @@ class GlassEarthBot(ForecastBot):
             - Turn any values that are in scientific notation into regular numbers.
             """
         )
-        percentile_list: list[Percentile] = await structure_output(
+        percentile_list: list[Percentile] = await self._structured(
             reasoning,
             list[Percentile],
-            model=self.get_llm("parser", "llm"),
             additional_instructions=parsing_instructions,
             num_validation_samples=self._structure_output_validation_samples,
         )
@@ -2718,10 +2820,9 @@ class GlassEarthBot(ForecastBot):
             - If percentiles are not explicitly given (e.g. only a single value is given) please don't return a parsed output, but rather indicate that the answer is not explicitly given in the text.
             """
         )
-        date_percentile_list: list[DatePercentile] = await structure_output(
+        date_percentile_list: list[DatePercentile] = await self._structured(
             reasoning,
             list[DatePercentile],
-            model=self.get_llm("parser", "llm"),
             additional_instructions=parsing_instructions,
             num_validation_samples=self._structure_output_validation_samples,
         )
@@ -3077,6 +3178,7 @@ def run(
         fallback_forecaster = fallback_forecaster_from_env()
         degrade = degrade_from_env()
         read_back = read_back_from_env()
+        second_lab = second_lab_from_env()
     except ValueError as error:
         raise SystemExit(f"Stopped before forecasting: {error}") from error
 
@@ -3091,6 +3193,7 @@ def run(
     show(fallback_text(fallback_forecaster))
     show(degrade_text(degrade, fallback_forecaster, question_reservation))
     show(describe_read_back(read_back))
+    show(second_lab_text(second_lab))
     show(describe_season(season, pulse_on))
     # The run's clock starts here, so the budget covers every target.
     run_budget = RunBudget(run_budget_minutes)
@@ -3161,6 +3264,7 @@ def run(
         fallback_forecaster=fallback_forecaster,
         degrade_before_skip=degrade,
         read_back=read_back,
+        second_lab=second_lab,
         research_reports_per_question=1,
         use_research_summary_to_forecast=False,
         publish_reports_to_metaculus=publish_to_metaculus,

@@ -237,6 +237,26 @@ MODEL_PRICES: dict[str, ModelPrice] = {
         long_prompt=Decimal("0.000002"),
         long_completion=Decimal("0.0000075"),
     ),
+    # L4's second lab. Not from the list above: from the models sheet of the
+    # edge job (Anthropic's model page, read in Dec 2026). US$2 / US$10 per
+    # million; the cache price is an estimate (a tenth of the prompt price).
+    "anthropic/claude-sonnet-5.5": ModelPrice(
+        prompt=Decimal("0.000002"),
+        completion=Decimal("0.00001"),
+        cache_read=Decimal("0.0000002"),
+        web_search=Decimal("0.01"),
+    ),
+    # US$0.10 / US$0.50 per million; dearer from 100,000 prompt tokens, priced
+    # here at double (an estimate: the sheet does not give the long price).
+    "anthropic/claude-haiku-5.5": ModelPrice(
+        prompt=Decimal("0.0000001"),
+        completion=Decimal("0.0000005"),
+        cache_read=Decimal("0.00000001"),
+        web_search=Decimal("0.01"),
+        long_prompt_from_tokens=100000,
+        long_prompt=Decimal("0.0000002"),
+        long_completion=Decimal("0.000001"),
+    ),
     # US$0.10 / US$0.50 per million, doubled from 272,000 prompt tokens.
     "openai/gpt-6-luna": ModelPrice(
         prompt=Decimal("0.0000001"),

@@ -149,6 +149,9 @@ jobs:
           # checked against the live site. A comment whose post fails is
           # tried again and kept sealed for the next run either way.
           GLASS_EARTH_READ_BACK: ${{ vars.GLASS_EARTH_READ_BACK }}
+          # L4: true sends research that fails to Claude Sonnet 5.5 and a
+          # parse that fails to Claude Haiku 5.5. Unset or false: off.
+          GLASS_EARTH_SECOND_LAB: ${{ vars.GLASS_EARTH_SECOND_LAB }}
       - name: Commit the forecast ledger and spend record
         # Runs even if the bot step failed, so forecasts submitted and money
         # spent before the failure are still recorded, and so is the day a
