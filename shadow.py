@@ -1859,8 +1859,10 @@ def loop_command(
         _show("Shadow loop: nothing started: " + "; ".join(missing) + ".")
         return 1
     if run_attempt_from_env(environ) > 1:
+        # The job fails, so a record job re-run with it is told the loop failed (needs.loop.result is
+        # the latest attempt's) and books the rest of the run budget as lost, as after a lost loop.
         _show(f"Shadow loop: nothing started: {_re_run_text(environ)}.")
-        return 0
+        return 1
     run_id = run_id_from_env(environ)
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
     if str(plan.get("run_id")) != run_id:

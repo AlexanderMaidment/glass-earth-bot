@@ -1132,15 +1132,16 @@ class Yielding(ShadowCase):
         # Attempt 1 lost its loop: the record job books the whole budget as lost.
         self.assertEqual(self.record("failure", env=env), 0)
         self.assertEqual(spend.shadow_spent(self.log(shadow.SPEND_FILE), day=DAY), Decimal("4.50"))
-        # Attempt 2 ("Re-run failed jobs") runs the loop job again on the same plan and cards: it starts nothing.
+        # Attempt 2 ("Re-run failed jobs") runs the loop job again on the same plan and cards: it starts
+        # nothing, and fails, so the record job re-run with it is told the loop failed.
         model = ScriptedModel()
         rerun = self.env(GITHUB_RUN_ATTEMPT="2", **{spend.SHADOW_DAILY_CAP_ENV: "4.50"})
-        self.assertEqual(self.loop(model, env=rerun), 0)
+        self.assertEqual(self.loop(model, env=rerun), 1)
         self.assertEqual((model.requests, self.credit_checks), ([], []))
         self.assertFalse(self.out.exists())
         self.assertEqual(self.shown[-1], "Shadow loop: nothing started: run 777 is a re-run (attempt 2), which would "
                                          "spend again under a run id already planned.")
-        self.assertEqual(self.record("success", env=rerun), 0)
+        self.assertEqual(self.record("failure", env=rerun), 0)
         self.assertEqual(spend.shadow_spent(self.log(shadow.SPEND_FILE), day=DAY), Decimal("4.50"))
 
         # The halt check reads the jobs of every attempt, so a re-run's skipped jobs do not hide a lost loop.
@@ -1153,6 +1154,32 @@ class Yielding(ShadowCase):
         shadow.GitHubApi(token="SYNTHETIC-github-token", repository="synthetic/bot", opener=opener).jobs(555)
         self.assertEqual(asked,
                          ["https://api.github.com/repos/synthetic/bot/actions/runs/555/jobs?per_page=100&filter=all"])
+
+    def test_a_re_run_does_not_hide_a_loop_that_attempt_one_lost(self):
+        """
+        Attempt 1's loop job wrote part of out/ and then failed, and its record job did not push.
+        "Re-run failed jobs" runs both again, and the record job reads attempt 1's plan and out/, but
+        needs.loop.result is attempt 2's. So the re-run's loop job must fail for the rest of the run
+        budget to be booked as lost.
+        """
+        names = ("binary", "numeric", "date")
+        self.post(*lines_for(*names))
+        env = self.env(**{spend.SHADOW_DAILY_CAP_ENV: "4.50"})
+        code, _, _ = self.cards([load_post(name) for name in names], env=env)
+        self.assertEqual((code, self.plan()["run_budget_usd"]), (0, "4.50"))
+        self.assertEqual(self.loop(ResearchingModel(), env=env), 0)
+        written = spend.shadow_spent(self.out_lines(shadow.SPEND_FILE), day=None)
+        self.assertGreater(written, ZERO)
+        # Attempt 2. GitHub marks a job failed when a step exits with a code other than 0.
+        rerun = self.env(GITHUB_RUN_ATTEMPT="2", **{spend.SHADOW_DAILY_CAP_ENV: "4.50"})
+        model = ScriptedModel()
+        loop_code = self.loop(model, env=rerun)
+        self.assertEqual((loop_code, model.requests), (1, []))
+        self.assertEqual(self.record("success" if loop_code == 0 else "failure", env=rerun), 0)
+        self.assertEqual(spend.shadow_spent(self.log(shadow.SPEND_FILE), day=DAY), Decimal("4.50"))
+        [run] = self.log(shadow.RUNS_FILE)
+        self.assertEqual((run["run_id"], run["loop_result"], Decimal(run["run_lost_usd"])),
+                         (777, "failure", Decimal("4.50") - written))
 
 
 # ==================================================================== money
