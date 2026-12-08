@@ -97,8 +97,8 @@ from ledger import (
 from metered_llm import MeteredLlm
 from option_parsing import (
     RawPredictedOptionList,
-    equal_option_list,
     option_list_from_raw,
+    refuse_flat_options,
 )
 from reforecast import forecast_due, latest, policy_for
 from routing import (
@@ -244,10 +244,6 @@ FALLBACK_FROM_ENV = "from the environment"
 DEGRADED_RESEARCH_MODEL = "openrouter/openai/gpt-6-luna:online"
 # Whether the question being forecast is on the cheaper path.
 _degraded: ContextVar[bool] = ContextVar("degraded", default=False)
-# Whether the forecast being made is the last one this question will get. Only
-# then may a multiple choice forecast that cannot be read fall back to every
-# option equal; before that it fails, so the next try can do better.
-_last_attempt: ContextVar[bool] = ContextVar("last_attempt", default=True)
 # The model making the current forecast when it is not the route's own.
 _forecaster_override: ContextVar[GeneralLlm | None] = ContextVar("forecaster_override", default=None)
 
@@ -272,14 +268,6 @@ def _caused_by_cap(error: BaseException) -> bool:
 
 class EmptyForecast(RuntimeError):
     """The forecaster returned no text."""
-
-
-# Added to a multiple choice forecast's reasoning when its final
-# probabilities could not be read and every option was given the same one.
-EQUAL_OPTIONS_NOTE = (
-    "The final probabilities above could not be read into a forecast, "
-    "so every option was given the same probability."
-)
 
 
 def _model_label(model: str) -> str:
@@ -964,10 +952,13 @@ class GlassEarthBot(ForecastBot):
     ) -> ReasonedPrediction[PredictionTypes]:
         """
         One forecast of the ensemble, on research already paid for. A try
-        that fails (the model errors, returns nothing, or its answer cannot
-        be read) is tried again on the same research, MAIN_FORECAST_ATTEMPTS
-        times in all, and each failed try is an alert. A refusal by the daily
-        cap is never retried. A model the meter has rested (spend.py,
+        that fails (the model errors, returns nothing, its answer cannot be
+        read, or it gives every option the same probability) is tried
+        again on the same research, MAIN_FORECAST_ATTEMPTS times in all, then
+        once by the fallback forecaster, and each failed try is an alert.
+        When the last try fails this raises: the question gets no forecast
+        and a question_failed alert, never a default answer (L3). A refusal
+        by the daily cap is never retried. A model the meter has rested (spend.py,
         FAILED_CALL_SHARE) is refused before it is called, so it is not tried
         a second time when the fallback forecaster can take the question.
         """
@@ -979,7 +970,7 @@ class GlassEarthBot(ForecastBot):
             if rested and kind == "main":
                 continue
             final = number == len(steps)
-            tokens = (_last_attempt.set(final), _forecaster_override.set(forecaster))
+            token = _forecaster_override.set(forecaster)
             label = _member_label(self._ensemble_llm().model, member, self.ensemble_size)
             try:
                 prediction = await self._make_prediction(question, research)
@@ -1002,8 +993,7 @@ class GlassEarthBot(ForecastBot):
                 )
                 continue
             finally:
-                _last_attempt.reset(tokens[0])
-                _forecaster_override.reset(tokens[1])
+                _forecaster_override.reset(token)
             if kind == "fallback":
                 self._note_fallback(question, label)
             return prediction.model_copy(
@@ -2435,39 +2425,21 @@ class GlassEarthBot(ForecastBot):
         # the names and the sum itself (option_parsing.py). Asking it for a
         # PredictedOptionList instead fails every try when the final lines sum
         # to, say, 98%, and the question then gets no forecast at all.
-        try:
-            raw_option_list: RawPredictedOptionList = await structure_output(
-                text_to_structure=reasoning,
-                output_type=RawPredictedOptionList,
-                model=self.get_llm("parser", "llm"),
-                num_validation_samples=self._structure_output_validation_samples,
-                additional_instructions=parsing_instructions,
-            )
-            predicted_option_list = option_list_from_raw(question.options, raw_option_list)
-        except ValueError as error:
-            # Nothing parsable after the tries, the samples disagreed, or the
-            # names or the sum were beyond repair. While the question has
-            # another try coming, this one fails and the next may do better.
-            if not _last_attempt.get():
-                raise
-            # On the last try, every option equal is a forecast, where none
-            # would score worse, and the published reasoning says so. It is
-            # an error alert all the same: an equal forecast is a weak one.
-            # The alert names no question: alerts are public, and with the
-            # question it would say what was forecast while the question is
-            # open. The bot's own comment on the question names it.
-            self._alert(
-                "weak_forecast",
-                None,
-                f"an answer could not be read on its last try ({error_kind(error)}), so a last-resort forecast "
-                f"was sent; the question is not named here, and the bot's comment on it says so",
-            )
-            logger.warning(
-                f"Could not read the option probabilities for {question.page_url} "
-                f"({error.__class__.__name__}: {error}). Forecasting every option equally."
-            )
-            predicted_option_list = equal_option_list(question.options)
-            reasoning = f"{reasoning}\n\n{EQUAL_OPTIONS_NOTE}"
+        raw_option_list: RawPredictedOptionList = await structure_output(
+            text_to_structure=reasoning,
+            output_type=RawPredictedOptionList,
+            model=self.get_llm("parser", "llm"),
+            num_validation_samples=self._structure_output_validation_samples,
+            additional_instructions=parsing_instructions,
+        )
+        # Nothing parsable, samples that disagree, names or a sum beyond
+        # repair, or every option the same: the try fails (a ValueError), and
+        # the question is asked again or goes to the fallback forecaster.
+        # After the last try it gets no forecast and an alert: no default
+        # answer is ever sent (L3).
+        predicted_option_list = refuse_flat_options(
+            option_list_from_raw(question.options, raw_option_list)
+        )
 
         logger.info(
             f"Forecasted URL {question.page_url} with prediction: {predicted_option_list}."

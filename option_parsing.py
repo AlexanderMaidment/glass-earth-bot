@@ -8,8 +8,16 @@ move by more than 0.05. When the parser copies the forecaster's final lines
 faithfully but they sum to, say, 98% or 102%, every parser try fails the
 same way, the ValueError ends the question, and it gets no forecast at all
 (Metaculus question 46579, 8 November 2026). So the parser is asked for the
-unchecked list below, and the bot checks the names and the sum itself,
-falling back to equal probabilities only when nothing usable was read.
+unchecked list below, and the bot checks the names and the sum itself.
+
+No default answer is built here (L3). A list that cannot be read is a
+failed try: the question is asked again, then the fallback forecaster
+answers, and with nothing usable after that the question gets no forecast
+and an alert. An equal split (every option the same) is refused the same
+way, whoever wrote it: a flat forecast scored -14.3 a multiple choice
+question in T1 (measured), where a question with no forecast scores 0. A
+yes/no answer of 50% is not refused: the bot never makes one up (it sends
+nothing when no answer is read), and from a model it is often a real belief.
 """
 
 from __future__ import annotations
@@ -27,8 +35,19 @@ logger = logging.getLogger(__name__)
 
 # How far from 1 (or from 100, for percentages) the parsed probabilities may
 # sum and still be rescaled. Further off, they are not a forecast the bot can
-# trust, and the caller falls back to equal probabilities.
+# trust, and the try fails.
 SUM_TOLERANCE = 0.10
+
+# Probabilities closer than this count as the same, for the flat-answer check.
+FLAT_TOLERANCE = 1e-6
+
+
+class FlatAnswer(ValueError):
+    """
+    An equal split: every option of a multiple choice question with the same
+    probability. It is what a forecast looks like when nothing was decided,
+    so it is refused like an answer that cannot be read, and never posted (L3).
+    """
 
 
 class RawPredictedOption(BaseModel):
@@ -99,6 +118,10 @@ def option_list_from_raw(
     return guard_option_list(options, [values.get(option, 0.0) for option in options])
 
 
-def equal_option_list(options: Sequence[str]) -> PredictedOptionList:
-    """Every option equally likely: the forecast when nothing usable was read."""
-    return guard_option_list(options, [1.0] * len(options))
+def refuse_flat_options(option_list: PredictedOptionList) -> PredictedOptionList:
+    """The list as given, unless every option has the same probability (FlatAnswer)."""
+    probabilities = [option.probability for option in option_list.predicted_options]
+    if len(probabilities) > 1 and max(probabilities) - min(probabilities) <= FLAT_TOLERANCE:
+        raise FlatAnswer(f"Every one of the {len(probabilities)} options has the same probability")
+    return option_list
+

@@ -73,8 +73,8 @@ KINDS: dict[str, tuple[str, str]] = {
     "left_closing_soon": ("error", "Question left for the next run closes soon"),
     "retry_used": ("warning", "Forecast needed a retry"),
     "fallback_forecaster": ("warning", "Fallback forecaster used"),
-    # Raised for the run, never for a question: with the question's number it
-    # would say what was forecast on an open question, in a public file.
+    # No longer raised: since L3 no last-resort forecast is ever sent. Kept so
+    # that alert files written before it still read.
     "weak_forecast": ("error", "A last-resort forecast was sent on one question"),
     "degraded": ("warning", "Question forecast on the cheaper path"),
     "comment_missing": ("error", "Forecast stands without its comment"),
