@@ -17,6 +17,10 @@ behind the daily cap. A new season is now a change of repository variables:
 - GLASS_EARTH_MARKET_PULSE_TOURNAMENT: Market Pulse, by number or slug (for
   example market-pulse-27q1). Default: the library's current one. It joins a
   run only while GLASS_EARTH_MARKET_PULSE is true, as before.
+- GLASS_EARTH_MINIBENCH_FULL_VALUE: true while MiniBench is the live test.
+  Its questions then count as high value (routing.py), so the reserve kept
+  for high-value questions never shuts them out: as low-value questions, 26
+  were lost to that rule in one round (measured, loss audit). Default: off.
 - GLASS_EARTH_PRIZE_VALUES: prize money per question by tournament slug,
   added to the built-in table. Entries are separated by commas, semicolons
   or new lines; each is slug=amount or slug=pool/questions, in US dollars. A
@@ -44,6 +48,10 @@ MARKET_PULSE_TOURNAMENT_ENV = "GLASS_EARTH_MARKET_PULSE_TOURNAMENT"
 PRIZES_ENV = "GLASS_EARTH_PRIZE_VALUES"
 # main.py's switch: Market Pulse joins a tournament run only when true.
 MARKET_PULSE_ENV = "GLASS_EARTH_MARKET_PULSE"
+# MiniBench questions count as high value while this is true (H1).
+MINIBENCH_FULL_VALUE_ENV = "GLASS_EARTH_MINIBENCH_FULL_VALUE"
+# Any tournament slug holding this is MiniBench: its round slugs change.
+MINIBENCH_MARK = "minibench"
 
 DEFAULT_MINIBENCH = "minibench"
 # Prize pool and planned question count, as the tournament pages and the
@@ -97,6 +105,17 @@ def tournament_setting(raw: str | None, name: str, default: int | str) -> int | 
     )
 
 
+def switch_setting(raw: str | None, name: str) -> bool:
+    """A switch: true or false, any case; off when unset."""
+    if _unset(raw):
+        return False
+    assert raw is not None
+    text = raw.strip().lower()
+    if text in ("true", "false"):
+        return text == "true"
+    raise SeasonSettingError(f"{name} must be true or false, but it is {raw!r}. Leave it unset for off.")
+
+
 def _amount(text: str, entry: str) -> Decimal:
     if not _AMOUNT.fullmatch(text):
         raise SeasonSettingError(
@@ -143,6 +162,9 @@ class Season:
     minibench: int | str
     market_pulse: int | str
     prize_per_question: Mapping[str, Decimal]
+    # GLASS_EARTH_MINIBENCH_FULL_VALUE: MiniBench questions count as high
+    # value (routing.prize_value_usd).
+    minibench_full_value: bool = False
 
     # ------------------------------------------------------------ targets
 
@@ -171,6 +193,10 @@ class Season:
                 if matches and amount > best:
                     best = amount
         return best
+
+    def is_minibench(self, tournament_slugs: Iterable[str]) -> bool:
+        """Whether the question is in MiniBench: the season's MiniBench slug, or a round slug."""
+        return any(slug == self.minibench or MINIBENCH_MARK in slug for slug in tournament_slugs)
 
     # ------------------------------------------------------------ re-forecasting
 
@@ -212,6 +238,7 @@ def season_from_env(environ: Mapping[str, str] | None = None) -> Season:
             MetaculusClient.CURRENT_MARKET_PULSE_ID,
         ),
         prize_per_question=prizes,
+        minibench_full_value=switch_setting(environ.get(MINIBENCH_FULL_VALUE_ENV), MINIBENCH_FULL_VALUE_ENV),
     )
 
 
@@ -223,8 +250,11 @@ def market_pulse_on(environ: Mapping[str, str] | None = None) -> bool:
 def describe(season: Season, pulse_on: bool) -> str:
     """The season in one line, for the run log: ids and slugs only."""
     pulse = f"{season.market_pulse}" if pulse_on else f"{season.market_pulse}, off ({MARKET_PULSE_ENV})"
+    full = (
+        f" at full value ({MINIBENCH_FULL_VALUE_ENV})" if season.minibench_full_value else ""
+    )
     return (
-        f"Season: FutureEval {season.tournament} ({SEASON_ENV}), MiniBench {season.minibench}, "
+        f"Season: FutureEval {season.tournament} ({SEASON_ENV}), MiniBench {season.minibench}{full}, "
         f"Market Pulse {pulse}; {len(season.prize_per_question)} tournament(s) with a prize value "
         f"({PRIZES_ENV})."
     )

@@ -8,7 +8,8 @@ question is forecast at all.
   still has room for a Fable question at its worst case plus one more default
   question's reservation after it.
 - A low-value question is skipped rather than start in the reserve that is
-  kept for high-value questions.
+  kept for high-value questions. While GLASS_EARTH_MINIBENCH_FULL_VALUE is
+  true (season.py), a MiniBench question counts as high value (H1).
 - A question is skipped when what it needs to start does not fit in what is
   left of the cap. For Opus that is its reservation, from the measured cost
   of a real question (QUESTION_RESERVATION_USD in spend.py); for Fable, its
@@ -176,12 +177,20 @@ HIGH_VALUE_THRESHOLD_USD = Decimal(100)
 def prize_value_usd(
     tournament_slugs: list[str], question_weight: float | None, season: Season | None = None
 ) -> Decimal:
-    """The prize money a question carries, before anyone's share of it."""
-    base = (season if season is not None else season_from_env()).prize_for(tournament_slugs)
-    if question_weight is None:
-        return base
-    # The weight comes from Metaculus as a float; its text form is exact enough.
-    return base * Decimal(repr(float(question_weight)))
+    """
+    The prize money a question carries, before anyone's share of it. A
+    MiniBench question counts as high value, whatever its weight, while
+    GLASS_EARTH_MINIBENCH_FULL_VALUE is true (H1).
+    """
+    season = season if season is not None else season_from_env()
+    slugs = list(tournament_slugs)
+    value = season.prize_for(slugs)
+    if question_weight is not None:
+        # The weight comes from Metaculus as a float; its text form is exact enough.
+        value = value * Decimal(repr(float(question_weight)))
+    if season.minibench_full_value and season.is_minibench(slugs):
+        return max(value, HIGH_VALUE_THRESHOLD_USD)
+    return value
 
 
 def is_high_value(value_usd: Decimal) -> bool:

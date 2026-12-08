@@ -118,6 +118,7 @@ jobs:
           # a change here, checked with the "Day-1 listing test" workflow.
           GLASS_EARTH_SEASON_TOURNAMENT: ${{ vars.GLASS_EARTH_SEASON_TOURNAMENT }}
           GLASS_EARTH_MINIBENCH_TOURNAMENT: ${{ vars.GLASS_EARTH_MINIBENCH_TOURNAMENT }}
+          GLASS_EARTH_MINIBENCH_FULL_VALUE: ${{ vars.GLASS_EARTH_MINIBENCH_FULL_VALUE }}
           GLASS_EARTH_MARKET_PULSE_TOURNAMENT: ${{ vars.GLASS_EARTH_MARKET_PULSE_TOURNAMENT }}
           GLASS_EARTH_PRIZE_VALUES: ${{ vars.GLASS_EARTH_PRIZE_VALUES }}
           # Alerts (alerts.py): every skip, failed question and fallback is
