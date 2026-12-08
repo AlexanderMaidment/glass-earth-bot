@@ -474,11 +474,13 @@ class KeyLikeStringTests(OfflineTestCase):
             "OPENROUTER_API_KEY": "sk-or-synthetic-value-1234",
             "METACULUS_TOKEN": "f" * 40,
             "DB_PASSWORD": "  SYNTHETIC-password-1  ",
+            "ASKNEWS_CLIENT_ID": "SYNTHETIC-client-id-0000",
             "SHORT_KEY": "abc",
             "GLASS_EARTH_ALERTS": "true-and-long-enough",
         }
         self.assertEqual(
-            comments.known_secrets(environ), ["f" * 40, "sk-or-synthetic-value-1234", "SYNTHETIC-password-1"]
+            comments.known_secrets(environ),
+            ["f" * 40, "sk-or-synthetic-value-1234", "SYNTHETIC-client-id-0000", "SYNTHETIC-password-1"],
         )
 
     def test_comments_are_counted_only_in_a_listing_filtered_as_asked(self):
