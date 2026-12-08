@@ -939,13 +939,16 @@ def without_refused_paragraphs(text: str) -> tuple[str, int]:
 
 
 def outgoing_refused(text: str, secrets: Sequence[str] = ()) -> str | None:
-    """A query or address that holds a known secret or a key-like string, in its raw or decoded form."""
+    """
+    A query or address that holds a known secret or a key-like string, in its raw or decoded form,
+    or in either without the characters that show nothing and the controls.
+    """
     known = [
         value
         for value in (*comments.known_secrets(), *secrets)
         if isinstance(value, str) and len(value) >= comments.SECRET_MIN_CHARACTERS
     ]
-    for form in dict.fromkeys((text, _decoded(text))):
+    for form in dict.fromkeys((text, _decoded(text), _plain(text), _plain(_decoded(text)))):
         if comments.KEY_LIKE.search(form):
             return "refused: the request holds a key-like string"
         if any(value in form for value in known):
@@ -1523,8 +1526,11 @@ class WebToolBox:
 
     async def run(self, call: ToolCall, *, deadline: float) -> ToolResult:
         result, source = await self._dispatch(call, deadline)
-        text, _ = comments.without_key_like_strings(result.text, self.secrets)
-        return replace(result, text=as_data(source, text, self.boundary))
+        # The characters as_data removes go first, so none can split a secret past the scrub; the
+        # scrub runs again on the wrapped text, whose defused lines and label can be rewritten.
+        text, _ = comments.without_key_like_strings(_plain(result.text), self.secrets)
+        wrapped, _ = comments.without_key_like_strings(as_data(source, text, self.boundary), self.secrets)
+        return replace(result, text=wrapped)
 
     async def _dispatch(self, call: ToolCall, deadline: float) -> tuple[ToolResult, str]:
         arguments = call.arguments if isinstance(call.arguments, dict) else {}

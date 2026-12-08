@@ -640,6 +640,34 @@ class CrowdAndSecrets(WebCase):
         self.assertEqual(result.kind, "refused")
         self.assertEqual(web.requests, [])
 
+    def test_a_secret_split_by_a_character_as_data_removes_is_still_scrubbed(self):
+        secret = "SYNTHETIC-secret-value-1234"
+        key_like = "sk-" + "SYNTHETIC" + "x" * 16
+        gaps = {"zero-width space": chr(0x200B), "soft hyphen": chr(0xAD), "NUL": chr(0), "backspace": chr(8),
+                "variation selector": chr(0xFE0F)}
+        for name, gap in gaps.items():
+            with self.subTest(name):
+                body = f"Harvest: 42. {secret[:10]}{gap}{secret[10:]} and {key_like[:10]}{gap}{key_like[10:]}."
+                routes = {"www.example.org/leak": page(body, "text/plain; charset=utf-8")}
+                call = ToolCall("call_1", FETCH_TOOL, {"url": "https://www.example.org/leak"}, "{}")
+                result, _, _ = self.toolbox_run(call, routes, secrets=[secret])
+                self.assertTrue(result.ok, result.text)
+                self.assertNotIn(secret, result.text)
+                self.assertNotIn(key_like, result.text)
+                self.assertEqual(result.text.count("[removed: key-like string]"), 2)
+                self.assertIn("Harvest: 42.", result.text)
+                self.assertEqual(outgoing_refused(f"news {secret[:10]}{gap}{secret[10:]}", [secret]),
+                                 "refused: the request holds a secret")
+
+        async def runner(code, status, *, limits, secrets, gate):
+            return PythonRun(text="x=" + secret[:10] + chr(0) + secret[10:], ok=True, kind="ok")
+
+        on = SandboxStatus(on=True, why="SYNTHETIC on")
+        result, _, _ = self.toolbox_run(ToolCall("call_1", PYTHON_TOOL, {"code": "print(1)"}, "{}"),
+                                        python_status=on, python_runner=runner, secrets=[secret])
+        self.assertNotIn(secret, result.text)
+        self.assertIn("[removed: key-like string]", result.text)
+
     def test_output_scrubbed_of_key_like_strings(self):
         secret = "SYNTHETIC-secret-value-1234"
         key_like = "sk-" + "SYNTHETIC" + "x" * 16
