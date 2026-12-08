@@ -586,6 +586,9 @@ def url_refused(url: str) -> str | None:
 
 
 Address = ipaddress.IPv4Address | ipaddress.IPv6Address
+# (rule) RFC 6052's well-known NAT64 prefix: the last 32 bits are the IPv4 address a gateway reaches.
+# Python counts the prefix as global, so the address it carries is checked.
+NAT64_PREFIX = ipaddress.IPv6Network("64:ff9b::/96")
 
 
 def address_refused(address: Address) -> str | None:
@@ -598,6 +601,8 @@ def address_refused(address: Address) -> str | None:
             candidates.append(address.sixtofour)
         if address.teredo is not None:
             candidates.append(address.teredo[1])
+        if address in NAT64_PREFIX:
+            candidates.append(ipaddress.IPv4Address(int(address) & 0xFFFFFFFF))
     for candidate in candidates:
         if not candidate.is_global or candidate.is_multicast:
             return "refused: the host name leads to an address that is not public"

@@ -356,6 +356,18 @@ class MetaculusRefused(WebCase):
         self.assertEqual(result.kind, "refused")
         self.assertEqual(len(web.requests), 1)
 
+    def test_nat64_addresses_are_read_for_the_ipv4_address_they_carry(self):
+        # (c) They carry 127.0.0.1, 169.254.169.254 and 10.0.0.1.
+        for address in ("64:ff9b::7f00:1", "64:ff9b::a9fe:a9fe", "64:ff9b::a00:1"):
+            with self.subTest(address):
+                self.assertIsNotNone(web_tools.address_refused(ipaddress.ip_address(address)))
+                resolver = FakeResolver({"www.example.org": (address,)})
+                result, web, _ = self.fetch("https://www.example.org/a", {"www.example.org/a": page("<p>x</p>")},
+                                            resolver=resolver)
+                self.assertEqual((result.kind, web.requests), ("refused", []))
+        # (c) 64:ff9b::5db8:d822 carries 93.184.216.34, a public address.
+        self.assertIsNone(web_tools.address_refused(ipaddress.ip_address("64:ff9b::5db8:d822")))
+
     def test_mirror_and_archive_copies_refused_whole(self):
         routes = {
             "www.example.org/mirror": page(page_of("mirror.html")),
