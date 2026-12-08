@@ -78,6 +78,8 @@ KINDS: dict[str, tuple[str, str]] = {
     "weak_forecast": ("error", "A last-resort forecast was sent on one question"),
     "degraded": ("warning", "Question forecast on the cheaper path"),
     "comment_missing": ("error", "Forecast stands without its comment"),
+    # L6: the credit left covers under 14 days at the last 7 days' spending.
+    "credit_runway": ("error", "OpenRouter credit runs short"),
     # L4: one model answered empty three times in a row (metered_llm.py).
     "empty_answers": ("error", "A model answered empty three times in a row"),
     # L4: research or a parse failed and the second lab did it instead.
@@ -107,7 +109,9 @@ KINDS: dict[str, tuple[str, str]] = {
 # time it happens, as before.
 # An overdue question (the watchdog) is said once a day per question too: a
 # question the cap skips stays overdue in every run until it is forecast.
-ONCE_A_DAY: frozenset[str] = frozenset({"season_empty", "forecast_overdue", "question_given_up"})
+ONCE_A_DAY: frozenset[str] = frozenset(
+    {"season_empty", "forecast_overdue", "question_given_up", "credit_runway"}
+)
 
 _SAFE_DETAIL = re.compile(r"[^A-Za-z0-9 .,:;()$%/_=+\-']")
 

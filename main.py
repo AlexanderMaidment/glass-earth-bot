@@ -186,6 +186,7 @@ from spend import (
     question_reservation_from_env,
     side_allowance_from_env,
     spend_log_paths,
+    utc_day,
     worst_case_call_cost,
 )
 
@@ -3085,12 +3086,16 @@ def _run_listing_test(season: Season, pulse_on: bool) -> None:
         client.get_all_open_questions_from_tournament,
         pulse_on=pulse_on,
         error_kind=error_kind,
+        now=_utc_now(),
     )
     for line in lines:
         show(line.text())
     if problems:
         raise SystemExit("Listing test failed: " + "; ".join(problems) + ".")
-    show("Listing test passed: the season tournament has open questions and each carries a prize value.")
+    show(
+        "Listing test passed: the season tournament has open questions and each carries a prize value. "
+        "The rest of the day-1 checklist is in SEASON_DAY1.md."
+    )
 
 
 async def _forecast_target(
@@ -3231,6 +3236,8 @@ def run(
         dry_run=not publish_to_metaculus,
         github_actions=github_actions,
         enabled=alerts_on,
+        # The bot's clock, so that a once-a-day alert keeps the bot's day.
+        clock=_utc_now,
     )
     # A spend-log line that cannot be read no longer stops the run (spend.py):
     # it is skipped, counted against today's cap if it could be today's, and
@@ -3249,6 +3256,18 @@ def run(
                 f"Line {bad.line} of {bad.path} cannot be read; it lies between earlier days' "
                 "lines, so it is skipped and not counted"
             )
+
+    # L6: the days the credit left covers at the last 7 days' spending
+    # (credit.py), raised once a UTC day. An Unknown credit or no spending on
+    # record raises nothing, and a check that fails never stops the run.
+    try:
+        runway = credit.runway_warning(key_credit, credit.daily_burn(read_paths, utc_day(_utc_now())))
+    except Exception as error:
+        runway = None
+        logger.warning(f"The credit runway check was skipped: {type(error).__name__}")
+    if runway is not None:
+        credit.say_runway(runway, step_summary=step_summary, out=show)
+        alert_book.add("credit_runway", detail=credit.RUNWAY_DETAIL)
 
     # Configure the bot. The models are set at the top of this file and in
     # routing.py (DEFAULT_FORECASTER, HIGH_VALUE_FORECASTER).

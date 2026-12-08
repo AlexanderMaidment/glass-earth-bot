@@ -31,7 +31,9 @@ A value the bot cannot use stops the run before it spends, like every other
 setting. The day-1 listing test (python main.py --list-only, or the "Day-1
 listing test" workflow) lists each tournament with these settings, calls no
 model, posts nothing, and fails unless the season tournament returns open
-questions that carry a prize value.
+questions that carry a prize value and the newest of them opened in the last
+STALE_AFTER_DAYS days (L6: an older one means the setting most likely still
+names last season). SEASON_DAY1.md has the whole day-1 checklist.
 """
 
 from __future__ import annotations
@@ -39,6 +41,7 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
@@ -281,19 +284,39 @@ class ListingLine:
         )
 
 
+# The day-1 listing test's check for a past season's tournament (L6): while a
+# season runs, new questions open every few days, so a season tournament
+# whose newest open question opened longer ago than this most likely belongs
+# to last season.
+STALE_AFTER_DAYS = 7
+
+
+def _newest_open_time(questions: Sequence[Any]) -> datetime | None:
+    """The latest open time among the questions (a time without a zone is UTC), or None."""
+    times = [
+        moment if moment.tzinfo is not None else moment.replace(tzinfo=timezone.utc)
+        for moment in (getattr(question, "open_time", None) for question in questions)
+        if isinstance(moment, datetime)
+    ]
+    return max(times) if times else None
+
+
 def listing_test(
     season: Season,
     list_open: Callable[[int | str], Sequence[Any]],
     *,
     pulse_on: bool,
     error_kind: Callable[[BaseException], str] = lambda error: type(error).__name__,
+    now: datetime | None = None,
 ) -> tuple[list[ListingLine], list[str]]:
     """
     The day-1 listing test: list each tournament once and count. Returns the
     lines and the problems (empty when the test passes). It fails when a
-    listing fails, when the season tournament has no open question, or when
-    its questions carry no prize value. MiniBench and Market Pulse may be
-    between rounds, so an empty listing there is said and is not a failure.
+    listing fails, when the season tournament has no open question, when its
+    questions carry no prize value, or when its newest open question opened
+    more than STALE_AFTER_DAYS before now (L6). MiniBench and Market Pulse may
+    be between rounds, so an empty listing there is said and is not a
+    failure.
     """
     lines: list[ListingLine] = []
     problems: list[str] = []
@@ -325,4 +348,12 @@ def listing_test(
                     f"{len(questions) - priced} of {len(questions)} season questions have no prize value, "
                     f"so they rank as low value behind the daily cap: add their slug to {PRIZES_ENV}"
                 )
+            newest = _newest_open_time(questions)
+            if newest is not None:
+                age = (now if now is not None else datetime.now(timezone.utc)) - newest
+                if age > timedelta(days=STALE_AFTER_DAYS):
+                    problems.append(
+                        f"the season tournament's newest open question opened {age.days} days ago, "
+                        f"so {SEASON_ENV} may name a past season"
+                    )
     return lines, problems

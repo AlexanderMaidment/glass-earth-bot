@@ -62,6 +62,8 @@ ALLOWED_STARTS = (
     # The second lab switch (main.second_lab_text, L4): on or off, no content.
     "Second lab: ",
     "OpenRouter credit left on the bot's key: ",
+    # The runway warning (credit.py, L6): amounts and days only.
+    "OpenRouter credit runs short: ",
     "::warning title=Low OpenRouter credit::",
     "Daily cap: ",
     # The cap's two parts (spend.py, SpendMeter.describe_split): amounts only.
