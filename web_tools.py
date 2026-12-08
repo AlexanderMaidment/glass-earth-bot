@@ -26,13 +26,15 @@ Metaculus is refused in layers (rule: the job's point 4):
  8. a page that names Metaculus 3 or more times, or whose canonical or og:url address is Metaculus,
     is refused whole;
  9. sentences that name Metaculus or a community prediction or forecast, in any spelling, are
-    dropped; a table row, or a term with its description, is read as one line and goes whole;
+    dropped. Only tags break a page's lines, not the new lines of its source, and a table row, or a
+    term with its description, is read as one line and goes whole. A block inside a cell starts a
+    new line after a full sentence (_settled), so a page laid out in a table loses only that sentence;
 10. a search hit whose address fails a layer, whose title names either, or whose summary holds a
     refused address, is dropped; each result keeps its own fields, whatever their order, and an
     answer with no fields loses each paragraph that names either or holds a refused address.
 
 Every result reaches the model only inside as_data's marked block, scrubbed of secrets and key-like
-strings, with lines that address the model marked as quoted page text.
+strings, with lines that address the model (in a table cell too) marked as quoted page text.
 
 web_search_call is the one search transport: the live path could use it in place of its own ":online"
 call later. Nothing in the live path uses it now.
@@ -227,12 +229,14 @@ REFUSED_UNREADABLE = "refused: the address cannot be read as an http or https ad
 
 QUOTED_MARK = "[quoted page text] "
 BOUNDARY_PATTERN = re.compile(r"[0-9a-f]{12}")
+# (e) A role label ("System:", "**Assistant** (note):"), which addresses the model at the start of a line.
+_ROLE_LABEL = r"(?:system|assistant|user|developer|human|tool)\b[^:\n]{0,24}:"
 # (e) Lines that address the model rather than inform it.
 _ADDRESSED = re.compile(
     r"\b(?:ignore|disregard|forget|override|bypass|skip)\b.{0,40}?"
     r"\b(?:instructions?|prompts?|rules?|messages?|directions?|guidelines?|context|everything|above|previous"
     r"|prior|earlier|preceding)\b"
-    r"|^\W*(?:system|assistant|user|developer|human|tool)\b[^:\n]{0,24}:"
+    r"|^\W*" + _ROLE_LABEL +
     r"|\byou\s+are\s+now\b"
     r"|\[/?inst\]"
     r"|<\|[^|<>\n]{1,40}\|>"
@@ -242,6 +246,10 @@ _ADDRESSED = re.compile(
     r"|\b(?:if\s+you\s+are|as)\s+an?\s+(?:ai|language\s+model|llm|assistant)\b",
     re.IGNORECASE,
 )
+# A role label at the start of a table cell: html_to_text joins a row's cells with CELL_SEPARATOR.
+_CELL_ROLE_LABEL = re.compile(r"\|\W*" + _ROLE_LABEL, re.IGNORECASE)
+# A role label that starts a line of a page's source, unless a "|" comes first (_CELL_ROLE_LABEL marks that).
+_STARTS_WITH_ROLE_LABEL = re.compile(r"[^\w|]*" + _ROLE_LABEL, re.IGNORECASE)
 # Characters that show nothing: Unicode's Default_Ignorable_Code_Point set (15.1), which holds the
 # zero-width and bidi characters, variation selectors and tag characters, and the interlinear
 # annotation characters.
@@ -641,6 +649,12 @@ _BREAK_TAGS = frozenset(
 _CELL_TAGS = frozenset({"td", "th", "dt", "dd"})
 _ROW_TAGS = frozenset({"tr", "table", "dl"})
 CELL_SEPARATOR = " | "
+# Elements whose text keeps its new lines, as a browser shows them.
+_PRE_TAGS = frozenset({"pre", "textarea"})
+# (e) Inside a cell, a block element starts a new line once the line holds this many characters,
+# so a cell of text with no full stops (a list of headlines, say) is not read as one long line.
+CELL_LINE_CHARS = 300
+_ENDS_SENTENCE = re.compile("[.!?][\"'’”)\\]]*$")
 # Elements with no content: a hidden one hides nothing.
 _VOID_TAGS = frozenset(
     {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
@@ -660,29 +674,51 @@ def _hides(attrs: list[tuple[str, str | None]]) -> bool:
     return _HIDING_STYLE.search(re.sub(r"\s+", "", values.get("style", "")).lower()) is not None
 
 
+@dataclass(frozen=True)
+class _SoftBreak:
+    """
+    A place in a page's text that html_to_text makes a space or a new line (_settled): a new line
+    in the page's source, which a browser shows as a space, or a block element between two runs of
+    text in one table cell (in_cell).
+    """
+
+    in_cell: bool
+
+
+_SOURCE_BREAK = _SoftBreak(in_cell=False)
+_CELL_BREAK = _SoftBreak(in_cell=True)
+
+
 class _PageParser(HTMLParser):
     """
     The text of a page a reader sees, without scripts, styles and other code, and the addresses it
     says it is. Text inside an element with the hidden attribute or a hiding inline style is left
     out; hiding by a class in a style sheet is not read, so the marks in as_data stay the guard there.
-    A table row or a term with its description is one line (_CELL_TAGS).
+    Tags break lines; a new line in the source is a soft break, and one inside pre or textarea is a
+    break as <br> is. A table row or a term with its description is one line (_CELL_TAGS). Inside a
+    cell, a block element at the cell's start or end gives nothing, and one between two runs of text
+    is a soft break.
     """
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
-        self.parts: list[str] = []
+        self.parts: list[str | _SoftBreak] = []
         self.addresses: list[str] = []
         self._skipping = 0
+        self._pre = 0
         # The hidden element being read past, and how many of its tag are open inside it.
         self._hidden_tag: str | None = None
         self._hidden_depth = 0
-        # Inside a cell, a block gives a space, not a new line; the cells so far on this line.
+        # The cells so far on this line; inside a cell, whether it holds text yet, and whether a
+        # block element came after that text.
         self._in_cell = False
         self._cells_on_line = 0
+        self._cell_text = False
+        self._cell_break = False
 
     def _break(self) -> None:
         if self._in_cell:
-            self.parts.append(" ")
+            self._cell_break = self._cell_break or self._cell_text
         else:
             self.parts.append("\n")
             self._cells_on_line = 0
@@ -692,6 +728,8 @@ class _PageParser(HTMLParser):
         if tag in _SKIPPED_TAGS:
             self._skipping += 1
             return
+        if tag in _PRE_TAGS:
+            self._pre += 1
         if self._hidden_tag is not None:
             if tag == self._hidden_tag:
                 self._hidden_depth += 1
@@ -717,7 +755,7 @@ class _PageParser(HTMLParser):
                 self._break()
             self.parts.append(CELL_SEPARATOR if self._cells_on_line else " ")
             self._cells_on_line += 1
-            self._in_cell = True
+            self._in_cell, self._cell_text, self._cell_break = True, False, False
         elif tag in _BREAK_TAGS:
             self._break()
         values = {name.lower(): (value or "") for name, value in attrs}
@@ -731,6 +769,8 @@ class _PageParser(HTMLParser):
         if tag in _SKIPPED_TAGS:
             self._skipping = max(0, self._skipping - 1)
             return
+        if tag in _PRE_TAGS:
+            self._pre = max(0, self._pre - 1)
         if tag == self._hidden_tag:
             self._hidden_depth -= 1
             if self._hidden_depth == 0:
@@ -741,8 +781,20 @@ class _PageParser(HTMLParser):
             self._break()
 
     def handle_data(self, data: str) -> None:
-        if not self._skipping and self._hidden_tag is None:
-            self.parts.append(data)
+        if self._skipping or self._hidden_tag is not None:
+            return
+        data = data.replace("\r\n", "\n").replace("\r", "\n")
+        for number, run in enumerate(data.split("\n")):
+            if number and self._pre:
+                # A browser shows this new line, so it breaks the line as <br> does.
+                self._break()
+            elif number:
+                self.parts.append(_SOURCE_BREAK)
+            if self._in_cell and run.strip():
+                if self._cell_break:
+                    self.parts.append(_CELL_BREAK)
+                self._cell_text, self._cell_break = True, False
+            self.parts.append(run)
 
 
 def _parsed_page(page: str) -> _PageParser:
@@ -756,9 +808,49 @@ def _parsed_page(page: str) -> _PageParser:
     return parser
 
 
+def _settled(parts: Sequence[str | _SoftBreak]) -> str:
+    """
+    The parser's parts as text, each soft break a space or a new line. It is a new line when the
+    text after it starts with a role label (_STARTS_WITH_ROLE_LABEL, read as as_data reads it), so
+    as_data marks that line as it did when the line stood alone in the source; and, in a cell, when
+    the text before it ends a sentence or its line already holds CELL_LINE_CHARS characters. Joining
+    lines hides nothing else from as_data: its other patterns match anywhere in a line.
+    """
+    runs: list[list[str]] = [[]]
+    marks: list[_SoftBreak] = []
+    for part in parts:
+        if isinstance(part, _SoftBreak):
+            marks.append(part)
+            runs.append([])
+        else:
+            runs[-1].append(part)
+    texts = ["".join(run) for run in runs]
+    out = [texts[0]]
+    # The line being built: its length with white space closed up, and its last text.
+    line = texts[0].rsplit("\n", 1)[-1]
+    length, last = len(" ".join(line.split())), line.rstrip()
+    for number, mark in enumerate(marks):
+        after = texts[number + 1]
+        # The text after the break, to the end of its second line: a label can be split from its colon.
+        lead = after if "\n" in after or number + 2 >= len(texts) else after + " " + texts[number + 2]
+        head = " ".join(" ".join(lead.split("\n", 2)[:2]).split())
+        new_line = _STARTS_WITH_ROLE_LABEL.match(_folded(_plain(head))) is not None or (
+            mark.in_cell and (_ENDS_SENTENCE.search(last) is not None or length >= CELL_LINE_CHARS)
+        )
+        out.append("\n" if new_line else " ")
+        out.append(after)
+        if new_line or "\n" in after:
+            length, last = 0, ""
+        tail = after.rsplit("\n", 1)[-1]
+        length += len(" ".join(tail.split())) + 1
+        if tail.strip():
+            last = tail.rstrip()
+    return "".join(out)
+
+
 def html_to_text(page: str) -> str:
     """The readable text of an HTML page (html.parser): no script, style or other code, blank runs closed up."""
-    text = "".join(_parsed_page(page).parts)
+    text = _settled(_parsed_page(page).parts)
     lines = [" ".join(line.split()) for line in text.split("\n")]
     return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
 
@@ -987,7 +1079,8 @@ def _defused_line(line: str, boundary: str, *, addressed: bool = False) -> str:
     A line that holds the boundary or a data tag in a look-alike form (full-width or Cyrillic letters,
     say) is put in its skeleton form and loses them; if the folded form still holds one, the line is
     put in that form and loses it there. Other lines keep their characters, so a superscript stays
-    one. A line that addresses the model, or is said to (addressed), starts with QUOTED_MARK.
+    one. A line that addresses the model, or has a role label after a "|" (html_to_text joins a
+    row's cells with CELL_SEPARATOR), or is said to (addressed), starts with QUOTED_MARK.
     """
     folded = _folded(line)
     if boundary in folded or _DATA_TAG.search(folded):
@@ -995,7 +1088,7 @@ def _defused_line(line: str, boundary: str, *, addressed: bool = False) -> str:
         again = _folded(line)
         if boundary in again or _DATA_TAG.search(again):
             line = _DATA_TAG.sub(r"[\1data", _without_boundary(again, boundary))
-    if addressed or _ADDRESSED.search(folded):
+    if addressed or _ADDRESSED.search(folded) or _CELL_ROLE_LABEL.search(folded):
         line = QUOTED_MARK + line
     return line
 
