@@ -21,7 +21,8 @@ Metaculus is refused in layers (rule: the job's point 4):
     each host read as above and as the fetcher connects to it (IDNA with UTS 46 mapping);
  5. a Wayback capture is unwrapped to any depth, and every layer runs again on what it captures;
  6. every redirect hop gets every check again;
- 7. the host's addresses are resolved and must all be global, and the connection goes to the
+ 7. the host's addresses are resolved and must all be global, as must an IPv4 address one carries
+    (mapped, 6to4, Teredo, NAT64, IPv4-compatible or translated), and the connection goes to the
     checked address (pinned), so a DNS rebind cannot move it;
  8. a page that names Metaculus 3 or more times, or whose canonical or og:url address is Metaculus,
     is refused whole;
@@ -613,6 +614,11 @@ Address = ipaddress.IPv4Address | ipaddress.IPv6Address
 # (rule) RFC 6052's well-known NAT64 prefix: the last 32 bits are the IPv4 address a gateway reaches.
 # Python counts the prefix as global, so the address it carries is checked.
 NAT64_PREFIX = ipaddress.IPv6Network("64:ff9b::/96")
+# (rule) Two older forms carry an IPv4 address in their last 32 bits the same way, and Python 3.11
+# counts them as global too: IPv4-compatible addresses (RFC 4291 2.5.5.1, deprecated) and
+# IPv4-translated addresses (RFC 2765).
+IPV4_COMPATIBLE_PREFIX = ipaddress.IPv6Network("::/96")
+IPV4_TRANSLATED_PREFIX = ipaddress.IPv6Network("::ffff:0:0:0/96")
 
 
 def address_refused(address: Address) -> str | None:
@@ -625,7 +631,7 @@ def address_refused(address: Address) -> str | None:
             candidates.append(address.sixtofour)
         if address.teredo is not None:
             candidates.append(address.teredo[1])
-        if address in NAT64_PREFIX:
+        if any(address in prefix for prefix in (NAT64_PREFIX, IPV4_COMPATIBLE_PREFIX, IPV4_TRANSLATED_PREFIX)):
             candidates.append(ipaddress.IPv4Address(int(address) & 0xFFFFFFFF))
     for candidate in candidates:
         if not candidate.is_global or candidate.is_multicast:
