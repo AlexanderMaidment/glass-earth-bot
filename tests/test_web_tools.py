@@ -255,6 +255,33 @@ class MetaculusRefused(WebCase):
             with self.subTest(allowed=allowed):
                 self.assertIsNone(url_refused(allowed))
 
+    def test_each_host_is_checked_in_the_form_the_fetcher_connects_to(self):
+        def outlined(word: str) -> str:
+            # Outlined Latin letters (Unicode 16): this Python's NFKC keeps them; IDNA's UTS 46 maps them to ASCII.
+            return "".join(chr(0x1CCD6 + ord(c) - ord("a")) for c in word)
+
+        for host in (f"www.{outlined('metaculus')}.com", "www.meta" + chr(0x034F) + "culus.com"):
+            url = f"https://{host}/api/posts/1/"
+            with self.subTest(ascii(host)):
+                self.assertEqual(web_tools._ascii_host(host), "www.metaculus.com")
+                self.assertEqual(url_refused(url), REFUSED_METACULUS)
+                self.assertEqual(web_tools.metaculus_reason(url), REFUSED_METACULUS)
+                routes = {"www.metaculus.com/api/posts/1/": page('{"SYNTHETIC": [0.8123]}', "application/json")}
+                result, web, resolver = self.fetch(url, routes)
+                self.assertEqual(result.kind, "refused")
+                self.assertEqual((web.requests, resolver.asked), ([], []))
+                self.assertEqual(kept_hits([Hit(url, "SYNTHETIC", "x", None)]), ([], 1))
+        self.assertIsNotNone(url_refused(f"https://{outlined('archive')}.ph/AbCdE"))
+        # A capture host in another form is unwrapped, so what it captures is checked too.
+        full_width = "".join(chr(0xFF41 + ord(c) - ord("a")) for c in "web")
+        for host in (f"{full_width}.archive.org", "we" + chr(0x200B) + "b.archive.org", f"{outlined('web')}.archive.org"):
+            url = f"https://{host}/web/2026/https://archive.ph/AbCdE"
+            with self.subTest(ascii(host)):
+                self.assertEqual(innermost_url(url), "https://archive.ph/AbCdE")
+                self.assertIsNotNone(url_refused(url))
+                result, web, _ = self.fetch(url, {"web.archive.org/web/2026/https://archive.ph/AbCdE": page("<p>81%</p>")})
+                self.assertEqual((result.kind, web.requests), ("refused", []))
+
     def test_metaculus_refused_after_a_redirect(self):
         routes = {
             "www.example.org/go": redirect("https://www.metaculus.com/questions/1/"),

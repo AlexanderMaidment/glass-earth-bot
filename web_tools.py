@@ -17,7 +17,8 @@ Metaculus is refused in layers (rule: the job's point 4):
     those, IDNA labels decoded, no trailing dot, no user name;
  2. "metaculus" anywhere in it is refused;
  3. so is a base64 run in it that decodes to text holding "metaculus";
- 4. so are the refused hosts (exactly or as a parent domain), private suffixes and IP literals;
+ 4. so are the refused hosts (exactly or as a parent domain), private suffixes and IP literals,
+    each host read as above and as the fetcher connects to it (IDNA with UTS 46 mapping);
  5. a Wayback capture is unwrapped to any depth, and every layer runs again on what it captures;
  6. every redirect hop gets every check again;
  7. the host's addresses are resolved and must all be global, and the connection goes to the
@@ -441,14 +442,30 @@ def normalised_url(url: str) -> str | None:
     return address.normal if address is not None else None
 
 
-def _capture_inner(url: str) -> str | None:
-    """The address a Wayback capture is a copy of, or None when the address is not a capture."""
+def _connection_host(url: str) -> str | None:
+    """
+    The host the fetcher connects to (_ascii_host: IDNA with UTS 46 mapping, which drops and maps
+    characters that NFKC keeps), read as the checks read hosts. None when it cannot be read.
+    """
     try:
-        parts = urllib.parse.urlsplit(url)
-        host = (parts.hostname or "").rstrip(".")
+        hostname = urllib.parse.urlsplit(url.strip()).hostname
     except ValueError:
         return None
-    if host not in CAPTURE_HOSTS:
+    ascii_host = _ascii_host(hostname)
+    return _host_text(ascii_host) if ascii_host else None
+
+
+def _capture_inner(url: str) -> str | None:
+    """
+    The address a Wayback capture is a copy of, or None when the address is not a capture. The host
+    is matched as the checks read it and as the fetcher connects to it.
+    """
+    try:
+        parts = urllib.parse.urlsplit(url)
+        hostname = parts.hostname or ""
+    except ValueError:
+        return None
+    if not {_host_text(hostname) if hostname else None, _connection_host(url)} & set(CAPTURE_HOSTS):
         return None
     match = re.match(r"^/web/[^/]*/(.+)$", parts.path, re.DOTALL)
     if match is None:
@@ -509,6 +526,9 @@ def _base64_names_metaculus(url: str) -> bool:
 def _names_metaculus(url: str, address: _Address | None) -> bool:
     if address is not None and "metaculus" in address.normal:
         return True
+    connection = _connection_host(url)
+    if connection is not None and "metaculus" in connection:
+        return True
     return "metaculus" in _folded(_decoded(url)) or _base64_names_metaculus(url)
 
 
@@ -544,7 +564,10 @@ def metaculus_reason(url: str) -> str | None:
 
 
 def url_refused(url: str) -> str | None:
-    """Why the tools will not read this address (layers 1 to 5), or None when they may."""
+    """
+    Why the tools will not read this address (layers 1 to 5), or None when they may. Each host is
+    checked as the checks read it and as the fetcher connects to it.
+    """
     levels, too_deep = _levels(url)
     if too_deep:
         return "refused: archive captures nested too deep"
@@ -552,11 +575,13 @@ def url_refused(url: str) -> str | None:
         address = _read_address(level)
         if _names_metaculus(level, address):
             return REFUSED_METACULUS
-        if address is None:
+        connection = _connection_host(level)
+        if address is None or connection is None:
             return REFUSED_UNREADABLE
-        reason = _host_refused(address.host)
-        if reason is not None:
-            return reason
+        for host in dict.fromkeys((address.host, connection)):
+            reason = _host_refused(host)
+            if reason is not None:
+                return reason
     return None
 
 
