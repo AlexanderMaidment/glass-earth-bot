@@ -620,28 +620,62 @@ _BREAK_TAGS = frozenset(
         "pre", "section", "table", "td", "th", "title", "tr", "ul",
     }
 )
+# Elements with no content: a hidden one hides nothing.
+_VOID_TAGS = frozenset(
+    {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+)
+# (e) An inline style that keeps a reader from seeing the text, read with no white space and in lower case.
+_HIDING_STYLE = re.compile(
+    r"(?:^|;)(?:display:none|(?:content-)?visibility:(?:hidden|collapse)"
+    r"|opacity:(?:0+\.?0*|\.0+)%?(?:;|!|$)|font-size:(?:0+\.?0*|\.0+)[a-z%]*(?:;|!|$))"
+)
+
+
+def _hides(attrs: list[tuple[str, str | None]]) -> bool:
+    """An element a browser does not show: the hidden attribute, or a hiding inline style."""
+    values = {name.lower(): (value or "") for name, value in attrs}
+    if "hidden" in values:
+        return True
+    return _HIDING_STYLE.search(re.sub(r"\s+", "", values.get("style", "")).lower()) is not None
 
 
 class _PageParser(HTMLParser):
-    """The text of a page, without scripts, styles and other code, and the addresses it says it is."""
+    """
+    The text of a page a reader sees, without scripts, styles and other code, and the addresses it
+    says it is. Text inside an element with the hidden attribute or a hiding inline style is left
+    out; hiding by a class in a style sheet is not read, so the marks in as_data stay the guard there.
+    """
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
         self.addresses: list[str] = []
         self._skipping = 0
+        # The hidden element being read past, and how many of its tag are open inside it.
+        self._hidden_tag: str | None = None
+        self._hidden_depth = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag = tag.lower()
         if tag in _SKIPPED_TAGS:
             self._skipping += 1
             return
+        if self._hidden_tag is not None:
+            if tag == self._hidden_tag:
+                self._hidden_depth += 1
+        elif tag not in _VOID_TAGS and _hides(attrs):
+            self._hidden_tag, self._hidden_depth = tag, 1
         self._note(tag, attrs)
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag = tag.lower()
-        if tag not in _SKIPPED_TAGS:
+        if tag in _SKIPPED_TAGS:
+            return
+        if tag in _VOID_TAGS:
             self._note(tag, attrs)
+        else:
+            # HTML ignores the slash on an element that is not void: <div hidden/> opens a hidden div.
+            self.handle_starttag(tag, attrs)
 
     def _note(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag in _BREAK_TAGS:
@@ -657,11 +691,15 @@ class _PageParser(HTMLParser):
         if tag in _SKIPPED_TAGS:
             self._skipping = max(0, self._skipping - 1)
             return
+        if tag == self._hidden_tag:
+            self._hidden_depth -= 1
+            if self._hidden_depth == 0:
+                self._hidden_tag = None
         if tag in _BREAK_TAGS:
             self.parts.append("\n")
 
     def handle_data(self, data: str) -> None:
-        if not self._skipping:
+        if not self._skipping and self._hidden_tag is None:
             self.parts.append(data)
 
 

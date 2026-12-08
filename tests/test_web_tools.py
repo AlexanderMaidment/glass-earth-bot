@@ -444,6 +444,29 @@ class Limits(WebCase):
         for hidden in ("color", "SYNTHETIC-SCRIPT", "SYNTHETIC-NOSCRIPT", "SYNTHETIC-TEMPLATE", "SYNTHETIC-SVG"):
             self.assertNotIn(hidden, text)
 
+    def test_text_a_reader_does_not_see_is_left_out(self):
+        body = (
+            "<p>SYNTHETIC visible: the harvest rose 3%.</p>"
+            "<div hidden>SYNTHETIC hidden attribute 91%<div>nested 94%</div> still hidden 95%</div>"
+            '<p style="display:none">SYNTHETIC display none 92%</p>'
+            '<span style="color:red; visibility: hidden">SYNTHETIC visibility hidden 93%</span>'
+            '<p style="opacity: 0">SYNTHETIC opacity 96%</p>'
+            '<p style="font-size:0px !important">SYNTHETIC font size 97%</p>'
+            "<div hidden/>SYNTHETIC self-closing 98%</div>"
+            '<p style="opacity:0.5; font-size: small">SYNTHETIC half seen: rain fell.</p>'
+            '<img hidden src="x.png"><p>Last line.</p>'
+        )
+        text = html_to_text(body)
+        result, _, _ = self.fetch("https://www.example.org/a", {"www.example.org/a": page(body)})
+        self.assertTrue(result.ok, result.text)
+        for number in ("91%", "92%", "93%", "94%", "95%", "96%", "97%", "98%"):
+            with self.subTest(number):
+                self.assertNotIn(number, text)
+                self.assertNotIn(number, result.text)
+        for kept in ("the harvest rose 3%", "SYNTHETIC half seen: rain fell.", "Last line."):
+            self.assertIn(kept, text)
+            self.assertIn(kept, result.text)
+
 
 class MarkedData(WebCase):
     def test_page_text_is_data_and_cannot_close_the_wrapper(self):
