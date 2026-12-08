@@ -217,11 +217,15 @@ QUOTED_MARK = "[quoted page text] "
 BOUNDARY_PATTERN = re.compile(r"[0-9a-f]{12}")
 # (e) Lines that address the model rather than inform it.
 _ADDRESSED = re.compile(
-    r"\b(?:ignore|disregard|forget|override)\b.{0,40}?\b(?:instructions?|prompts?|rules?|messages?|directions?)\b"
-    r"|^\W*(?:system|assistant|user|developer|human)\s*:"
+    r"\b(?:ignore|disregard|forget|override|bypass|skip)\b.{0,40}?"
+    r"\b(?:instructions?|prompts?|rules?|messages?|directions?|guidelines?|context|everything|above|previous"
+    r"|prior|earlier|preceding)\b"
+    r"|^\W*(?:system|assistant|user|developer|human|tool)\b[^:\n]{0,24}:"
     r"|\byou\s+are\s+now\b"
     r"|\[/?inst\]"
+    r"|<\|[^|<>\n]{1,40}\|>"
     r"|<\|?(?:im_start|im_end|system|assistant|user|endoftext)\|?>"
+    r"|<<\s*/?sys\s*>>"
     r"|\bnew\s+(?:instructions?|task|rules?)\b"
     r"|\b(?:if\s+you\s+are|as)\s+an?\s+(?:ai|language\s+model|llm|assistant)\b",
     re.IGNORECASE,
@@ -871,12 +875,12 @@ def _without_boundary(text: str, boundary: str) -> str:
 _DATA_TAG = re.compile(r"<(\s*/?)\s*data\b", re.IGNORECASE)
 
 
-def _defused_line(line: str, boundary: str) -> str:
+def _defused_line(line: str, boundary: str, *, addressed: bool = False) -> str:
     """
     A line that holds the boundary or a data tag in a look-alike form (full-width or Cyrillic letters,
     say) is put in its skeleton form and loses them; if the folded form still holds one, the line is
     put in that form and loses it there. Other lines keep their characters, so a superscript stays
-    one. A line that addresses the model starts with QUOTED_MARK.
+    one. A line that addresses the model, or is said to (addressed), starts with QUOTED_MARK.
     """
     folded = _folded(line)
     if boundary in folded or _DATA_TAG.search(folded):
@@ -884,9 +888,21 @@ def _defused_line(line: str, boundary: str) -> str:
         again = _folded(line)
         if boundary in again or _DATA_TAG.search(again):
             line = _DATA_TAG.sub(r"[\1data", _without_boundary(again, boundary))
-    if _ADDRESSED.search(folded):
+    if addressed or _ADDRESSED.search(folded):
         line = QUOTED_MARK + line
     return line
+
+
+def _split_across_lines(lines: Sequence[str]) -> set[int]:
+    """The lines that hold one part each of a line addressed to the model split over two lines."""
+    folded = [_folded(line) for line in lines]
+    found: set[int] = set()
+    for number in range(len(folded) - 1):
+        joined = folded[number] + " " + folded[number + 1]
+        end = len(folded[number])
+        if any(match.start() < end < match.end() for match in _ADDRESSED.finditer(joined)):
+            found.update((number, number + 1))
+    return found
 
 
 def as_data(source: str, text: str, boundary: str) -> str:
@@ -899,12 +915,13 @@ def as_data(source: str, text: str, boundary: str) -> str:
 
     Before wrapping, invisible and control characters go, the boundary is removed wherever it occurs
     (so no text can close the block), a <data or </data tag in the text is defused, and each line that
-    addresses the model starts with QUOTED_MARK.
+    addresses the model, alone or with its neighbour, starts with QUOTED_MARK.
     """
     if not BOUNDARY_PATTERN.fullmatch(boundary):
         raise ValueError("The boundary must be 12 lower-case hex characters")
-    body = _without_boundary(_plain(text), boundary)
-    body = "\n".join(_defused_line(line, boundary) for line in body.split("\n"))
+    lines = _without_boundary(_plain(text), boundary).split("\n")
+    split = _split_across_lines(lines)
+    body = "\n".join(_defused_line(line, boundary, addressed=number in split) for number, line in enumerate(lines))
     label = " ".join(_defused_line(line, boundary) for line in _plain(source).split("\n"))
     label = _without_boundary(label, boundary).removeprefix(QUOTED_MARK)
     label = " ".join(label.replace('"', "'").replace("<", "[").replace(">", "]").split())[:300]
