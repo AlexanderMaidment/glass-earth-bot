@@ -782,6 +782,40 @@ class Search(WebCase):
         self.assertLessEqual(Decimal(line["worst_case_usd"]), search.worst_case_usd())
         self.assertLessEqual(estimate_tokens(SEARCH_PROMPT.format(query="x" * QUERY_MAX_CHARS)), SEARCH_PROMPT_TOKENS)
 
+    def test_each_result_keeps_its_own_address_and_a_free_form_answer_is_read_by_paragraph(self):
+        address_first = (
+            "Address: https://www.metaculus.com/questions/1/\nTitle: Will the SYNTHETIC event happen?\nDate: unknown\n"
+            "Summary: Forecasters on the question page put it at 81%.\n\n"
+            "Address: https://www.example.org/harvest\nTitle: SYNTHETIC harvest news\nDate: 2026-12-01\n"
+            "Summary: The SYNTHETIC harvest was 42 million tonnes.\n"
+        )
+        no_blank_lines = address_first.replace("\n\n", "\n")
+        bare_address = (
+            "Title: Will the SYNTHETIC event happen?\nhttps://archive.ph/AbCdE\nSummary: It stands at 81%.\n\n"
+            "Title: SYNTHETIC copy\nAddress: https://www.example.org/copy\nSummary: See https://archive.ph/XyZ for 81%.\n\n"
+            "Title: SYNTHETIC harvest news\nAddress: https://www.example.org/harvest\n"
+            "Summary: The SYNTHETIC harvest was 42 million tonnes.\n"
+        )
+        free_form = (
+            "1. Will the SYNTHETIC event happen?\nhttps://www.metaculus.com/questions/1/\n"
+            "Forecasters on the question page put it at 81%.\n\n"
+            "2. SYNTHETIC harvest news, https://www.example.org/harvest\nThe SYNTHETIC harvest was 42 million tonnes.\n"
+        )
+        for name, answer in (("address first", address_first), ("no blank lines", no_blank_lines),
+                             ("a bare address", bare_address), ("free form", free_form)):
+            with self.subTest(name):
+                call = ToolCall("call_1", "search_web", {"query": "SYNTHETIC event 2027"}, "{}")
+                result, _, _ = self.toolbox_run(call, search=FakeSearch(answer))
+                self.assertTrue(result.ok, result.text)
+                self.assertNotIn("81%", result.text)
+                self.assertIn("42 million tonnes", result.text)
+        self.assertEqual(
+            [(hit.url, hit.excerpt) for hit in parse_hits(address_first)],
+            [("https://www.metaculus.com/questions/1/", "Forecasters on the question page put it at 81%."),
+             ("https://www.example.org/harvest", "The SYNTHETIC harvest was 42 million tonnes.")],
+        )
+        self.assertEqual(parse_hits(free_form), [])
+
     def test_search_failures_and_a_query_naming_metaculus(self):
         stopped = FakeSearch(error=StatusError(429))
         search = WebSearch(meter=self.meter(), call=stopped)

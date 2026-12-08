@@ -27,7 +27,9 @@ Metaculus is refused in layers (rule: the job's point 4):
     is refused whole;
  9. sentences that name Metaculus or a community prediction or forecast, in any spelling, are
     dropped; a table row, or a term with its description, is read as one line and goes whole;
-10. a search hit whose address fails a layer, or whose title names either, is dropped.
+10. a search hit whose address fails a layer, whose title names either, or whose summary holds a
+    refused address, is dropped; each result keeps its own fields, whatever their order, and an
+    answer with no fields loses each paragraph that names either or holds a refused address.
 
 Every result reaches the model only inside as_data's marked block, scrubbed of secrets and key-like
 strings, with lines that address the model marked as quoted page text.
@@ -822,11 +824,15 @@ class SearchAnswer:
 
 
 def kept_hits(hits: Sequence[Hit]) -> tuple[list[Hit], int]:
-    """Layer 10: the hits whose address passes url_refused and whose title names no crowd, each without crowd sentences."""
+    """
+    Layer 10: the hits whose address passes url_refused, whose title names no crowd and whose summary
+    holds no refused address, each without crowd sentences.
+    """
     kept: list[Hit] = []
     dropped = 0
     for hit in hits:
-        if url_refused(hit.url) is not None or _names_crowd(_decoded(hit.title)):
+        if (url_refused(hit.url) is not None or _names_crowd(_decoded(hit.title))
+                or _holds_refused_address(hit.excerpt)):
             dropped += 1
             continue
         excerpt, _ = without_crowd_sentences(hit.excerpt)
@@ -848,6 +854,9 @@ def format_hits(hits: Sequence[Hit], dropped: int) -> str:
 
 
 _HIT_LINE = re.compile(r"^[-\d.)\s]*(title|address|url|link|date|summary)\s*:\s*(.*)$", re.IGNORECASE)
+# A line that is only an address, perhaps numbered or in markup.
+_BARE_ADDRESS = re.compile(r"^[-\d.)>#*`\s]*<?((?:https?://|www\.)[^\s<>*`]+)[>*`\s]*$", re.IGNORECASE)
+_ANY_ADDRESS = re.compile(r"(?:https?://|www\.)[^\s<>()\[\]\"'`*]+", re.IGNORECASE)
 
 
 def _published(value: str | None) -> str | None:
@@ -858,9 +867,15 @@ def _published(value: str | None) -> str | None:
 
 
 def parse_hits(text: str) -> list[Hit]:
-    """The results in a search answer written in SEARCH_PROMPT's four-line form."""
+    """
+    The results in a search answer written in SEARCH_PROMPT's four-line form, its fields in any
+    order. A result ends at a blank line, or where a field it already has comes again. A line that
+    is only an address is the result's address if it has none, and starts the next result if it
+    has one. Other lines go on the summary, if there is one. An answer with no field gives none.
+    """
     hits: list[Hit] = []
     fields: dict[str, str] = {}
+    any_field = False
 
     def flush() -> None:
         url = fields.get("address", "").strip().strip("<>()[] ")
@@ -869,22 +884,55 @@ def parse_hits(text: str) -> list[Hit]:
                 Hit(url=url, title=fields.get("title", ""), excerpt=fields.get("summary", ""),
                     published=_published(fields.get("date")))
             )
+        fields.clear()
 
     for line in text.splitlines():
-        match = _HIT_LINE.match(re.sub(r"[*_`#>]", "", line).strip())
+        cleaned = re.sub(r"[*_`#>]", "", line).strip()
+        if not cleaned:
+            flush()
+            continue
+        match = _HIT_LINE.match(cleaned)
         if match is None:
-            if line.strip() and "summary" in fields:
+            bare = _BARE_ADDRESS.match(line.strip())
+            if bare is not None:
+                if "address" in fields:
+                    flush()
+                fields["address"] = bare.group(1)
+            elif "summary" in fields:
                 fields["summary"] += " " + line.strip()
             continue
+        any_field = True
         name, value = match.group(1).lower(), match.group(2).strip()
         name = {"url": "address", "link": "address"}.get(name, name)
-        if name == "title" and fields:
+        if name in fields:
             flush()
-            fields = {}
         fields[name] = value
-    if fields:
-        flush()
-    return hits[:SEARCH_HITS]
+    flush()
+    return hits[:SEARCH_HITS] if any_field else []
+
+
+def _holds_refused_address(text: str) -> bool:
+    """Text that holds an address the tools refuse (url_refused)."""
+    for found in _ANY_ADDRESS.findall(text):
+        url = found.rstrip(".,;:!?")
+        if url_refused(url if url.lower().startswith("http") else "http://" + url) is not None:
+            return True
+    return False
+
+
+def without_refused_paragraphs(text: str) -> tuple[str, int]:
+    """
+    A search answer with no result to parse: the text without each paragraph that names the crowd
+    (_names_crowd) or holds an address the tools refuse, and how many went.
+    """
+    kept: list[str] = []
+    dropped = 0
+    for paragraph in re.split(r"\n\s*\n", text):
+        if _names_crowd(paragraph) or _holds_refused_address(paragraph):
+            dropped += 1
+            continue
+        kept.append(paragraph)
+    return "\n\n".join(kept), dropped
 
 
 # ------------------------------------------------------------------ what leaves and what comes back
@@ -1074,9 +1122,10 @@ class WebSearch:
             hits, dropped = kept_hits(answer.hits)
             text = format_hits(hits, dropped)
         else:
-            text, dropped = without_crowd_sentences(answer.text)
+            text, dropped = without_refused_paragraphs(answer.text)
             if dropped:
-                text += f"\n\n[{dropped} sentence(s) that named Metaculus or a community forecast were dropped.]"
+                text += (f"\n\n[{dropped} paragraph(s) that named Metaculus or a community forecast, or held a "
+                         "refused address, were dropped.]")
         cost = answer.cost_usd if answer.cost_usd is not None else self.worst_case_usd()
         return ToolResult(text=text[:SEARCH_RESULT_CHARS], ok=True, kind="ok", cost_usd=cost)
 
