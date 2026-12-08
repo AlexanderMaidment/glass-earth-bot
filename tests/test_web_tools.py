@@ -28,6 +28,7 @@ from litellm.types.utils import Choices, Message, Usage
 import web_tools
 from agent_loop import LoopLimits, ToolCall, request_tokens
 from python_tool import PythonRun, SandboxStatus
+from shadow_fakes import OPENROUTER_URL, litellm_offline, openrouter_body
 from spend import QuestionTag, ShadowSpendMeter, estimate_tokens
 from web_tools import (
     BLOCK_STATUSES,
@@ -956,6 +957,45 @@ class Search(WebCase):
         self.assertGreater(Decimal(line["worst_case_usd"]), Decimal("0.05"))
         self.assertLessEqual(Decimal(line["worst_case_usd"]), search.worst_case_usd())
         self.assertLessEqual(estimate_tokens(SEARCH_PROMPT.format(query="x" * QUERY_MAX_CHARS)), SEARCH_PROMPT_TOKENS)
+
+    def test_each_search_request_sent_has_its_own_reservation(self):
+        """
+        litellm 1.105.1 sends a request again on a new client when its connection drops, though OpenRouter may
+        have run and billed the first. Through the real litellm.acompletion (shadow_fakes.litellm_offline): a
+        dropped search is the one request sent under its reservation, booked as failed at its worst case.
+        """
+        self.set_env(OPENROUTER_API_KEY="SYNTHETIC-openrouter-key-for-the-tests")
+        body = openrouter_body("openai/gpt-6-luna", self.ANSWER)
+
+        def call(drops):
+            log = Path(f"out/search-{drops}.jsonl")
+            meter = ShadowSpendMeter(run_budget=Decimal("12.00"), log_path=log)
+
+            async def go():
+                with meter.shadow_question(TAG):
+                    return await web_tools.web_search_call(
+                        SEARCH_MODEL_ONLINE, SEARCH_PROMPT.format(query="SYNTHETIC harvest 2026"), route="online",
+                        meter=meter, purpose=web_tools.SEARCH_PURPOSE, max_tokens=web_tools.SEARCH_MAX_TOKENS,
+                    )
+
+            with litellm_offline(body, drops) as sent:
+                try:
+                    answer = asyncio.run(go())
+                except Exception as error:  # the dropped search's error, checked below
+                    answer = error
+            lines = [line for line in self.read_jsonl(log) if line.get("event") == "model_call"]
+            return sent, answer, lines
+
+        sent, answer, lines = call(0)
+        self.assertIsInstance(answer, SearchAnswer)
+        self.assertEqual((sent, [line["outcome"] for line in lines]), ([OPENROUTER_URL], ["ok"]))
+        self.assertEqual(lines[0]["cost_usd"], "0.0123")
+        sent, answer, lines = call(1)
+        # One request went out, under one reservation: the drop is raised, not sent again on a new client.
+        self.assertEqual(sent, [OPENROUTER_URL])
+        self.assertEqual(type(answer).__name__, "APIConnectionError")
+        self.assertEqual([line["outcome"] for line in lines], ["failed (APIConnectionError)"])
+        self.assertEqual(Decimal(lines[0]["cap_basis_usd"]), Decimal(lines[0]["worst_case_usd"]))
 
     def test_each_result_keeps_its_own_address_and_a_free_form_answer_is_read_by_paragraph(self):
         address_first = (

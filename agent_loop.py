@@ -45,6 +45,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Protocol
 
+import forecasting_tools.ai_models.general_llm as general_llm
 import httpx
 import openai
 from forecasting_tools import (
@@ -52,6 +53,7 @@ from forecasting_tools import (
     DataOrganizer,
     DateQuestion,
     ForecastReport,
+    GeneralLlm,
     MetaculusClient,
     MetaculusQuestion,
     MultipleChoiceQuestion,
@@ -62,7 +64,7 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 import main
 import routing
 from ledger import payload_for
-from metered_llm import is_dropped_connection
+from metered_llm import MeteredLlm, is_dropped_connection
 from sealed_ledger import options_as_indices
 from spend import (
     SHADOW_QUESTION_CAP_USD,
@@ -482,12 +484,12 @@ def is_timeout(error: BaseException) -> bool:
 
 class SendOnceHandler(AsyncHTTPHandler):
     """
-    litellm's HTTP client for one loop-model call, which sends the request
-    once. When a connection drops, litellm 1.105.1 sends the same request
-    again on a new client (single_connection_post_request) and returns that
-    answer, under the one reservation metered_completion made, though the
-    first may have been billed. Here the drop is raised instead: the try is
-    booked as failed, and metered_completion's own retry gets a reservation.
+    litellm's HTTP client for one model call (metered_completion, SendOnceLlm),
+    which sends the request once. When a connection drops, litellm 1.105.1
+    sends the same request again on a new client (single_connection_post_request)
+    and returns that answer, under the one reservation the caller made, though
+    the first may have been billed. Here the drop is raised instead: the try is
+    booked as failed, and the caller's own retry gets a reservation.
     """
 
     async def single_connection_post_request(self, url: str, client: Any, *args: Any, **kwargs: Any) -> Any:
@@ -498,7 +500,51 @@ async def _close_quietly(client: AsyncHTTPHandler) -> None:
     try:
         await client.close()
     except Exception as error:  # a client that does not close leaks a connection, nothing more
-        logger.debug("Closing a loop-model client failed: %s", type(error).__name__)
+        logger.debug("Closing a model client failed: %s", type(error).__name__)
+
+
+class _SentOnce(GeneralLlm):
+    """forecasting-tools' litellm call, with a SendOnceHandler of its own for each call."""
+
+    async def _call_litellm(self, prompt: Any) -> Any:
+        if self.responses_api:
+            raise ValueError("A send-once model makes chat completion calls only")
+        client = SendOnceHandler(timeout=self.litellm_kwargs.get("timeout"))
+        try:
+            # Read from the module at each call, as forecasting-tools does, so the tests' fakes stand in.
+            return await general_llm.acompletion(
+                messages=self.model_input_to_message(prompt), **{**self.litellm_kwargs, "client": client}
+            )
+        finally:
+            await _close_quietly(client)
+
+
+class SendOnceLlm(MeteredLlm, _SentOnce):
+    """
+    The live MeteredLlm, whose every try sends its request once: a dropped
+    connection is raised (SendOnceHandler), not sent again under the try's
+    reservation. A new try, from retry_waits or allowed_tries, reserves again.
+    The shadow's searches (web_tools) and its parses (ShadowForecaster) use it.
+    """
+
+    @classmethod
+    def like(cls, llm: MeteredLlm) -> SendOnceLlm:
+        """A SendOnceLlm with every setting of a MeteredLlm."""
+        kwargs = {key: value for key, value in llm.litellm_kwargs.items() if key not in ("model", "max_tokens")}
+        return cls(
+            llm.model,
+            purpose=llm.purpose,
+            meter=llm.meter,
+            max_tokens=llm.max_output_tokens,
+            max_searches=llm.max_searches,
+            search_context_tokens=llm.search_context_tokens,
+            watch=llm.watch,
+            retry_waits=llm.retry_waits,
+            responses_api=llm.responses_api,
+            allowed_tries=llm.allowed_tries,
+            populate_citations=llm.populate_citations,
+            **kwargs,
+        )
 
 
 async def metered_completion(
@@ -1022,7 +1068,8 @@ class ShadowForecaster(main.GlassEarthBot):
     text comes from the research conversation's final turn
     (_invoke_forecaster), not from a model call of its own. Every live extra
     is off whatever the environment says, publishing is off and the client
-    refuses every post.
+    refuses every post. Its models (the parser) are the live ones, each
+    sending a request once (SendOnceLlm).
     """
 
     def __init__(
@@ -1058,6 +1105,19 @@ class ShadowForecaster(main.GlassEarthBot):
         # The parent and child are always forecast, never reaffirmed from an
         # earlier forecast (forecasting-tools' ForecastBot frozenset).
         self.force_reforecast_in_conditional = frozenset({"parent", "child"})
+        self._degraded_researcher = SendOnceLlm.like(self._degraded_researcher)
+
+    @staticmethod
+    def _metered_llms(meter: Any, watch: Any = None, retry_waits: tuple[float, ...] = ()) -> dict[str, Any]:
+        """The live models (main.GlassEarthBot._metered_llms), each a SendOnceLlm; a shared one stays shared."""
+        llms = main.GlassEarthBot._metered_llms(meter, watch, retry_waits)
+        made: dict[int, SendOnceLlm] = {}
+        for purpose, llm in llms.items():
+            if isinstance(llm, MeteredLlm):
+                if id(llm) not in made:
+                    made[id(llm)] = SendOnceLlm.like(llm)
+                llms[purpose] = made[id(llm)]
+        return llms
 
     async def run_research(self, question: MetaculusQuestion) -> str:
         raise NotImplementedError("The shadow's research is agent_loop.run_research")

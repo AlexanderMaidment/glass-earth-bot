@@ -16,13 +16,16 @@ from shadow_fakes import (  # isort: skip
     CROWD_MARKERS,
     LIVE_PROMPT_MARK,
     NOW,
+    OPENROUTER_URL,
     FakeToolBox,
     Reply,
     ScriptedModel,
     binary_question,
     conditional_question,
     fetch,
+    litellm_offline,
     live_answer,
+    openrouter_body,
     parse_with_dates,
     search,
     shadow_alerts,
@@ -735,6 +738,75 @@ class Failures(LoopCase):
         # Two requests went out, so two reservations were made: the dropped one is booked at its worst case.
         self.assertEqual([line["outcome"] for line in lines], ["failed (APIConnectionError)", "ok"])
         self.assertGreater(Decimal(lines[0]["cap_basis_usd"]), Decimal(lines[1]["cap_basis_usd"]))
+
+    def test_the_shadow_forecasters_models_send_each_request_once_with_every_live_setting(self):
+        """
+        The parser, and every other model the shadow forecaster holds, is the live MeteredLlm as a SendOnceLlm:
+        each setting of main.GlassEarthBot._metered_llms kept, and a shared model still shared.
+        """
+        send_once = agent_loop.SendOnceLlm  # read here, so that only these tests fail where it is missing
+        bot = ShadowForecaster(meter=self.meter, alerts=self.alerts, clock=lambda: NOW, parallel=1)
+        live = main.GlassEarthBot._metered_llms(self.meter, bot.answer_watch, ())
+
+        def settings(llm):
+            return (llm.model, llm.purpose, llm.meter, llm.max_output_tokens, llm.max_searches,
+                    llm.search_context_tokens, llm.watch, llm.retry_waits, llm.responses_api, llm.allowed_tries,
+                    llm.populate_citations, llm.litellm_kwargs)
+
+        for purpose, llm in live.items():
+            with self.subTest(purpose):
+                held = bot.get_llm(purpose, "llm")
+                self.assertIsInstance(held, send_once)
+                self.assertEqual(settings(held), settings(llm))
+        self.assertIs(bot.get_llm("default", "llm"), bot.get_llm("forecaster_default", "llm"))
+        degraded = bot._degraded_researcher
+        self.assertIsInstance(degraded, send_once)
+        self.assertEqual((degraded.model, degraded.purpose, degraded.meter, degraded.allowed_tries),
+                         (main.DEGRADED_RESEARCH_MODEL, "researcher_degraded", self.meter, 2))
+
+    def test_each_parse_request_sent_through_litellm_has_its_own_reservation(self):
+        """
+        The shadow's parser through the real litellm.acompletion (shadow_fakes.litellm_offline): a dropped
+        connection is a failed try under its own reservation, and the next try, after its wait, reserves again.
+        With no wait left (the shadow's own setting) the drop is raised, not sent again on a new client.
+        """
+        from unittest import mock
+
+        import metered_llm
+
+        self.set_env(OPENROUTER_API_KEY="SYNTHETIC-openrouter-key-for-the-tests")
+        body = openrouter_body(main.HELPER_MODEL, "Probability: 35%")
+
+        def call(drops, retry_waits):
+            waits = []
+
+            async def nap(seconds):
+                waits.append(seconds)
+
+            log = f"out/parse-{drops}-{len(retry_waits)}.jsonl"
+            meter = shadow_meter("12.00", log_path=log)
+            parser = ShadowForecaster._metered_llms(meter, None, retry_waits)["parser"]
+
+            async def go():
+                with meter.shadow_question(main._question_tag(binary_question())):
+                    return await parser._call_litellm("SYNTHETIC: read the probability")
+
+            error = None
+            with litellm_offline(body, drops) as sent, mock.patch.object(metered_llm, "nap", nap):
+                try:
+                    asyncio.run(go())
+                except Exception as raised:  # the dropped try's error, checked below
+                    error = type(raised).__name__
+            outcomes = [line["outcome"] for line in self.read_jsonl(log) if line.get("event") == "model_call"]
+            return sent, waits, outcomes, error
+
+        waits = metered_llm.CONNECTION_RETRY_WAITS
+        self.assertEqual(call(0, waits), ([OPENROUTER_URL], [], ["ok"], None))
+        # Two requests went out, so two reservations were made: the dropped one is booked as failed.
+        self.assertEqual(call(1, waits),
+                         ([OPENROUTER_URL] * 2, [waits[0]], ["failed (APIConnectionError)", "ok"], None))
+        self.assertEqual(call(1, ()),
+                         ([OPENROUTER_URL], [], ["failed (APIConnectionError)"], "APIConnectionError"))
 
     def test_retry_rules_by_status(self):
         retried = {

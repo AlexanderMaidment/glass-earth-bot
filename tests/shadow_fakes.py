@@ -12,16 +12,23 @@ from __future__ import annotations
 import support  # noqa: F401  isort: skip
 
 import asyncio
+import contextlib
 import copy
 import itertools
 import json
 import re
+import socket
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
+from unittest import mock
 
+import forecasting_tools.ai_models.general_llm as general_llm
+import httpx
+import litellm
+import litellm.main as litellm_main
 from forecasting_tools import (
     BinaryQuestion,
     ConditionalQuestion,
@@ -438,3 +445,54 @@ def shadow_alerts(path: str = "out/alerts.jsonl") -> AlertBook:
         out=lambda line: None,
         clock=lambda: NOW,
     )
+
+
+# ---------------------------------------------------------------- the real litellm, offline
+
+
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+
+
+class FakeEncoding:
+    """litellm's tokenizer, which it would otherwise download."""
+
+    name = "cl100k_base"
+
+    def encode(self, text: Any, **kwargs: Any) -> list[int]:
+        return list(range(max(1, len(str(text)) // 4)))
+
+    def decode(self, tokens: Any, **kwargs: Any) -> str:
+        return ""
+
+
+def openrouter_body(model: str, content: str) -> dict[str, Any]:
+    """An OpenRouter chat completion, as the JSON it sends, with the cost it reports (SYNTHETIC)."""
+    return {
+        "id": "gen-SYNTHETIC", "object": "chat.completion", "created": 1765702800, "model": model,
+        "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": content}}],
+        "usage": {"prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150, "cost": 0.0123},
+    }
+
+
+@contextlib.contextmanager
+def litellm_offline(body: dict[str, Any], drops: int = 0) -> Iterator[list[str]]:
+    """
+    The real litellm.acompletion, for forecasting-tools' models too, with nothing leaving the process:
+    httpx's send is replaced (the first `drops` requests lose their connection, the rest get `body`), no
+    host is looked up and no tokenizer is downloaded. Yields the address of each request sent. Run the
+    call on a real event loop (asyncio.run), as litellm starts part of each call in a worker thread;
+    nothing in it waits on the clock. The caller sets a SYNTHETIC OPENROUTER_API_KEY.
+    """
+    sent: list[str] = []
+
+    async def send(client: Any, request: httpx.Request, **kwargs: Any) -> httpx.Response:
+        sent.append(str(request.url))
+        if len(sent) <= drops:
+            raise httpx.RemoteProtocolError("SYNTHETIC: peer closed connection", request=request)
+        return httpx.Response(200, json=body, request=request)
+
+    with mock.patch.object(general_llm, "acompletion", litellm.acompletion), \
+            mock.patch.object(socket, "getaddrinfo", side_effect=AssertionError("SYNTHETIC: no host lookup")), \
+            mock.patch.object(litellm_main, "_encoding_cache", FakeEncoding()), \
+            mock.patch.object(httpx.AsyncClient, "send", send):
+        yield sent

@@ -70,8 +70,7 @@ import idna
 import comments
 import main
 import python_tool
-from agent_loop import SEARCH_TOOL, LoopLimits, ToolCall, ToolResult, status_of, tool_schema
-from metered_llm import MeteredLlm
+from agent_loop import SEARCH_TOOL, LoopLimits, SendOnceLlm, ToolCall, ToolResult, status_of, tool_schema
 from python_tool import PythonRun, SandboxLimits, SandboxStatus
 from spend import (
     ZERO,
@@ -1137,8 +1136,11 @@ def as_data(source: str, text: str, boundary: str) -> str:
 # ------------------------------------------------------------------ search_web
 
 
-class _SearchLlm(MeteredLlm):
-    """The live MeteredLlm, which keeps the cost the provider reported for its last call."""
+class _SearchLlm(SendOnceLlm):
+    """
+    The live MeteredLlm, which keeps the cost the provider reported for its last call. It sends each
+    request once (SendOnceLlm), so every request sent has its own reservation.
+    """
 
     last_cost: Decimal | None = None
 
@@ -1159,8 +1161,8 @@ async def web_search_call(
 ) -> SearchAnswer:
     """
     One metered web search through OpenRouter. Route "online" is the live MeteredLlm on a ":online"
-    model, unchanged: it reserves the call's worst case before the call and books the cost OpenRouter
-    reports. The server tool route is not built (search_route_from_env).
+    model, sending its request once (SendOnceLlm): it reserves the call's worst case before the call
+    and books the cost OpenRouter reports. The server tool route is not built (search_route_from_env).
     """
     if route != "online":
         raise SearchSettingError(f"The {route!r} search route is not built")
