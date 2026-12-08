@@ -11,6 +11,7 @@ that adapts its code starts with a two-line notice that names the source file an
 |---|---|
 | python_tool.py | metaculus_bot/research/agentic/python_tool.py |
 | agent_loop.py | metaculus_bot/research/agentic/loop.py, loop_state.py, llm.py, driver_prompt.py and tool_schemas.py |
+| web_tools.py | metaculus_bot/research/wayback.py, resolution_url_scan.py and agentic/tools.py |
 
 What python_tool.py takes from it: running model-written code in a separate python3 with -I, in new
 namespaces from unshare with no network, with a reduced environment, reading the output in chunks up
@@ -26,3 +27,10 @@ word for word, the no-forecast-during-research rule cut to what applies), one nu
 call, and "Tool call cancelled." for a call left unanswered. The limits (calls, time and money, each leaving
 room for the forecast), the question cap on the meter, the final turn through the live forecast functions and
 everything about shadow mode are new.
+
+What web_tools.py takes from it: the unwrapping of nested Wayback captures to the address they copy
+(wayback.innermost_url, widened here to every Wayback host and capture shape), the platform check made on
+that innermost address with the host matched exactly or as a parent domain
+(resolution_url_scan.is_metaculus_self_ref), and the 8,000-character fetch window (agentic/tools.py). The
+other refusal layers (decoding, base64, refused hosts, every redirect hop, pinned addresses, whole-page and
+sentence checks), the marked data blocks, the metered search and the news search are new.

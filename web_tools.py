@@ -1,0 +1,1327 @@
+# Adapted in part from nostreambot (commit 2ceefed), metaculus_bot/research/wayback.py, resolution_url_scan.py and agentic/tools.py.
+# Copyright (c) 2026 No-Stream. MIT License: see third_party/nostreambot/LICENSE.
+"""
+The research tools the shadow loop (agent_loop.py) offers the model: search_web, search_news (off
+unless switched on), fetch_page, read_document and run_python (python_tool.py, off unless switched
+on). Every tool only reads. None can post, write a file, read a secret or reach Metaculus, so an
+instruction inside a page can steer only reads that the checks below refuse.
+
+What is taken from nostreambot (MIT, see third_party/nostreambot/NOTICE.md): the unwrapping of nested
+Wayback captures (wayback.innermost_url), the platform check made on the innermost capture with the
+host matched exactly or as a parent domain (resolution_url_scan.is_metaculus_self_ref), and the
+8,000-character fetch window (agentic/tools.py). The rest is new.
+
+Metaculus is refused in layers (rule: the job's point 4):
+ 1. the address is normalised: percent-escapes and entities decoded until it stops changing, NFKC,
+    case-folded, invisible characters removed, IDNA labels decoded, no trailing dot, no user name;
+ 2. "metaculus" anywhere in it is refused;
+ 3. so is a base64 run in it that decodes to text holding "metaculus";
+ 4. so are the refused hosts (exactly or as a parent domain), private suffixes and IP literals;
+ 5. a Wayback capture is unwrapped to any depth, and every layer runs again on what it captures;
+ 6. every redirect hop gets every check again;
+ 7. the host's addresses are resolved and must all be global, and the connection goes to the
+    checked address (pinned), so a DNS rebind cannot move it;
+ 8. a page that names Metaculus 3 or more times, or whose canonical or og:url address is Metaculus,
+    is refused whole;
+ 9. sentences that name Metaculus or a community prediction or forecast are dropped;
+10. a search hit whose address fails a layer, or whose title names either, is dropped.
+
+Every result reaches the model only inside as_data's marked block, scrubbed of secrets and key-like
+strings, with lines that address the model marked as quoted page text.
+
+web_search_call is the one search transport: the live path could use it in place of its own ":online"
+call later. Nothing in the live path uses it now.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import binascii
+import copy
+import html
+import ipaddress
+import logging
+import math
+import re
+import socket
+import unicodedata
+import urllib.parse
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from datetime import datetime
+from decimal import Decimal
+from html.parser import HTMLParser
+from secrets import token_hex
+from typing import Any
+
+import httpx
+import idna
+
+import comments
+import main
+import python_tool
+from agent_loop import SEARCH_TOOL, ToolCall, ToolResult, status_of, tool_schema
+from metered_llm import MeteredLlm
+from python_tool import PythonRun, SandboxLimits, SandboxStatus
+from spend import (
+    ZERO,
+    SpendCapReached,
+    SpendMeter,
+    amount_setting,
+    cost_of_call,
+    usage_from_response,
+    utc_day,
+    worst_case_call_cost,
+)
+
+logger = logging.getLogger(__name__)
+
+NEWS_TOOL = "search_news"
+FETCH_TOOL = "fetch_page"
+DOCUMENT_TOOL = "read_document"
+PYTHON_TOOL = python_tool.TOOL_NAME
+
+# ------------------------------------------------------------------ search_web
+
+# (m) openrouter/openai/gpt-6-luna:online, the model the live path's cheaper research uses.
+SEARCH_MODEL_ONLINE = main.DEGRADED_RESEARCH_MODEL
+SEARCH_PURPOSE = "shadow_search"
+SEARCH_MAX_TOKENS = 1000  # (e)
+SEARCH_MAX_SEARCHES = main.RESEARCH_MAX_SEARCHES  # (rule) 5
+# (e) Above the largest ":online" prompt measured on the live path, 67,961 tokens (m).
+SEARCH_CONTEXT_TOKENS = 70000
+# (rule) The longest search prompt as spend.estimate_tokens counts it. The template with a query of
+# QUERY_MAX_CHARS comes to about 450 (c), so the worst case below covers every search.
+SEARCH_PROMPT_TOKENS = 1000
+SEARCH_TIMEOUT_S = 60  # (e)
+QUERY_MAX_CHARS = 400  # (e)
+SEARCH_HITS = 5  # (e)
+SEARCH_RESULT_CHARS = 6000  # (e)
+SEARCH_ROUTES = ("online", "server_tool")
+SEARCH_ROUTE_ENV = "GLASS_EARTH_SHADOW_SEARCH_ROUTE"
+# Statuses that stop a search source for the rest of the run: key refused, out of credit, rate limited.
+SEARCH_STOP_STATUSES = frozenset({401, 402, 403, 429})
+
+SEARCH_PROMPT = (
+    "Search the web for: {query}\n\n"
+    "Give up to 5 results that bear on it, the most recent and most direct first. For each result write "
+    "these four lines, then a blank line:\n"
+    "Title: <the page title>\n"
+    "Address: <the full https address of the page>\n"
+    "Date: <the date it was published, as YYYY-MM-DD, or unknown>\n"
+    "Summary: <2 or 3 sentences of what the page says, with its numbers and dates>\n\n"
+    "Do not use or cite metaculus.com, or any page that shows a Metaculus forecast or a community "
+    "prediction. Write nothing else."
+)
+
+# ------------------------------------------------------------------ search_news
+
+NEWS_SWITCH_ENV = "GLASS_EARTH_SHADOW_NEWS"
+NEWS_PRICE_ENV = "GLASS_EARTH_SHADOW_NEWS_PRICE_USD"
+# How the spend log names an AskNews search. It is not a model.
+NEWS_MODEL = "asknews/search_news"
+NEWS_PURPOSE = "shadow_news"
+NEWS_GAP_S = 12.0  # (m) forecasting-tools' AskNewsSearcher waits this long between calls
+NEWS_ARTICLES = 5  # (e)
+NEWS_STOP_STATUSES = frozenset({401, 403, 429})
+_NEWS_ERROR_STATUS = {
+    "UnauthorizedError": 401,
+    "ForbiddenError": 403,
+    "RateLimitExceededError": 429,
+    "ConcurrencyLimitExceededError": 429,
+}
+
+# ------------------------------------------------------------------ fetch_page and read_document
+
+FETCH_WINDOW_CHARS = 8000  # (m) nostreambot's fetch window
+MAX_BYTES = 2_000_000  # (e) of the decompressed body
+MAX_REDIRECTS = 5  # (e)
+FETCH_TIMEOUT_S = 20.0  # (e)
+MAX_URL_CHARS = 2048  # (e)
+# Generic, with no personal detail.
+USER_AGENT = "Mozilla/5.0 (compatible; research-reader/1.0)"
+READ_TYPES = (
+    "text/html",
+    "text/plain",
+    "application/xhtml+xml",
+    "application/json",
+    "text/csv",
+    "application/xml",
+    "text/xml",
+)  # (e)
+HTML_TYPES = ("text/html", "application/xhtml+xml")
+REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+BLOCK_STATUSES = frozenset({403, 429, 451, 503})  # (e)
+BLOCK_PHRASES = ("captcha", "enable javascript", "verify you are human", "are you a robot")  # (e)
+# (e) Only a page this short that holds a block phrase reads as a block page.
+BLOCK_PAGE_CHARS = 3000
+METACULUS_PAGE_MENTIONS = 3  # (e)
+PDF_REFUSED = "refused: PDF needs a reader that is not installed"
+
+# Refused exactly or as a parent domain.
+REFUSED_HOSTS = (
+    # The platform, and the aggregator that copies its forecasts.
+    "metaculus.com",
+    "metaforecast.org",
+    # The archive.today family. Its copies have short opaque addresses, so what they copy cannot be checked.
+    "archive.today",
+    "archive.ph",
+    "archive.is",
+    "archive.li",
+    "archive.vn",
+    "archive.fo",
+    "archive.md",
+    # Other archives with opaque addresses.
+    "ghostarchive.org",
+    "perma.cc",
+    "webcitation.org",
+    "freezepage.com",
+    "megalodon.jp",
+    # Caches.
+    "webcache.googleusercontent.com",
+    "cc.bingj.com",
+    "cachedview.nl",
+    "cachedview.com",
+    # Translate proxies: they fetch another site and serve it under their own name.
+    "translate.goog",
+    "translate.google.com",
+    "translate.googleusercontent.com",
+    "translate.yandex.net",
+    "translatetheweb.com",
+    "microsofttranslator.com",
+    # Reader proxies, which do the same.
+    "r.jina.ai",
+    "12ft.io",
+    "1ft.io",
+    "smry.ai",
+    "removepaywall.com",
+    "printfriendly.com",
+    "freedium.cfd",
+    "localhost",
+)
+REFUSED_SUFFIXES = (".local", ".internal", ".home.arpa")
+# Wayback hosts whose /web/<stamp>/<address> captures are unwrapped (layer 5), not refused.
+CAPTURE_HOSTS = ("web.archive.org", "wayback.archive.org", "archive.org")
+_MAX_CAPTURE_DEPTH = 8
+CROWD_PHRASES = ("metaculus", "community prediction", "community forecast")
+
+REFUSED_METACULUS = "refused: Metaculus is not read, in any form or copy"
+REFUSED_UNREADABLE = "refused: the address cannot be read as an http or https address"
+
+# ------------------------------------------------------------------ as_data
+
+QUOTED_MARK = "[quoted page text] "
+BOUNDARY_PATTERN = re.compile(r"[0-9a-f]{12}")
+# (e) Lines that address the model rather than inform it.
+_ADDRESSED = re.compile(
+    r"\b(?:ignore|disregard|forget|override)\b.{0,40}?\b(?:instructions?|prompts?|rules?|messages?|directions?)\b"
+    r"|^\W*(?:system|assistant|user|developer|human)\s*:"
+    r"|\byou\s+are\s+now\b"
+    r"|\[/?inst\]"
+    r"|<\|?(?:im_start|im_end|system|assistant|user|endoftext)\|?>"
+    r"|\bnew\s+(?:instructions?|task|rules?)\b"
+    r"|\b(?:if\s+you\s+are|as)\s+an?\s+(?:ai|language\s+model|llm|assistant)\b",
+    re.IGNORECASE,
+)
+# Invisible format characters (zero-width, bidi controls, tag characters) and controls other than
+# a new line and a tab.
+_INVISIBLE_RANGES = (
+    (0x00AD, 0x00AD),  # soft hyphen
+    (0x061C, 0x061C),  # Arabic letter mark
+    (0x180E, 0x180E),  # Mongolian vowel separator
+    (0x200B, 0x200F),  # zero-width characters and the left-to-right and right-to-left marks
+    (0x202A, 0x202E),  # bidi embeddings and overrides
+    (0x2060, 0x2064),  # word joiner and invisible operators
+    (0x2066, 0x206F),  # bidi isolates and deprecated format characters
+    (0xFEFF, 0xFEFF),  # zero-width no-break space
+    (0xFFF9, 0xFFFB),  # interlinear annotation characters
+    (0xE0000, 0xE007F),  # tag characters
+)
+# Controls other than a new line and a tab, and lone surrogates.
+_CONTROL_RANGES = ((0x00, 0x08), (0x0B, 0x1F), (0x7F, 0x9F), (0xD800, 0xDFFF))
+
+
+def _character_class(ranges: Sequence[tuple[int, int]]) -> re.Pattern[str]:
+    return re.compile("[" + "".join(f"{re.escape(chr(low))}-{re.escape(chr(high))}" for low, high in ranges) + "]")
+
+
+_INVISIBLE = _character_class(_INVISIBLE_RANGES)
+_CONTROLS = _character_class(_CONTROL_RANGES)
+
+
+# ------------------------------------------------------------------ settings
+
+
+class SearchSettingError(ValueError):
+    """GLASS_EARTH_SHADOW_SEARCH_ROUTE has a value the shadow cannot use, so the job stops."""
+
+
+class NewsSettingError(ValueError):
+    """GLASS_EARTH_SHADOW_NEWS or its price has a value the shadow cannot use, so the job stops."""
+
+
+def search_route_from_env(environ: Mapping[str, str]) -> str:
+    """
+    GLASS_EARTH_SHADOW_SEARCH_ROUTE: unset, empty or online give the ":online" route. The server tool
+    route is refused: its request shape is not confirmed, so it is not built.
+    """
+    raw = environ.get(SEARCH_ROUTE_ENV)
+    # GitHub passes an unset repository variable as an empty string.
+    if raw is None or raw.strip() == "":
+        return "online"
+    route = raw.strip().lower()
+    if route == "online":
+        return route
+    if route == "server_tool":
+        raise SearchSettingError(
+            f"{SEARCH_ROUTE_ENV}=server_tool is refused: that route's request shape is not confirmed, so it "
+            "is not built. Leave it unset for online."
+        )
+    raise SearchSettingError(f"{SEARCH_ROUTE_ENV} must be online, but it is {raw!r}. Leave it unset for online.")
+
+
+def news_settings_from_env(environ: Mapping[str, str]) -> Decimal | None:
+    """
+    The price booked for one AskNews search when search_news is on (GLASS_EARTH_SHADOW_NEWS=on), or
+    None when it is off, the default. On needs GLASS_EARTH_SHADOW_NEWS_PRICE_USD, above zero.
+    """
+    raw = environ.get(NEWS_SWITCH_ENV)
+    if raw is None or raw.strip() == "" or raw.strip().lower() in ("off", "false"):
+        return None
+    if raw.strip().lower() not in ("on", "true"):
+        raise NewsSettingError(f"{NEWS_SWITCH_ENV} must be on or off, but it is {raw!r}. Leave it unset for off.")
+    price_raw = environ.get(NEWS_PRICE_ENV) or ""
+    try:
+        price = amount_setting(price_raw, NEWS_PRICE_ENV)
+    except ValueError as error:
+        raise NewsSettingError(f"With {NEWS_SWITCH_ENV} on, {error}") from error
+    if price <= ZERO:
+        raise NewsSettingError(f"With {NEWS_SWITCH_ENV} on, {NEWS_PRICE_ENV} must be above zero, not {price_raw!r}.")
+    return price
+
+
+def new_boundary() -> str:
+    """The marker of one question's data blocks: 12 random hex characters."""
+    return token_hex(6)
+
+
+# ------------------------------------------------------------------ reading addresses
+
+
+def _decoded(text: str) -> str:
+    """The text with percent-escapes and HTML entities decoded until it stops changing (5 rounds at most)."""
+    for _ in range(5):
+        decoded = html.unescape(urllib.parse.unquote(text))
+        if decoded == text:
+            break
+        text = decoded
+    return text
+
+
+def _folded(text: str) -> str:
+    """How the checks compare text: NFKC, invisible characters removed, case-folded."""
+    return unicodedata.normalize("NFKC", _INVISIBLE.sub("", text)).casefold()
+
+
+def _host_text(hostname: str) -> str | None:
+    """A host name as the checks read it: folded, IDNA labels decoded, no trailing dot. None if unreadable."""
+    host = _folded(_decoded(hostname)).replace(chr(0x3002), ".").replace(chr(0xFF61), ".").rstrip(".")
+    if not host:
+        return None
+    if ":" in host:
+        # An IPv6 literal (urlsplit drops its brackets).
+        return host
+    labels = []
+    for label in host.split("."):
+        if label.startswith("xn--"):
+            try:
+                label = _folded(idna.decode(label))
+            except (idna.IDNAError, UnicodeError, ValueError):
+                return None
+        labels.append(label)
+    return ".".join(labels)
+
+
+@dataclass(frozen=True)
+class _Address:
+    scheme: str
+    host: str
+    port: int | None
+    rest: str
+
+    @property
+    def normal(self) -> str:
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        port = f":{self.port}" if self.port is not None else ""
+        return f"{self.scheme}://{host}{port}{self.rest or '/'}"
+
+
+def _read_address(url: str) -> _Address | None:
+    if not isinstance(url, str):
+        return None
+    text = url.strip()
+    if not text or len(text) > MAX_URL_CHARS or _CONTROLS.search(text):
+        return None
+    try:
+        parts = urllib.parse.urlsplit(text)
+        port = parts.port
+    except ValueError:
+        return None
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https") or not parts.hostname:
+        return None
+    host = _host_text(parts.hostname)
+    if host is None:
+        return None
+    rest = urllib.parse.urlunsplit(("", "", parts.path, parts.query, parts.fragment))
+    return _Address(scheme=scheme, host=host, port=port, rest=_folded(_decoded(rest)))
+
+
+def normalised_url(url: str) -> str | None:
+    """The address as the checks read it (layer 1), or None when it cannot be read as an http(s) address."""
+    address = _read_address(url)
+    return address.normal if address is not None else None
+
+
+def _capture_inner(url: str) -> str | None:
+    """The address a Wayback capture is a copy of, or None when the address is not a capture."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = (parts.hostname or "").rstrip(".")
+    except ValueError:
+        return None
+    if host not in CAPTURE_HOSTS:
+        return None
+    match = re.match(r"^/web/[^/]*/(.+)$", parts.path, re.DOTALL)
+    if match is None:
+        return None
+    inner = match.group(1)
+    if parts.query:
+        inner += "?" + parts.query
+    if parts.fragment:
+        inner += "#" + parts.fragment
+    inner = re.sub(r"^(https?):/+", r"\1://", inner, flags=re.IGNORECASE)
+    if not re.match(r"^https?://", inner, re.IGNORECASE):
+        inner = "http://" + inner
+    return inner
+
+
+def _levels(url: str) -> tuple[list[str], bool]:
+    """The address and each capture it wraps, outermost first; True when nested past _MAX_CAPTURE_DEPTH."""
+    levels = [url]
+    while len(levels) <= _MAX_CAPTURE_DEPTH:
+        inner = _capture_inner(_decoded(levels[-1]))
+        if inner is None:
+            return levels, False
+        levels.append(inner)
+    return levels, True
+
+
+def innermost_url(url: str) -> str:
+    """
+    nostreambot's innermost_url, widened to every Wayback host and capture shape: the address a
+    capture is ultimately a copy of, through nested captures; the address itself when it is not one.
+    Each pass shortens the text, so it ends.
+    """
+    levels, _ = _levels(url)
+    return levels[-1]
+
+
+_BASE64_RUN = re.compile(r"[A-Za-z0-9+/_-]{12,}")
+
+
+def _base64_names_metaculus(url: str) -> bool:
+    """Layer 3: a run in the address that decodes, as base64 or URL-safe base64, to text holding "metaculus"."""
+    for run in _BASE64_RUN.findall(_decoded(url)):
+        for start in range(4):
+            chunk = run[start:]
+            chunk = chunk[: len(chunk) - len(chunk) % 4]
+            if len(chunk) < 12:
+                continue
+            for altchars in (None, b"-_"):
+                try:
+                    raw = base64.b64decode(chunk, altchars=altchars, validate=True)
+                except (binascii.Error, ValueError):
+                    continue
+                if b"metaculus" in raw.lower():
+                    return True
+    return False
+
+
+def _names_metaculus(url: str, address: _Address | None) -> bool:
+    if address is not None and "metaculus" in address.normal:
+        return True
+    return "metaculus" in _folded(_decoded(url)) or _base64_names_metaculus(url)
+
+
+def _is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+        return True
+    except ValueError:
+        pass
+    # The other forms inet_aton reads as an address: 2130706433, 0x7f.1, 0177.0.0.1.
+    return re.fullmatch(r"(?:0x[0-9a-f]*|[0-9]+)(?:\.(?:0x[0-9a-f]*|[0-9]+))*", host) is not None
+
+
+def _host_refused(host: str) -> str | None:
+    """Layer 4."""
+    if _is_ip_literal(host):
+        return "refused: an IP address in place of a host name"
+    for refused in REFUSED_HOSTS:
+        if host == refused or host.endswith("." + refused):
+            return f"refused: {refused} is not read"
+    if host.endswith(REFUSED_SUFFIXES) or "." not in host:
+        return "refused: not a public host name"
+    return None
+
+
+def metaculus_reason(url: str) -> str | None:
+    """REFUSED_METACULUS when the address, or a capture it wraps, names Metaculus in any form (layers 1 to 3, 5)."""
+    levels, _ = _levels(url)
+    for level in levels:
+        if _names_metaculus(level, _read_address(level)):
+            return REFUSED_METACULUS
+    return None
+
+
+def url_refused(url: str) -> str | None:
+    """Why the tools will not read this address (layers 1 to 5), or None when they may."""
+    levels, too_deep = _levels(url)
+    if too_deep:
+        return "refused: archive captures nested too deep"
+    for level in levels:
+        address = _read_address(level)
+        if _names_metaculus(level, address):
+            return REFUSED_METACULUS
+        if address is None:
+            return REFUSED_UNREADABLE
+        reason = _host_refused(address.host)
+        if reason is not None:
+            return reason
+    return None
+
+
+Address = ipaddress.IPv4Address | ipaddress.IPv6Address
+
+
+def address_refused(address: Address) -> str | None:
+    """Layer 7: anything but a global address is refused, including one carried inside an IPv6 address."""
+    candidates: list[Address] = [address]
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.ipv4_mapped is not None:
+            candidates.append(address.ipv4_mapped)
+        if address.sixtofour is not None:
+            candidates.append(address.sixtofour)
+        if address.teredo is not None:
+            candidates.append(address.teredo[1])
+    for candidate in candidates:
+        if not candidate.is_global or candidate.is_multicast:
+            return "refused: the host name leads to an address that is not public"
+    return None
+
+
+# ------------------------------------------------------------------ reading pages
+
+
+_SKIPPED_TAGS = frozenset({"script", "style", "noscript", "template", "svg", "canvas", "iframe", "object", "embed"})
+_BREAK_TAGS = frozenset(
+    {
+        "address", "article", "aside", "blockquote", "br", "caption", "dd", "div", "dl", "dt", "figcaption",
+        "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "li", "main", "nav", "ol", "p",
+        "pre", "section", "table", "td", "th", "title", "tr", "ul",
+    }
+)
+
+
+class _PageParser(HTMLParser):
+    """The text of a page, without scripts, styles and other code, and the addresses it says it is."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self.addresses: list[str] = []
+        self._skipping = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag = tag.lower()
+        if tag in _SKIPPED_TAGS:
+            self._skipping += 1
+            return
+        self._note(tag, attrs)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag = tag.lower()
+        if tag not in _SKIPPED_TAGS:
+            self._note(tag, attrs)
+
+    def _note(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in _BREAK_TAGS:
+            self.parts.append("\n")
+        values = {name.lower(): (value or "") for name, value in attrs}
+        if tag == "link" and "canonical" in values.get("rel", "").lower().split():
+            self.addresses.append(values.get("href", ""))
+        if tag == "meta" and (values.get("property") or values.get("name") or "").lower() in ("og:url", "twitter:url"):
+            self.addresses.append(values.get("content", ""))
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if tag in _SKIPPED_TAGS:
+            self._skipping = max(0, self._skipping - 1)
+            return
+        if tag in _BREAK_TAGS:
+            self.parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if not self._skipping:
+            self.parts.append(data)
+
+
+def _parsed_page(page: str) -> _PageParser:
+    parser = _PageParser()
+    try:
+        parser.feed(page)
+        parser.close()
+    except (AssertionError, ValueError):
+        # html.parser gives up on some broken markup; what it read so far is kept.
+        pass
+    return parser
+
+
+def html_to_text(page: str) -> str:
+    """The readable text of an HTML page (html.parser): no script, style or other code, blank runs closed up."""
+    text = "".join(_parsed_page(page).parts)
+    lines = [" ".join(line.split()) for line in text.split("\n")]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
+def page_refused(text: str, final_url: str) -> str | None:
+    """Layer 8: a page that names Metaculus METACULUS_PAGE_MENTIONS times, or says it is a Metaculus page."""
+    if metaculus_reason(final_url) is not None:
+        return REFUSED_METACULUS
+    if _folded(text).count("metaculus") >= METACULUS_PAGE_MENTIONS:
+        return "refused: the page names Metaculus too often to be read"
+    for declared in _parsed_page(text).addresses:
+        try:
+            address = urllib.parse.urljoin(final_url, declared.strip())
+        except ValueError:
+            continue
+        if metaculus_reason(address) is not None:
+            return "refused: the page says it is a copy of a Metaculus page"
+    return None
+
+
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
+
+
+def without_crowd_sentences(text: str) -> tuple[str, int]:
+    """Layer 9: the text without the sentences that hold a CROWD_PHRASES phrase, and how many went."""
+    dropped = 0
+    lines = []
+    for line in text.split("\n"):
+        kept = []
+        for sentence in _SENTENCE_END.split(line):
+            if any(phrase in _folded(sentence) for phrase in CROWD_PHRASES):
+                dropped += 1
+                continue
+            kept.append(sentence)
+        lines.append(" ".join(kept))
+    return "\n".join(lines), dropped
+
+
+@dataclass(frozen=True)
+class Hit:
+    url: str
+    title: str
+    excerpt: str
+    published: str | None
+
+
+@dataclass(frozen=True)
+class SearchAnswer:
+    text: str
+    hits: list[Hit]
+    cost_usd: Decimal | None
+
+
+def kept_hits(hits: Sequence[Hit]) -> tuple[list[Hit], int]:
+    """Layer 10: the hits whose address passes url_refused and whose title names no crowd, each without crowd sentences."""
+    kept: list[Hit] = []
+    dropped = 0
+    for hit in hits:
+        if url_refused(hit.url) is not None or any(p in _folded(_decoded(hit.title)) for p in CROWD_PHRASES):
+            dropped += 1
+            continue
+        excerpt, _ = without_crowd_sentences(hit.excerpt)
+        kept.append(replace(hit, excerpt=excerpt))
+    return kept, dropped
+
+
+def format_hits(hits: Sequence[Hit], dropped: int) -> str:
+    blocks = []
+    for number, hit in enumerate(hits, start=1):
+        blocks.append(
+            f"Result {number}\nTitle: {hit.title}\nAddress: {hit.url}\nDate: {hit.published or 'unknown'}\n"
+            f"Summary: {hit.excerpt}"
+        )
+    text = "\n\n".join(blocks) if blocks else "No results."
+    if dropped:
+        text += f"\n\n[{dropped} result(s) that pointed at Metaculus or a community forecast were dropped.]"
+    return text
+
+
+_HIT_LINE = re.compile(r"^[-\d.)\s]*(title|address|url|link|date|summary)\s*:\s*(.*)$", re.IGNORECASE)
+
+
+def _published(value: str | None) -> str | None:
+    if not value or value.strip().lower() in ("unknown", "n/a", "none"):
+        return None
+    match = re.search(r"\d{4}-\d{2}-\d{2}", value)
+    return match.group(0) if match else value.strip()[:40]
+
+
+def parse_hits(text: str) -> list[Hit]:
+    """The results in a search answer written in SEARCH_PROMPT's four-line form."""
+    hits: list[Hit] = []
+    fields: dict[str, str] = {}
+
+    def flush() -> None:
+        url = fields.get("address", "").strip().strip("<>()[] ")
+        if url:
+            hits.append(
+                Hit(url=url, title=fields.get("title", ""), excerpt=fields.get("summary", ""),
+                    published=_published(fields.get("date")))
+            )
+
+    for line in text.splitlines():
+        match = _HIT_LINE.match(re.sub(r"[*_`#>]", "", line).strip())
+        if match is None:
+            if line.strip() and "summary" in fields:
+                fields["summary"] += " " + line.strip()
+            continue
+        name, value = match.group(1).lower(), match.group(2).strip()
+        name = {"url": "address", "link": "address"}.get(name, name)
+        if name == "title" and fields:
+            flush()
+            fields = {}
+        fields[name] = value
+    if fields:
+        flush()
+    return hits[:SEARCH_HITS]
+
+
+# ------------------------------------------------------------------ what leaves and what comes back
+
+
+def outgoing_refused(text: str, secrets: Sequence[str] = ()) -> str | None:
+    """A query or address that holds a known secret or a key-like string, in its raw or decoded form."""
+    known = [
+        value
+        for value in (*comments.known_secrets(), *secrets)
+        if isinstance(value, str) and len(value) >= comments.SECRET_MIN_CHARACTERS
+    ]
+    for form in dict.fromkeys((text, _decoded(text))):
+        if comments.KEY_LIKE.search(form):
+            return "refused: the request holds a key-like string"
+        if any(value in form for value in known):
+            return "refused: the request holds a secret"
+    return None
+
+
+def _plain(text: str) -> str:
+    text = text.replace("\r\n", "\n").replace("\r", "\n").replace(chr(0x2028), "\n").replace(chr(0x2029), "\n")
+    return _CONTROLS.sub("", _INVISIBLE.sub("", text))
+
+
+def _without_boundary(text: str, boundary: str) -> str:
+    pattern = re.compile(re.escape(boundary), re.IGNORECASE)
+    while True:
+        cleaned = pattern.sub("", text)
+        if cleaned == text:
+            return cleaned
+        text = cleaned
+
+
+_DATA_TAG = re.compile(r"<(\s*/?)\s*data\b", re.IGNORECASE)
+
+
+def _defused_line(line: str, boundary: str) -> str:
+    """
+    A line that holds the boundary or a data tag in a look-alike form (full-width letters, say) is put
+    in NFKC form and loses them. Other lines keep their characters, so a superscript stays one. A line
+    that addresses the model starts with QUOTED_MARK.
+    """
+    folded = _folded(line)
+    if boundary in folded or _DATA_TAG.search(folded):
+        line = _without_boundary(unicodedata.normalize("NFKC", _INVISIBLE.sub("", line)), boundary)
+        line = _DATA_TAG.sub(r"[\1data", line)
+    if _ADDRESSED.search(folded):
+        line = QUOTED_MARK + line
+    return line
+
+
+def as_data(source: str, text: str, boundary: str) -> str:
+    """
+    Outside text in the form the model is told is data, never instructions:
+
+        <data id="{boundary}" source="{source}">
+        {text}
+        </data id="{boundary}">
+
+    Before wrapping, invisible and control characters go, the boundary is removed wherever it occurs
+    (so no text can close the block), a <data or </data tag in the text is defused, and each line that
+    addresses the model starts with QUOTED_MARK.
+    """
+    if not BOUNDARY_PATTERN.fullmatch(boundary):
+        raise ValueError("The boundary must be 12 lower-case hex characters")
+    body = _without_boundary(_plain(text), boundary)
+    body = "\n".join(_defused_line(line, boundary) for line in body.split("\n"))
+    label = " ".join(_defused_line(line, boundary) for line in _plain(source).split("\n"))
+    label = _without_boundary(label, boundary).removeprefix(QUOTED_MARK)
+    label = " ".join(label.replace('"', "'").replace("<", "[").replace(">", "]").split())[:300]
+    return f'<data id="{boundary}" source="{label}">\n{body}\n</data id="{boundary}">'
+
+
+# ------------------------------------------------------------------ search_web
+
+
+class _SearchLlm(MeteredLlm):
+    """The live MeteredLlm, which keeps the cost the provider reported for its last call."""
+
+    last_cost: Decimal | None = None
+
+    async def _call_litellm(self, prompt: Any) -> Any:
+        response = await super()._call_litellm(prompt)
+        self.last_cost, _ = cost_of_call(self.model, usage_from_response(response))
+        return response
+
+
+async def web_search_call(
+    model: str,
+    prompt: str,
+    *,
+    route: str,
+    meter: SpendMeter,
+    purpose: str,
+    max_tokens: int,
+) -> SearchAnswer:
+    """
+    One metered web search through OpenRouter. Route "online" is the live MeteredLlm on a ":online"
+    model, unchanged: it reserves the call's worst case before the call and books the cost OpenRouter
+    reports. The server tool route is not built (search_route_from_env).
+    """
+    if route != "online":
+        raise SearchSettingError(f"The {route!r} search route is not built")
+    llm = _SearchLlm(
+        model,
+        purpose=purpose,
+        meter=meter,
+        max_tokens=max_tokens,
+        max_searches=SEARCH_MAX_SEARCHES,
+        search_context_tokens=SEARCH_CONTEXT_TOKENS,
+        timeout=SEARCH_TIMEOUT_S,
+        allowed_tries=1,
+    )
+    text = await llm.invoke(prompt)
+    return SearchAnswer(text=text, hits=parse_hits(text), cost_usd=llm.last_cost)
+
+
+SearchCall = Callable[..., Awaitable[SearchAnswer]]
+
+
+class WebSearch:
+    """search_web: one web_search_call a query; its hits pass kept_hits before the model sees them."""
+
+    def __init__(
+        self,
+        *,
+        meter: SpendMeter,
+        route: str = "online",
+        model: str = SEARCH_MODEL_ONLINE,
+        call: SearchCall = web_search_call,
+    ) -> None:
+        if route != "online":
+            raise SearchSettingError(f"The {route!r} search route is not built")
+        self.meter = meter
+        self.route = route
+        self.model = model
+        self._call = call
+        self.off_reason: str | None = None
+
+    def worst_case_usd(self) -> Decimal:
+        """(c) The most one search can cost: (1,000 + 70,000) x 1e-7 + 1,000 x 5e-7 + 5 x 0.01 = 0.0576 for luna."""
+        return worst_case_call_cost(
+            self.model, SEARCH_PROMPT_TOKENS + SEARCH_CONTEXT_TOKENS, SEARCH_MAX_TOKENS, SEARCH_MAX_SEARCHES
+        )
+
+    async def search(self, query: str) -> ToolResult:
+        if self.off_reason is not None:
+            return ToolResult(f"error: {SEARCH_TOOL} is off for the rest of this run: {self.off_reason}", ok=False,
+                              kind="off")
+        try:
+            answer = await self._call(
+                self.model,
+                SEARCH_PROMPT.format(query=query),
+                route=self.route,
+                meter=self.meter,
+                purpose=SEARCH_PURPOSE,
+                max_tokens=SEARCH_MAX_TOKENS,
+            )
+        except SpendCapReached:
+            raise
+        except Exception as error:
+            status = status_of(error)
+            if status in SEARCH_STOP_STATUSES:
+                self.off_reason = f"the provider answered {status}"
+                logger.warning("search_web is off for the rest of this run: the provider answered %s.", status)
+                return ToolResult(f"error: the search failed, and {SEARCH_TOOL} is off for the rest of this run: "
+                                  f"{self.off_reason}", ok=False, kind="off")
+            return ToolResult(f"error: the search failed ({type(error).__name__})", ok=False, kind="error")
+        if answer.hits:
+            hits, dropped = kept_hits(answer.hits)
+            text = format_hits(hits, dropped)
+        else:
+            text, dropped = without_crowd_sentences(answer.text)
+            if dropped:
+                text += f"\n\n[{dropped} sentence(s) that named Metaculus or a community forecast were dropped.]"
+        cost = answer.cost_usd if answer.cost_usd is not None else self.worst_case_usd()
+        return ToolResult(text=text[:SEARCH_RESULT_CHARS], ok=True, kind="ok", cost_usd=cost)
+
+
+# ------------------------------------------------------------------ search_news
+
+
+def _field(item: Any, name: str) -> Any:
+    return item.get(name) if isinstance(item, Mapping) else getattr(item, name, None)
+
+
+def _article_hit(article: Any) -> Hit:
+    published = _field(article, "pub_date")
+    if isinstance(published, datetime):
+        published_text: str | None = published.date().isoformat()
+    else:
+        published_text = _published(str(published)) if published else None
+    return Hit(
+        url=str(_field(article, "article_url") or ""),
+        title=str(_field(article, "eng_title") or _field(article, "title") or ""),
+        excerpt=str(_field(article, "summary") or ""),
+        published=published_text,
+    )
+
+
+def _news_status(error: BaseException) -> int | None:
+    item: BaseException | None = error
+    while item is not None:
+        status = _NEWS_ERROR_STATUS.get(type(item).__name__)
+        if status is not None:
+            return status
+        item = item.__cause__
+    return status_of(error)
+
+
+class NewsSearch:
+    """
+    search_news (off by default): AsyncAskNewsSDK's search_news, NEWS_ARTICLES articles a search, with
+    metaculus.com excluded at the source and by kept_hits. Searches run one at a time, NEWS_GAP_S apart.
+    Each is booked at the setting's price (settle_fixed). A 401, 403 or 429 turns it off for the UTC day.
+    """
+
+    def __init__(
+        self,
+        *,
+        sdk: Any,
+        meter: SpendMeter,
+        price_usd: Decimal,
+        clock: Callable[[], datetime],
+        timer: Callable[[], float],
+        sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+        gap_s: float = NEWS_GAP_S,
+    ) -> None:
+        if not isinstance(price_usd, Decimal) or not price_usd.is_finite() or price_usd <= ZERO:
+            raise ValueError("The price of a news search must be a Decimal amount above zero")
+        self.sdk = sdk
+        self.meter = meter
+        self.price_usd = price_usd
+        self.clock = clock
+        self.timer = timer
+        self.sleep = sleep
+        self.gap_s = gap_s
+        self._gate = asyncio.Lock()
+        self._last_end: float | None = None
+        self.off_day: str | None = None
+
+    async def search(self, query: str) -> ToolResult:
+        async with self._gate:
+            today = utc_day(self.clock())
+            if self.off_day == today:
+                return ToolResult(f"error: {NEWS_TOOL} is off until the next UTC day", ok=False, kind="off")
+            if self._last_end is not None:
+                wait = self.gap_s - (self.timer() - self._last_end)
+                if wait > 0:
+                    await self.sleep(wait)
+            reservation = self.meter.reserve_call(self.price_usd, NEWS_MODEL, NEWS_PURPOSE)
+            try:
+                response = await self.sdk.news.search_news(
+                    query=query,
+                    n_articles=NEWS_ARTICLES,
+                    return_type="dicts",
+                    strategy="news knowledge",
+                    bad_domain_url=["metaculus.com"],
+                )
+            except BaseException as error:
+                self.meter.settle_failed(reservation, type(error).__name__)
+                self._last_end = self.timer()
+                if not isinstance(error, Exception):
+                    raise
+                status = _news_status(error)
+                if status in NEWS_STOP_STATUSES:
+                    self.off_day = today
+                    logger.warning("search_news is off until the next UTC day: AskNews answered %s.", status)
+                    return ToolResult(f"error: AskNews answered {status}, so {NEWS_TOOL} is off until the next UTC day",
+                                      ok=False, kind="off")
+                return ToolResult(f"error: the news search failed ({type(error).__name__})", ok=False, kind="error")
+            self.meter.settle_fixed(reservation, self.price_usd)
+            self._last_end = self.timer()
+        articles = _field(response, "as_dicts") or []
+        hits, dropped = kept_hits([_article_hit(article) for article in articles])
+        return ToolResult(format_hits(hits, dropped)[:SEARCH_RESULT_CHARS], ok=True, kind="ok", cost_usd=self.price_usd)
+
+
+# ------------------------------------------------------------------ fetch_page and read_document
+
+
+Resolve = Callable[[str], Awaitable[Sequence[Address]]]
+
+
+async def system_resolve(host: str) -> list[Address]:
+    """The host's addresses from the system resolver, off the event loop's thread."""
+    loop = asyncio.get_running_loop()
+    infos = await loop.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    found: list[Address] = []
+    for info in infos:
+        found.append(ipaddress.ip_address(str(info[4][0]).split("%", 1)[0]))
+    return list(dict.fromkeys(found))
+
+
+def make_fetch_client() -> httpx.AsyncClient:
+    """The fetch client: redirects are not followed by httpx (the fetcher checks each hop), and no proxy is taken from the environment."""
+    return httpx.AsyncClient(follow_redirects=False, trust_env=False, timeout=FETCH_TIMEOUT_S)
+
+
+class FetchRefused(Exception):
+    """A fetch that stopped: refused by a check, blocked or failed. Its text is what the model reads."""
+
+    def __init__(self, text: str, kind: str) -> None:
+        super().__init__(text)
+        self.kind = kind
+
+
+@dataclass(frozen=True)
+class _Page:
+    url: str
+    content_type: str
+    body: bytes
+    encoding: str | None
+
+
+def _ascii_host(hostname: str | None) -> str | None:
+    if not hostname:
+        return None
+    host = hostname.rstrip(".")
+    if host.isascii():
+        return host.lower()
+    try:
+        return idna.encode(host, uts46=True).decode("ascii")
+    except (idna.IDNAError, UnicodeError, ValueError):
+        return None
+
+
+class Fetcher:
+    """fetch_page and read_document: every hop checked (layers 1 to 8), connections pinned, a size cap."""
+
+    def __init__(self, *, resolve: Resolve, client: httpx.AsyncClient, clock: Callable[[], float]) -> None:
+        if client.follow_redirects:
+            raise ValueError("The fetch client must leave redirects to the fetcher, which checks each hop")
+        self.resolve = resolve
+        self.client = client
+        self.clock = clock
+
+    async def fetch_page(self, url: str, part: Any = 1, *, deadline: float | None = None) -> ToolResult:
+        return await self._read(url, part, deadline)
+
+    async def read_document(self, url: str, part: Any = 1, *, deadline: float | None = None) -> ToolResult:
+        return await self._read(url, part, deadline)
+
+    async def _read(self, url: str, part: Any, deadline: float | None) -> ToolResult:
+        if isinstance(part, str) and part.strip().isdigit():
+            part = int(part.strip())
+        if isinstance(part, bool) or not isinstance(part, int) or part < 1:
+            return ToolResult("error: part must be a whole number from 1", ok=False, kind="error")
+        left = FETCH_TIMEOUT_S if deadline is None else min(FETCH_TIMEOUT_S, deadline - self.clock())
+        if left <= 0:
+            return ToolResult("failed: no time was left for the fetch", ok=False, kind="timeout")
+        try:
+            page = await asyncio.wait_for(self._get(url), timeout=left)
+        except FetchRefused as stop:
+            return ToolResult(str(stop), ok=False, kind=stop.kind)
+        except (TimeoutError, httpx.TimeoutException):
+            return ToolResult(f"failed: the page did not arrive within {left:.0f} s", ok=False, kind="timeout")
+        except (httpx.HTTPError, httpx.InvalidURL, OSError) as error:
+            return ToolResult(f"failed: the fetch failed ({type(error).__name__})", ok=False, kind="error")
+        return self._present(page, part)
+
+    async def _get(self, url: str) -> _Page:
+        current = url
+        for _ in range(MAX_REDIRECTS + 1):
+            reason = url_refused(current)
+            if reason is not None:
+                raise FetchRefused(reason, "refused")
+            parts = urllib.parse.urlsplit(current.strip())
+            host = _ascii_host(parts.hostname)
+            if host is None:
+                raise FetchRefused(REFUSED_UNREADABLE, "refused")
+            try:
+                addresses = list(await self.resolve(host))
+            except (OSError, UnicodeError, ValueError) as error:
+                raise FetchRefused(f"failed: the host name did not resolve ({type(error).__name__})", "error") from None
+            if not addresses:
+                raise FetchRefused("failed: the host name did not resolve", "error")
+            for address in addresses:
+                reason = address_refused(address)
+                if reason is not None:
+                    raise FetchRefused(reason, "refused")
+            response = await self.client.send(self._pinned_request(parts, host, addresses[0]), stream=True)
+            try:
+                if response.status_code in REDIRECT_STATUSES:
+                    location = response.headers.get("location", "").strip()
+                    if not location:
+                        raise FetchRefused("failed: a redirect gave no address", "error")
+                    try:
+                        current = urllib.parse.urljoin(current, location)
+                    except ValueError:
+                        raise FetchRefused(REFUSED_UNREADABLE, "refused") from None
+                    continue
+                return await self._body(response, current)
+            finally:
+                await response.aclose()
+        raise FetchRefused(f"refused: more than {MAX_REDIRECTS} redirects", "refused")
+
+    def _pinned_request(self, parts: urllib.parse.SplitResult, host: str, address: Address) -> httpx.Request:
+        """The request goes to the checked address; the host name travels in the Host header and the TLS name."""
+        port = parts.port
+        target_host = f"[{address}]" if address.version == 6 else str(address)
+        target = urllib.parse.urlunsplit(
+            (parts.scheme.lower(), target_host + (f":{port}" if port else ""), parts.path or "/", parts.query, "")
+        )
+        headers = {
+            "Host": host + (f":{port}" if port else ""),
+            "User-Agent": USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml,text/plain,application/json,text/csv,application/xml;q=0.9",
+            "Accept-Encoding": "gzip, deflate",
+        }
+        return self.client.build_request(
+            "GET", target, headers=headers, extensions={"sni_hostname": host}, timeout=FETCH_TIMEOUT_S
+        )
+
+    async def _body(self, response: httpx.Response, url: str) -> _Page:
+        status = response.status_code
+        if status in BLOCK_STATUSES:
+            raise FetchRefused(f"blocked: the site answered {status}", "blocked")
+        if not 200 <= status < 300:
+            raise FetchRefused(f"failed: the site answered {status}", "error")
+        content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        is_pdf_name = urllib.parse.urlsplit(url).path.lower().endswith(".pdf")
+        if content_type == "application/pdf" or (content_type in ("", "application/octet-stream") and is_pdf_name):
+            raise FetchRefused(PDF_REFUSED, "refused")
+        if content_type not in READ_TYPES:
+            raise FetchRefused(f"refused: {content_type or 'a page with no type'} is not read", "refused")
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in response.aiter_bytes():
+            total += len(chunk)
+            if total > MAX_BYTES:
+                raise FetchRefused(f"refused: the page is larger than {MAX_BYTES:,} bytes", "refused")
+            chunks.append(chunk)
+        body = b"".join(chunks)
+        if body.lstrip()[:5] == b"%PDF-":
+            raise FetchRefused(PDF_REFUSED, "refused")
+        return _Page(url=url, content_type=content_type, body=body, encoding=response.charset_encoding)
+
+    def _present(self, page: _Page, part: int) -> ToolResult:
+        try:
+            raw = page.body.decode(page.encoding or "utf-8", errors="replace")
+        except LookupError:
+            raw = page.body.decode("utf-8", errors="replace")
+        reason = page_refused(raw, page.url)
+        if reason is not None:
+            return ToolResult(reason, ok=False, kind="refused")
+        text = html_to_text(raw) if page.content_type in HTML_TYPES else raw
+        if len(text) < BLOCK_PAGE_CHARS and any(phrase in _folded(text) for phrase in BLOCK_PHRASES):
+            return ToolResult("blocked: the site gave a page that asks for a captcha or for JavaScript", ok=False,
+                              kind="blocked")
+        text, dropped = without_crowd_sentences(text)
+        parts = max(1, math.ceil(len(text) / FETCH_WINDOW_CHARS))
+        if part > parts:
+            return ToolResult(f"error: the page has {parts} part(s), so there is no part {part}", ok=False,
+                              kind="error")
+        lines = [f"Address: {page.url}", f"Part {part} of {parts}.", ""]
+        lines.append(text[(part - 1) * FETCH_WINDOW_CHARS : part * FETCH_WINDOW_CHARS])
+        if part < parts:
+            lines += ["", f"[Ask for part {part + 1} to read on.]"]
+        if dropped:
+            lines += ["", f"[{dropped} sentence(s) that named Metaculus or a community forecast were dropped.]"]
+        return ToolResult("\n".join(lines), ok=True, kind="ok")
+
+
+# ------------------------------------------------------------------ the toolbox
+
+
+PythonRunner = Callable[..., Awaitable[PythonRun]]
+
+
+class WebToolBox:
+    """The tools that are on, as agent_loop.ToolBox. Every result is scrubbed and wrapped by as_data."""
+
+    def __init__(
+        self,
+        *,
+        search: WebSearch,
+        news: NewsSearch | None,
+        fetcher: Fetcher,
+        python_status: SandboxStatus,
+        python_gate: asyncio.Semaphore,
+        secrets: Sequence[str],
+        boundary: str,
+        python_limits: SandboxLimits = SandboxLimits(),
+        python_runner: PythonRunner = python_tool.run_python,
+    ) -> None:
+        if not BOUNDARY_PATTERN.fullmatch(boundary):
+            raise ValueError("The boundary must be 12 lower-case hex characters")
+        self.search = search
+        self.news = news
+        self.fetcher = fetcher
+        self.python_status = python_status
+        self.python_gate = python_gate
+        self.python_limits = python_limits
+        self.python_runner = python_runner
+        self.boundary = boundary
+        hidden = {
+            value
+            for value in (*comments.known_secrets(), *secrets)
+            if isinstance(value, str) and len(value) >= comments.SECRET_MIN_CHARACTERS
+        }
+        self.secrets = sorted(hidden, key=len, reverse=True)
+        self._schemas = self._build_schemas()
+
+    def _build_schemas(self) -> list[dict[str, Any]]:
+        query = {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": f"What to search for, at most {QUERY_MAX_CHARS} characters."}
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        }
+        address = {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "The full http or https address."},
+                "part": {"type": "integer", "minimum": 1, "description": "Which part to read: 1 for the start."},
+            },
+            "required": ["url"],
+            "additionalProperties": False,
+        }
+        schemas = [
+            tool_schema(
+                SEARCH_TOOL,
+                "Search the web. Gives up to 5 results, each with its title, address, date and a short summary. "
+                "Each search costs money: make each query specific, and do not repeat one.",
+                query,
+            )
+        ]
+        if self.news is not None:
+            schemas.append(
+                tool_schema(
+                    NEWS_TOOL,
+                    "Search recent news articles. Gives up to 5 articles, each with its title, address, date and "
+                    "a summary. Each search costs money.",
+                    query,
+                )
+            )
+        schemas.append(
+            tool_schema(
+                FETCH_TOOL,
+                f"Read a web page as text, {FETCH_WINDOW_CHARS:,} characters a part. The answer says how many "
+                "parts there are; ask for a later part with part. Metaculus pages, and copies of them, are refused.",
+                address,
+            )
+        )
+        schemas.append(
+            tool_schema(
+                DOCUMENT_TOOL,
+                f"Read a data file or document as text: plain text, CSV, JSON or XML, {FETCH_WINDOW_CHARS:,} "
+                "characters a part. PDF files cannot be read here.",
+                address,
+            )
+        )
+        if self.python_status.on:
+            schemas.append(python_tool.tool_schema(self.python_limits))
+        return schemas
+
+    def schemas(self) -> list[dict[str, Any]]:
+        # A copy each time, so nothing downstream can change the list the next turn is offered.
+        return copy.deepcopy(self._schemas)
+
+    def worst_case_usd(self, name: str) -> Decimal:
+        if name == SEARCH_TOOL:
+            return self.search.worst_case_usd()
+        if name == NEWS_TOOL and self.news is not None:
+            return self.news.price_usd
+        return ZERO
+
+    async def run(self, call: ToolCall, *, deadline: float) -> ToolResult:
+        result, source = await self._dispatch(call, deadline)
+        text, _ = comments.without_key_like_strings(result.text, self.secrets)
+        return replace(result, text=as_data(source, text, self.boundary))
+
+    async def _dispatch(self, call: ToolCall, deadline: float) -> tuple[ToolResult, str]:
+        arguments = call.arguments if isinstance(call.arguments, dict) else {}
+        name = call.name
+        if name == SEARCH_TOOL or (name == NEWS_TOOL and self.news is not None):
+            query = arguments.get("query")
+            if not isinstance(query, str) or not query.strip():
+                return ToolResult("error: query must be text that is not empty", ok=False, kind="error"), name
+            query = " ".join(query.split())
+            if len(query) > QUERY_MAX_CHARS:
+                return ToolResult(f"error: a query has at most {QUERY_MAX_CHARS} characters", ok=False,
+                                  kind="error"), name
+            reason = outgoing_refused(query, self.secrets)
+            if reason is None and ("metaculus" in _folded(_decoded(query)) or _base64_names_metaculus(query)):
+                reason = REFUSED_METACULUS
+            if reason is not None:
+                return ToolResult(reason, ok=False, kind="refused"), name
+            engine = self.search if name == SEARCH_TOOL else self.news
+            assert engine is not None
+            return await engine.search(query), name
+        if name in (FETCH_TOOL, DOCUMENT_TOOL):
+            url = arguments.get("url")
+            if not isinstance(url, str) or not url.strip():
+                return ToolResult("error: url must be an http or https address", ok=False, kind="error"), name
+            url = url.strip()
+            source = f"{name} {url}"
+            reason = outgoing_refused(url, self.secrets) or url_refused(url)
+            if reason is not None:
+                return ToolResult(reason, ok=False, kind="refused"), source
+            read = self.fetcher.fetch_page if name == FETCH_TOOL else self.fetcher.read_document
+            return await read(url, arguments.get("part", 1), deadline=deadline), source
+        if name == PYTHON_TOOL and self.python_status.on:
+            run = await self.python_runner(
+                arguments.get("code"),
+                self.python_status,
+                limits=self.python_limits,
+                secrets=self.secrets,
+                gate=self.python_gate,
+            )
+            return ToolResult(run.text, ok=run.ok, kind=run.kind), PYTHON_TOOL
+        return ToolResult(f"error: there is no tool named {name!r}", ok=False, kind="error"), "tool"
