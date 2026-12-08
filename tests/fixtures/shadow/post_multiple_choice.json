@@ -1,0 +1,39 @@
+{
+  "_synthetic": "SYNTHETIC FIXTURE. An invented post shaped like the Metaculus /api/posts/{id}/ answer for a MiniBench multiple choice question. Nothing here was observed. The crowd's view (CROWD_MARKERS in tests/shadow_fakes.py) sits at several depths; no shadow card may hold it.",
+  "id": 602,
+  "title": "SYNTHETIC: Which made-up river will flood first this winter?",
+  "status": "open",
+  "published_at": "2026-12-14T08:00:00Z",
+  "open_time": "2026-12-14T08:00:00Z",
+  "scheduled_close_time": "2026-12-14T11:00:00Z",
+  "scheduled_resolve_time": "2027-01-31T12:00:00Z",
+  "nr_forecasters": 4321,
+  "projects": {
+    "tournament": [{"id": 88001, "slug": "minibench-2026-12-14", "name": "SYNTHETIC MiniBench"}],
+    "default_project": {"id": 88001, "visibility": "normal"}
+  },
+  "question": {
+    "id": 6002,
+    "title": "SYNTHETIC: Which made-up river will flood first this winter?",
+    "type": "multiple_choice",
+    "status": "open",
+    "options": ["SYNTHETIC Amberflow", "SYNTHETIC Brightwater", "SYNTHETIC Coldbrook"],
+    "group_variable": "SYNTHETIC river",
+    "description": "SYNTHETIC background: three made-up rivers flood most winters, each in its own month.",
+    "resolution_criteria": "SYNTHETIC criteria: resolves as the river the made-up flood office names first in a flood warning after this question opens.",
+    "fine_print": "SYNTHETIC fine print: a warning withdrawn within an hour does not count.",
+    "open_time": "2026-12-14T08:00:00Z",
+    "scheduled_close_time": "2026-12-14T11:00:00Z",
+    "scheduled_resolve_time": "2027-01-31T12:00:00Z",
+    "question_weight": 1.0,
+    "aggregations": {
+      "recency_weighted": {
+        "latest": {"forecast_values": [0.8123, 0.1, 0.0877], "forecaster_count": 4321},
+        "history": [{"forecast_values": [0.8123, 0.1, 0.0877], "note": "SYNTHETIC-CROWD"}]
+      }
+    },
+    "my_forecasts": {"history": [], "latest": null},
+    "forecasts_count": 9876,
+    "community_prediction": {"full": {"note": "SYNTHETIC-CROWD", "q2": 0.8123}}
+  }
+}

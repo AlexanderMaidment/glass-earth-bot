@@ -117,8 +117,8 @@ SEARCH_PROMPT = (
 
 # ------------------------------------------------------------------ search_news
 
-NEWS_SWITCH_ENV = "GLASS_EARTH_SHADOW_NEWS"
-NEWS_PRICE_ENV = "GLASS_EARTH_SHADOW_NEWS_PRICE_USD"
+NEWS_SWITCH_ENV = "GLASS_EARTH_SHADOW_ASKNEWS"
+NEWS_PRICE_ENV = "GLASS_EARTH_SHADOW_ASKNEWS_USD_PER_CALL"
 # How the spend log names an AskNews search. It is not a model.
 NEWS_MODEL = "asknews/search_news"
 NEWS_PURPOSE = "shadow_news"
@@ -258,7 +258,7 @@ class SearchSettingError(ValueError):
 
 
 class NewsSettingError(ValueError):
-    """GLASS_EARTH_SHADOW_NEWS or its price has a value the shadow cannot use, so the job stops."""
+    """GLASS_EARTH_SHADOW_ASKNEWS or its price has a value the shadow cannot use, so the job stops."""
 
 
 def search_route_from_env(environ: Mapping[str, str]) -> str:
@@ -283,8 +283,9 @@ def search_route_from_env(environ: Mapping[str, str]) -> str:
 
 def news_settings_from_env(environ: Mapping[str, str]) -> Decimal | None:
     """
-    The price booked for one AskNews search when search_news is on (GLASS_EARTH_SHADOW_NEWS=on), or
-    None when it is off, the default. On needs GLASS_EARTH_SHADOW_NEWS_PRICE_USD, above zero.
+    The price booked for one AskNews search when search_news is on (GLASS_EARTH_SHADOW_ASKNEWS=on), or
+    None when it is off, the default. With the switch on and GLASS_EARTH_SHADOW_ASKNEWS_USD_PER_CALL
+    unset, it stays off; a price that is not an amount above zero stops the job.
     """
     raw = environ.get(NEWS_SWITCH_ENV)
     if raw is None or raw.strip() == "" or raw.strip().lower() in ("off", "false"):
@@ -292,6 +293,9 @@ def news_settings_from_env(environ: Mapping[str, str]) -> Decimal | None:
     if raw.strip().lower() not in ("on", "true"):
         raise NewsSettingError(f"{NEWS_SWITCH_ENV} must be on or off, but it is {raw!r}. Leave it unset for off.")
     price_raw = environ.get(NEWS_PRICE_ENV) or ""
+    if price_raw.strip() == "":
+        logger.info("search_news stays off: %s is on and %s is unset.", NEWS_SWITCH_ENV, NEWS_PRICE_ENV)
+        return None
     try:
         price = amount_setting(price_raw, NEWS_PRICE_ENV)
     except ValueError as error:

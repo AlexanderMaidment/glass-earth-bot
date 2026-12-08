@@ -1,0 +1,74 @@
+{
+  "_synthetic": "SYNTHETIC FIXTURE. An invented post shaped like the Metaculus /api/posts/{id}/ answer for a MiniBench group of three numeric sub-questions. Nothing here was observed. The crowd's view (CROWD_MARKERS in tests/shadow_fakes.py) sits at several depths, inside the list of sub-questions too; no shadow card may hold it.",
+  "id": 620,
+  "title": "SYNTHETIC: How much rain will the made-up towns have in January 2027?",
+  "status": "open",
+  "published_at": "2026-12-14T08:00:00Z",
+  "open_time": "2026-12-14T08:00:00Z",
+  "scheduled_close_time": "2026-12-14T11:00:00Z",
+  "scheduled_resolve_time": "2027-01-31T12:00:00Z",
+  "nr_forecasters": 4321,
+  "forecasts_count": 9876,
+  "projects": {
+    "tournament": [{"id": 88001, "slug": "minibench-2026-12-14", "name": "SYNTHETIC MiniBench"}],
+    "default_project": {"id": 88001, "visibility": "normal"}
+  },
+  "group_of_questions": {
+    "description": "SYNTHETIC background shared by the group: the made-up towns had between 20 and 120 mm of rain each January since 2015.",
+    "resolution_criteria": "SYNTHETIC criteria: each sub-question resolves as the January 2027 rainfall the made-up weather office reports for its town.",
+    "fine_print": "SYNTHETIC fine print: snow is counted as its water.",
+    "questions": [
+      {
+        "id": 6021,
+        "title": "SYNTHETIC: How much rain will the made-up towns have in January 2027?",
+        "label": "SYNTHETIC Northtown",
+        "type": "numeric",
+        "status": "open",
+        "unit": "mm",
+        "open_lower_bound": false,
+        "open_upper_bound": true,
+        "scaling": {"range_min": 0.0, "range_max": 200.0, "zero_point": null, "inbound_outcome_count": 200, "nominal_min": null, "nominal_max": null, "continuous_range": null},
+        "open_time": "2026-12-14T08:00:00Z",
+        "scheduled_close_time": "2026-12-14T11:00:00Z",
+        "scheduled_resolve_time": "2027-01-31T12:00:00Z",
+        "question_weight": 1.0,
+        "aggregations": {"recency_weighted": {"latest": {"centers": [0.8123], "forecaster_count": 4321}}},
+        "my_forecasts": {"history": [], "latest": null}
+      },
+      {
+        "id": 6022,
+        "title": "SYNTHETIC: How much rain will the made-up towns have in January 2027?",
+        "label": "SYNTHETIC Southtown",
+        "type": "numeric",
+        "status": "open",
+        "unit": "mm",
+        "open_lower_bound": false,
+        "open_upper_bound": true,
+        "scaling": {"range_min": 0.0, "range_max": 300.0, "zero_point": null, "inbound_outcome_count": 200, "nominal_min": null, "nominal_max": null, "continuous_range": null},
+        "open_time": "2026-12-14T08:00:00Z",
+        "scheduled_close_time": "2026-12-14T11:00:00Z",
+        "scheduled_resolve_time": "2027-01-31T12:00:00Z",
+        "question_weight": 1.0,
+        "aggregations": {"recency_weighted": {"latest": {"centers": [0.8123], "forecaster_count": 4321}, "history": [{"note": "SYNTHETIC-CROWD"}]}},
+        "my_forecasts": {"history": [], "latest": null}
+      },
+      {
+        "id": 6023,
+        "title": "SYNTHETIC: How much rain will the made-up towns have in January 2027?",
+        "label": "SYNTHETIC Easttown",
+        "type": "numeric",
+        "status": "open",
+        "unit": "mm",
+        "open_lower_bound": false,
+        "open_upper_bound": true,
+        "scaling": {"range_min": 0.0, "range_max": 250.0, "zero_point": null, "inbound_outcome_count": 200, "nominal_min": null, "nominal_max": null, "continuous_range": null},
+        "open_time": "2026-12-14T08:00:00Z",
+        "scheduled_close_time": "2026-12-14T11:00:00Z",
+        "scheduled_resolve_time": "2027-01-31T12:00:00Z",
+        "question_weight": 1.0,
+        "aggregations": {"recency_weighted": {"latest": {"centers": [0.8123], "forecaster_count": 4321}}},
+        "my_forecasts": {"history": [], "latest": null}
+      }
+    ]
+  }
+}

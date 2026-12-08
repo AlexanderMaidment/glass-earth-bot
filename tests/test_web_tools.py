@@ -633,8 +633,12 @@ class News(WebCase):
             self.skipTest("asknews_sdk is not installed")
         self.assertIsNone(news_settings_from_env({}))
         self.assertIsNone(news_settings_from_env({NEWS_SWITCH_ENV: "off"}))
+        self.assertEqual(NEWS_SWITCH_ENV, "GLASS_EARTH_SHADOW_ASKNEWS")
+        self.assertEqual(NEWS_PRICE_ENV, "GLASS_EARTH_SHADOW_ASKNEWS_USD_PER_CALL")
+        # Switched on with no price, it stays off; a price that is not above zero stops the job.
+        self.assertIsNone(news_settings_from_env({NEWS_SWITCH_ENV: "on"}))
         with self.assertRaises(NewsSettingError):
-            news_settings_from_env({NEWS_SWITCH_ENV: "on"})
+            news_settings_from_env({NEWS_SWITCH_ENV: "on", NEWS_PRICE_ENV: "0"})
         with self.assertRaises(NewsSettingError):
             news_settings_from_env({NEWS_SWITCH_ENV: "maybe", NEWS_PRICE_ENV: "0.005"})
         self.assertEqual(news_settings_from_env({NEWS_SWITCH_ENV: "on", NEWS_PRICE_ENV: "0.005"}), Decimal("0.005"))
