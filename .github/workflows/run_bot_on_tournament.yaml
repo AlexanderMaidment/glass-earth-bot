@@ -136,6 +136,13 @@ jobs:
           # Minutes a run keeps starting questions (default 30); keep it well
           # under this step's timeout-minutes.
           GLASS_EARTH_RUN_BUDGET_MINUTES: ${{ vars.GLASS_EARTH_RUN_BUDGET_MINUTES }}
+          # Questions at once (1 to 8; unset: 1, one at a time). Above 1,
+          # each running question holds its worst case of the cap, soonest
+          # close first (run_budget.py, spend.py).
+          GLASS_EARTH_PARALLEL_QUESTIONS: ${{ vars.GLASS_EARTH_PARALLEL_QUESTIONS }}
+          # In how many runs a failing question is tried before it is given
+          # up with an alert (1 to 20; unset: no limit).
+          GLASS_EARTH_MAX_FAILED_RUNS: ${{ vars.GLASS_EARTH_MAX_FAILED_RUNS }}
           # Read-back (comments.py): read each forecast and comment back after
           # posting. Unset or false: off, until the comments answer has been
           # checked against the live site. A comment whose post fails is

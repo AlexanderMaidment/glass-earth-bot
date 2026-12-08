@@ -296,10 +296,12 @@ class OnceADayTests(OfflineTestCase):
     def lines(self):
         return self.read_jsonl(self.PATH)
 
-    def test_the_empty_season_warning_and_the_overdue_question_are_the_only_once_a_day_kinds(self):
+    def test_the_once_a_day_kinds_are_the_ones_that_stay_true_run_after_run(self):
         # forecast_overdue (watchdog.py) stays true in every run until the
-        # question is forecast, so it is said once a day per question.
-        self.assertEqual(ONCE_A_DAY, frozenset({"season_empty", "forecast_overdue"}))
+        # question is forecast, and question_given_up (GLASS_EARTH_MAX_FAILED_RUNS)
+        # in every run after it, so each is said once a day per question.
+        self.assertEqual(ONCE_A_DAY, frozenset({"season_empty", "forecast_overdue", "question_given_up"}))
+        self.assertEqual(KINDS["question_given_up"][0], "error")
         self.assertEqual(KINDS["season_empty"][0], "warning")
         self.assertEqual(KINDS["forecast_overdue"][0], "error")
 

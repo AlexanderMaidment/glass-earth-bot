@@ -6,6 +6,7 @@ import os
 import statistics
 import sys
 from collections import Counter
+from dataclasses import dataclass, field
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -116,9 +117,17 @@ from routing import (
     choose_route,
     ensemble_size_from_env,
     high_value_model_from_env,
+    is_high_value,
     prize_value_usd,
 )
-from run_budget import RunBudget, run_budget_minutes_from_env
+from run_budget import (
+    MAX_FAILED_RUNS_ENV,
+    MAX_PARALLEL_QUESTIONS,
+    RunBudget,
+    max_failed_runs_from_env,
+    parallel_questions_from_env,
+    run_budget_minutes_from_env,
+)
 from run_log import (
     DETAILS,
     LOG_FORMAT,
@@ -504,6 +513,37 @@ def _question_ids_submitted_for(question: MetaculusQuestion) -> list[int]:
     return [part.id_of_question for part in parts if part.id_of_question is not None]
 
 
+@dataclass
+class _Batch:
+    """What one batch of questions has done so far (GlassEarthBot.forecast_questions)."""
+
+    started: datetime
+    return_exceptions: bool
+    reports: list
+    skip_counts: Counter
+    posted: int = 0
+    failures: int = 0
+    left_for_next_run: int = 0
+    # Questions this run sent a forecast for (the watchdog's "ours").
+    sent: set = field(default_factory=set)
+    # Side by side only: said to whenever a question ends.
+    changed: asyncio.Condition | None = None
+    ended: int = 0
+
+    async def question_ended(self) -> None:
+        self.ended += 1
+        if self.changed is not None:
+            async with self.changed:
+                self.changed.notify_all()
+
+    async def wait_for_a_question_to_end(self) -> None:
+        if self.changed is None:
+            raise RuntimeError("Only questions side by side wait for room")
+        seen = self.ended
+        async with self.changed:
+            await self.changed.wait_for(lambda: self.ended != seen)
+
+
 def _utc_now() -> datetime:
     """The bot's clock unless one is given (a test replaces this)."""
     return datetime.now(timezone.utc)
@@ -629,6 +669,8 @@ class GlassEarthBot(ForecastBot):
         degrade_before_skip: bool | None = None,
         read_back: bool | None = None,
         clock: Callable[[], datetime] | None = None,
+        parallel_questions: int | None = None,
+        max_failed_runs: int | None | str = "from the environment",
         **kwargs: Any,
     ) -> None:
         # The time now, in UTC. Tests give a fake clock; the watchdog on
@@ -738,6 +780,26 @@ class GlassEarthBot(ForecastBot):
                 side_allowance=side_allowance_from_env(),
             )
         self.meter = spend_meter
+        # How many questions run at once (run_budget.py): 1, one at a time as
+        # before, unless given or set in the environment.
+        if parallel_questions is None:
+            parallel_questions = parallel_questions_from_env()
+        if (
+            isinstance(parallel_questions, bool)
+            or not isinstance(parallel_questions, int)
+            or not 1 <= parallel_questions <= MAX_PARALLEL_QUESTIONS
+        ):
+            raise ValueError(f"parallel_questions must be a whole number from 1 to {MAX_PARALLEL_QUESTIONS}")
+        self.parallel_questions = parallel_questions
+        spend_meter.max_questions_at_once = parallel_questions
+        # In how many runs a failing question is tried (None: no limit).
+        if max_failed_runs == "from the environment":
+            max_failed_runs = max_failed_runs_from_env()
+        if max_failed_runs is not None and (
+            isinstance(max_failed_runs, bool) or not isinstance(max_failed_runs, int) or max_failed_runs < 1
+        ):
+            raise ValueError("max_failed_runs must be a whole number from 1, or None")
+        self.max_failed_runs = max_failed_runs
         kwargs["llms"] = self._metered_llms(spend_meter)
         # Metered like every other model, so its calls count against the cap.
         self._fallback_llm: MeteredLlm | None = (
@@ -1321,20 +1383,65 @@ class GlassEarthBot(ForecastBot):
                     logger.info(f"Not forecasting {question.page_url} yet, {reason}")
                     skips.append((question, "not due"))
                     continue
+                if self._given_up(question):
+                    skips.append((question, "failed before"))
+                    continue
                 selected.append((question, reason))
             elif self.skip_previously_forecasted_questions:
                 if question.already_forecasted or question.id_of_question in in_ledger:
                     already += 1
                     skips.append((question, "already forecast"))
                     continue
+                if self._given_up(question):
+                    skips.append((question, "failed before"))
+                    continue
                 selected.append((question, "first forecast"))
             else:
+                if self._given_up(question):
+                    skips.append((question, "failed before"))
+                    continue
                 selected.append((question, "forecast on request (re-forecasting allowed here)"))
         if already:
             logger.info(
                 f"Skipping {already} questions already forecast (on Metaculus or in the ledger)"
             )
         return selected, skips
+
+    def _fits_whole(self, question: MetaculusQuestion, route: Route, worst_case: Decimal | None = None) -> bool:
+        """
+        With several questions at once: whether this one fits whole in what
+        is left of the cap, counting the running ones at their worst case:
+        its own calculated worst case with the route's models, and the
+        reserve too unless it is high value. One that fits only on its
+        reservation (the rule with one at a time) runs with nothing beside it.
+        Always false with one at a time.
+        """
+        if self.parallel_questions <= 1 or route.action == "skip":
+            return False
+        if worst_case is None:
+            worst_case = self._worst_case_question_cost(question, route.model or DEFAULT_FORECASTER)
+        high = is_high_value(prize_value_usd(question.tournament_slugs, question.question_weight))
+        keep = ZERO if high else self.meter.reserve
+        return self.meter.committed + worst_case + keep <= self.meter.cap
+
+    def _given_up(self, question: MetaculusQuestion) -> bool:
+        """
+        With GLASS_EARTH_MAX_FAILED_RUNS set: a question that failed in that
+        many runs (its question_failed lines in the alerts file) is not tried
+        again, and says so once a day (question_given_up). Unset: never.
+        """
+        if self.max_failed_runs is None or not isinstance(question.id_of_question, int):
+            return False
+        failed_runs = self.alerts.times_recorded("question_failed", question.id_of_question)
+        if failed_runs < self.max_failed_runs:
+            return False
+        self._alert(
+            "question_given_up",
+            question,
+            f"it failed in {failed_runs} runs and {MAX_FAILED_RUNS_ENV} is {self.max_failed_runs}; "
+            "it is not tried again",
+        )
+        return True
 
     @staticmethod
     def _forecasts_per_member(question: MetaculusQuestion) -> int:
@@ -1429,7 +1536,7 @@ class GlassEarthBot(ForecastBot):
             high_value_question_usd=None,
             # What counts against the cap for this kind of run (the cap's two
             # parts, spend.SIDE_ALLOWANCE_ENV); a side run keeps no reserve.
-            spent_today_usd=self.meter.counted_today + self.meter.in_flight,
+            spent_today_usd=self.meter.committed,
             cap_usd=self.meter.cap,
             reserve_usd=self.meter.reserve,
             use_high_value_model=False,
@@ -1456,7 +1563,7 @@ class GlassEarthBot(ForecastBot):
             ),
             # What counts against the cap for this kind of run (the cap's two
             # parts, spend.SIDE_ALLOWANCE_ENV); a side run keeps no reserve.
-            spent_today_usd=self.meter.counted_today + self.meter.in_flight,
+            spent_today_usd=self.meter.committed,
             cap_usd=self.meter.cap,
             reserve_usd=self.meter.reserve,
             use_high_value_model=self.high_value_model,
@@ -1498,119 +1605,20 @@ class GlassEarthBot(ForecastBot):
             skip_counts = Counter(reason for _, reason in skips)
             for question, reason in skips:
                 note(self._outcome_line(question, skipped(reason)))
-            posted = failures = left_for_next_run = 0
-            # Questions this run sent a forecast for (the watchdog's "ours").
-            sent: set[int] = set()
-            started = datetime.now(timezone.utc)
-            for question, reason in soonest_to_close_first(selected):
-                if self.run_budget is not None and self.run_budget.used_up():
-                    # The run stops itself before the workflow's time limit
-                    # can kill it mid-question (run_budget.py). Nothing is
-                    # spent; the next run takes the question.
-                    left_for_next_run += 1
-                    skip_counts["run time"] += 1
-                    note(self._outcome_line(question, skipped("run time")))
-                    closes = _close_time_utc(question)
-                    if closes is not None and started < closes <= datetime.now(timezone.utc) + NEXT_RUN_REACH:
-                        # The next run may come too late for this one, so it
-                        # gets an error alert of its own, with the question,
-                        # on top of the run's one warning.
-                        self._alert(
-                            "left_closing_soon",
-                            question,
-                            "left for the next run by the run budget, and it is scheduled to close within "
-                            f"{int(NEXT_RUN_REACH.total_seconds() // 60)} minutes",
-                        )
-                    continue
-                if _closed_since(question, started, datetime.now(timezone.utc)):
-                    # Nothing can be published on it now, so nothing is spent.
-                    logger.warning(f"Not forecasting {question.page_url}: it closed during this run")
-                    skip_counts["not open"] += 1
-                    note(self._outcome_line(question, skipped("not open")))
-                    self._alert("closed_before_forecast", question, "it closed while this run forecast others")
-                    continue
-                route = self._route_for(question)
-                tag = _question_tag(question)
-                # The calculated worst case with the route's model (Opus for
-                # a skip): recorded for a skip, and it sets how far past the
-                # cap a question that starts may go.
-                worst_case = self._worst_case_question_cost(
-                    question, route.model or DEFAULT_FORECASTER
-                )
-                degraded = False
-                if route.action == "skip":
-                    # Degrade before skip: the cheaper path, when it fits and
-                    # the question would close before the usual path can
-                    # take it. One that stays open waits for the reset.
-                    cheaper = (
-                        self._degraded_route(question)
-                        if _closes_before_the_cap_resets(question, datetime.now(timezone.utc))
-                        else None
-                    )
-                    if cheaper is not None:
-                        # The route's reason holds amounts of money only.
-                        self._alert(
-                            "degraded",
-                            question,
-                            f"{route.reason}; forecast on the cheaper path: research by "
-                            f"{_model_label(DEGRADED_RESEARCH_MODEL)}, forecast by "
-                            f"{_model_label(cheaper.model or '')}",
-                        )
-                        route, degraded = cheaper, True
-                        worst_case = self._worst_case_question_cost(
-                            question, cheaper.model or DEFAULT_FORECASTER, DEGRADED_RESEARCH_MODEL
-                        )
-                if route.action == "skip":
-                    # With the cap split in two, what is left is what is left
-                    # for this kind of run, and the reason says so.
-                    why = route.reason + self.meter.part_note()
-                    logger.warning(
-                        f"Spend cap: skipping {question.page_url}"
-                        f"{' (' + question.group_question_option + ')' if question.group_question_option else ''}: {why}"
-                    )
-                    self.meter.record_skip(tag, why, route.reserved_usd, worst_case)
-                    skip_counts["daily cap"] += 1
-                    note(self._outcome_line(question, skipped("daily cap")))
-                    # The route's reason holds amounts of money only.
-                    self._alert("skipped_daily_cap", question, why)
-                    continue
-                logger.info(
-                    f"Forecasting {question.page_url} with {_model_label(route.model or '')}: "
-                    f"{route.reason}; {reason}. It needed US${money_display(route.reserved_usd)} "
-                    f"left of the cap to start (calculated worst case US${money_display(worst_case)})."
-                )
-                tokens = (
-                    _current_route.set(route),
-                    _forecast_reason.set(reason),
-                    current_question.set(tag),
-                    _degraded.set(degraded),
-                )
-                try:
-                    with self.meter.question_running(
-                        reservation=route.reserved_usd, worst_case=worst_case
-                    ):
-                        reports.append(
-                            await self._run_individual_question_with_error_propagation(question)
-                        )
-                    posted += 1
-                    if isinstance(question.id_of_question, int):
-                        sent.add(question.id_of_question)
-                    note(self._outcome_line(question, done(publishing), self._cost_text(question)))
-                except Exception as e:
-                    failures += 1
-                    # The exception's type only: its message can hold model output.
-                    note(self._outcome_line(question, failed(e), self._cost_text(question)))
-                    self._alert("question_failed", question, error_kind(e))
-                    if not return_exceptions:
-                        # The run ends here; comments still owed are settled first.
-                        self._retry_failed_comments()
-                        raise
-                    reports.append(e)
-                finally:
-                    _current_route.reset(tokens[0])
-                    _forecast_reason.reset(tokens[1])
-                    current_question.reset(tokens[2])
-                    _degraded.reset(tokens[3])
+            batch = _Batch(
+                started=datetime.now(timezone.utc),
+                return_exceptions=return_exceptions,
+                reports=reports,
+                skip_counts=skip_counts,
+            )
+            order = soonest_to_close_first(selected)
+            if self.parallel_questions <= 1:
+                for question, reason in order:
+                    await self._forecast_one(question, reason, batch)
+            else:
+                await self._forecast_side_by_side(order, batch)
+            posted, failures, left_for_next_run = batch.posted, batch.failures, batch.left_for_next_run
+            sent = batch.sent
             # A comment whose post failed gets one more try, then waits for
             # the next run (comments.py).
             self._retry_failed_comments()
@@ -1663,6 +1671,175 @@ class GlassEarthBot(ForecastBot):
                 finished, self._create_file_path_to_save_to(list(questions))
             )
         return reports
+
+    async def _forecast_one(self, question: MetaculusQuestion, reason: str, batch: "_Batch") -> None:
+        """
+        One question of a batch: the checks before it may start (run budget,
+        closed, the cap's route), then the question. Run one after another by
+        forecast_questions, or side by side by _forecast_side_by_side. A
+        question the cap has no room for while others run waits for one of
+        them to end and is decided again: what they hold may free up. With
+        none running, it is degraded or skipped as before.
+        """
+        publishing = self.publish_reports_to_metaculus
+        while True:
+            if self.run_budget is not None and self.run_budget.used_up():
+                # The run stops itself before the workflow's time limit
+                # can kill it mid-question (run_budget.py). Nothing is
+                # spent; the next run takes the question.
+                batch.left_for_next_run += 1
+                batch.skip_counts["run time"] += 1
+                note(self._outcome_line(question, skipped("run time")))
+                closes = _close_time_utc(question)
+                if closes is not None and batch.started < closes <= datetime.now(timezone.utc) + NEXT_RUN_REACH:
+                    # The next run may come too late for this one, so it
+                    # gets an error alert of its own, with the question,
+                    # on top of the run's one warning.
+                    self._alert(
+                        "left_closing_soon",
+                        question,
+                        "left for the next run by the run budget, and it is scheduled to close within "
+                        f"{int(NEXT_RUN_REACH.total_seconds() // 60)} minutes",
+                    )
+                return
+            if _closed_since(question, batch.started, datetime.now(timezone.utc)):
+                # Nothing can be published on it now, so nothing is spent.
+                logger.warning(f"Not forecasting {question.page_url}: it closed during this run")
+                batch.skip_counts["not open"] += 1
+                note(self._outcome_line(question, skipped("not open")))
+                self._alert("closed_before_forecast", question, "it closed while this run forecast others")
+                return
+            route = self._route_for(question)
+            if self.meter.questions_running() and (
+                route.action == "skip" or not self._fits_whole(question, route)
+            ):
+                # Others are running: this one starts only if it fits whole
+                # beside them (_fits_whole). Else it waits for one to end,
+                # since what they hold may free up, and is decided again.
+                await batch.wait_for_a_question_to_end()
+                continue
+            break
+        tag = _question_tag(question)
+        # The calculated worst case with the route's model (Opus for
+        # a skip): recorded for a skip, and it sets how far past the
+        # cap a question that starts may go.
+        worst_case = self._worst_case_question_cost(
+            question, route.model or DEFAULT_FORECASTER
+        )
+        degraded = False
+        if route.action == "skip":
+            # Degrade before skip: the cheaper path, when it fits and
+            # the question would close before the usual path can
+            # take it. One that stays open waits for the reset.
+            cheaper = (
+                self._degraded_route(question)
+                if _closes_before_the_cap_resets(question, datetime.now(timezone.utc))
+                else None
+            )
+            if cheaper is not None:
+                # The route's reason holds amounts of money only.
+                self._alert(
+                    "degraded",
+                    question,
+                    f"{route.reason}; forecast on the cheaper path: research by "
+                    f"{_model_label(DEGRADED_RESEARCH_MODEL)}, forecast by "
+                    f"{_model_label(cheaper.model or '')}",
+                )
+                route, degraded = cheaper, True
+                worst_case = self._worst_case_question_cost(
+                    question, cheaper.model or DEFAULT_FORECASTER, DEGRADED_RESEARCH_MODEL
+                )
+        if route.action == "skip":
+            # With the cap split in two, what is left is what is left
+            # for this kind of run, and the reason says so.
+            why = route.reason + self.meter.part_note()
+            logger.warning(
+                f"Spend cap: skipping {question.page_url}"
+                f"{' (' + question.group_question_option + ')' if question.group_question_option else ''}: {why}"
+            )
+            self.meter.record_skip(tag, why, route.reserved_usd, worst_case)
+            batch.skip_counts["daily cap"] += 1
+            note(self._outcome_line(question, skipped("daily cap")))
+            # The route's reason holds amounts of money only.
+            self._alert("skipped_daily_cap", question, why)
+            return
+        logger.info(
+            f"Forecasting {question.page_url} with {_model_label(route.model or '')}: "
+            f"{route.reason}; {reason}. It needed US${money_display(route.reserved_usd)} "
+            f"left of the cap to start (calculated worst case US${money_display(worst_case)})."
+        )
+        tokens = (
+            _current_route.set(route),
+            _forecast_reason.set(reason),
+            current_question.set(tag),
+            _degraded.set(degraded),
+        )
+        try:
+            with self.meter.question_running(
+                reservation=route.reserved_usd,
+                worst_case=worst_case,
+                whole=self._fits_whole(question, route, worst_case),
+            ):
+                batch.reports.append(
+                    await self._run_individual_question_with_error_propagation(question)
+                )
+            batch.posted += 1
+            if isinstance(question.id_of_question, int):
+                batch.sent.add(question.id_of_question)
+            note(self._outcome_line(question, done(publishing), self._cost_text(question)))
+        except Exception as e:
+            batch.failures += 1
+            # The exception's type only: its message can hold model output.
+            note(self._outcome_line(question, failed(e), self._cost_text(question)))
+            self._alert("question_failed", question, error_kind(e))
+            if not batch.return_exceptions:
+                # The run ends here; comments still owed are settled first.
+                self._retry_failed_comments()
+                raise
+            batch.reports.append(e)
+        finally:
+            _current_route.reset(tokens[0])
+            _forecast_reason.reset(tokens[1])
+            current_question.reset(tokens[2])
+            _degraded.reset(tokens[3])
+            await batch.question_ended()
+
+    async def _forecast_side_by_side(
+        self, order: list[tuple[MetaculusQuestion, str]], batch: "_Batch"
+    ) -> None:
+        """
+        Up to parallel_questions questions at once (GLASS_EARTH_PARALLEL_QUESTIONS),
+        taken soonest close first. Each running question holds its
+        reservation of the cap (SpendMeter.question_running), so the checks
+        of the others count it. Questions of one post (a group) run one after
+        another. The first failure ends the batch when return_exceptions is
+        false, as in the one-at-a-time loop.
+        """
+        waiting = list(order)
+        batch.changed = asyncio.Condition()
+        # The library holds research calls to this many at once; made here,
+        # in this batch's event loop.
+        self._concurrency_limiter = asyncio.Semaphore(self.parallel_questions)
+        post_locks: dict[int, asyncio.Lock] = {}
+
+        async def worker() -> None:
+            while waiting:
+                question, reason = waiting.pop(0)
+                post = question.id_of_post
+                if post is None:
+                    await self._forecast_one(question, reason, batch)
+                    continue
+                async with post_locks.setdefault(post, asyncio.Lock()):
+                    await self._forecast_one(question, reason, batch)
+
+        tasks = [asyncio.create_task(worker()) for _ in range(min(self.parallel_questions, len(waiting)))]
+        try:
+            await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
 
     async def _run_individual_question(
         self, question: MetaculusQuestion

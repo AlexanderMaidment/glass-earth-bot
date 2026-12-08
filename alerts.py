@@ -87,6 +87,9 @@ KINDS: dict[str, tuple[str, str]] = {
     # The watchdog on forecasts accepted (watchdog.py): an open question with
     # no forecast from us an hour after it opened.
     "forecast_overdue": ("error", "Question open an hour with no forecast from us"),
+    # GLASS_EARTH_MAX_FAILED_RUNS: a question that failed in that many runs
+    # is not tried again.
+    "question_given_up": ("error", "Question given up after failing in several runs"),
 }
 
 # Kinds raised at most once per UTC day for the same detail. A season with no
@@ -97,7 +100,7 @@ KINDS: dict[str, tuple[str, str]] = {
 # time it happens, as before.
 # An overdue question (the watchdog) is said once a day per question too: a
 # question the cap skips stays overdue in every run until it is forecast.
-ONCE_A_DAY: frozenset[str] = frozenset({"season_empty", "forecast_overdue"})
+ONCE_A_DAY: frozenset[str] = frozenset({"season_empty", "forecast_overdue", "question_given_up"})
 
 _SAFE_DETAIL = re.compile(r"[^A-Za-z0-9 .,:;()$%/_=+\-']")
 
@@ -189,6 +192,8 @@ class AlertBook:
         # written and not listed again, only counted on the "Alerts:" line.
         self.raised_earlier_today: list[Alert] = []
         self._seen_today: set[tuple[str, int | None, str | None]] | None = None
+        # Lines on file by (kind, question id), read once, for times_recorded.
+        self._all_counts: dict[tuple[str, Any], int] | None = None
 
     # ------------------------------------------------------------ reading
 
@@ -275,6 +280,20 @@ class AlertBook:
         except OSError as error:
             logger.error(f"Could not record an alert in {self.path}: {type(error).__name__}")
         return alert
+
+    def times_recorded(self, kind: str, question_id: int) -> int:
+        """How many lines of this kind the file holds for the question, on any day."""
+        if self._all_counts is None:
+            counts: dict[tuple[str, Any], int] = {}
+            try:
+                lines = read_json_lines(self.path)
+            except (OSError, UnicodeDecodeError):  # an unreadable file must never stop a run
+                lines = []
+            for line in lines:
+                key = (line.get("kind"), line.get("question_id"))
+                counts[key] = counts.get(key, 0) + 1
+            self._all_counts = counts
+        return self._all_counts.get((kind, question_id), 0)
 
     def _say(self, text: str) -> None:
         if self._out is not None:

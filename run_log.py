@@ -55,11 +55,13 @@ PUBLIC_EXIT_STARTS = (
     "Listing test failed:",
 )
 # Why a question was not forecast, in the order the counts give them.
-SKIP_REASONS = ("not open", "already forecast", "not due", "daily cap", "run time")
+SKIP_REASONS = ("not open", "already forecast", "not due", "daily cap", "run time", "failed before")
 # Reasons the counts line gives only when they happened, so a usual run reads
 # as it always did. "run time": the run reached its time budget (run_budget.py)
 # and left the question for the next run.
-RARE_SKIP_REASONS = ("run time",)
+# "failed before": the question failed in GLASS_EARTH_MAX_FAILED_RUNS runs and
+# is given up (run_budget.py).
+RARE_SKIP_REASONS = ("run time", "failed before")
 DETAILS = "The details are only in the run's log file on the runner."
 
 _console: TextIO | None = None
