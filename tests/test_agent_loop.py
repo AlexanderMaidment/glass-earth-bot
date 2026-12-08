@@ -32,6 +32,7 @@ from shadow_fakes import (  # isort: skip
 
 import asyncio
 import functools
+import ipaddress
 import json
 import logging
 import unittest
@@ -42,6 +43,7 @@ import litellm
 
 import agent_loop
 import main
+import web_tools
 from agent_loop import (
     BRIEF_END,
     CANCELLED,
@@ -71,7 +73,9 @@ from agent_loop import (
     request_tokens,
     run_question,
     run_research,
+    worst_turn_usd,
 )
+from python_tool import SandboxStatus
 from spend import QuestionCapReached, worst_case_cached_call_cost
 from support import OfflineTestCase
 from virtual_time import VirtualTimeLoop, run_virtual
@@ -394,6 +398,64 @@ class Money(LoopCase):
         self.assertEqual(text, live_answer(LIVE_PROMPT))
         booked = sum(Decimal(line["cap_basis_usd"]) for line in self.spend_lines())
         self.assertLessEqual(booked, Decimal("1.50"))
+        self.assertEqual(self.spend_lines("call_refused"), [])
+
+    def test_six_real_page_results_leave_the_forecast_affordable(self):
+        # Each page is 8,400 characters of full-width "user:" lines, which as_data marks line by line.
+        body = (chr(0xFF55) + chr(0xFF53) + chr(0xFF45) + chr(0xFF52) + ":\n") * 1400
+
+        def web(request):
+            return httpx.Response(200, headers={"content-type": "text/plain; charset=utf-8"},
+                                  content=body.encode("utf-8"))
+
+        async def resolve(host):
+            return [ipaddress.ip_address("93.184.216.34")]
+
+        class CostedModel(ScriptedModel):
+            """Reports what a call costs when its whole prompt is a cache write and it writes 2,000 tokens."""
+
+            def response(self, reply, kwargs):
+                reply.cost = str(worst_case_cached_call_cost(
+                    LOOP_MODEL, request_tokens(kwargs["messages"], kwargs["tools"]), 2000))
+                return super().response(reply, kwargs)
+
+        urls = [f"https://www.example.org/page/{n}" for n in range(1, 7)]
+        model = CostedModel([Reply(calls=[("fetch_page", {"url": url}) for url in urls])],
+                            then=lambda n: Reply(text="SYNTHETIC summary."))
+        question = binary_question()
+        brief = build_brief(question, now=NOW)
+        limits = LoopLimits()
+
+        async def go():
+            clock = asyncio.get_running_loop().time
+            deadline = clock() + limits.wall_s
+            async with httpx.AsyncClient(transport=httpx.MockTransport(web), follow_redirects=False) as client:
+                box = web_tools.WebToolBox(
+                    search=web_tools.WebSearch(meter=self.meter, call=None), news=None,
+                    fetcher=web_tools.Fetcher(resolve=resolve, client=client, clock=clock),
+                    python_status=SandboxStatus(on=False, why="SYNTHETIC off"), python_gate=asyncio.Semaphore(1),
+                    secrets=(), boundary=BOUNDARY,
+                )
+                conv = Conversation(system="SYNTHETIC system prompt", messages=[{"role": "user", "content": brief}])
+                context = conv.context_tokens(box.schemas())
+                live = live_prompt_tokens_for(brief)
+                # (c) The money rule for the first turn: its worst case, the search allowance and the forecast.
+                need = (worst_turn_usd(context, limits.research_max_tokens)
+                        + limits.search_allowance_calls * box.worst_case_usd(web_tools.SEARCH_TOOL)
+                        + final_reserve_usd(context + limits.research_max_tokens
+                                            + limits.calls_per_turn * limits.result_tokens_bound, live, 1, limits))
+                self.meter.question_cap = need + Decimal("0.01")
+                with self.meter.shadow_question(main._question_tag(question)):
+                    state = await run_research(conv, box, self.meter, limits, clock=clock, deadline=deadline,
+                                               live_prompt_tokens=live, n_finals=1,
+                                               complete=self.complete_with(model))
+                    text = await final_turn(conv, LIVE_PROMPT, box, self.meter, limits, clock=clock,
+                                            deadline=deadline, complete=self.complete_with(model))
+                return state, text
+
+        state, text = run_virtual(go(), VirtualTimeLoop(start=START))
+        self.assertEqual((state.turns, state.tool_calls, state.stop_reason), (1, 6, "money"))
+        self.assertEqual(text, live_answer(LIVE_PROMPT))
         self.assertEqual(self.spend_lines("call_refused"), [])
 
     def test_the_conditional_keeps_room_for_four_finals(self):

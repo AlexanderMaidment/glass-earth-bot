@@ -26,7 +26,7 @@ from litellm import ModelResponse
 from litellm.types.utils import Choices, Message, Usage
 
 import web_tools
-from agent_loop import ToolCall
+from agent_loop import LoopLimits, ToolCall, request_tokens
 from python_tool import PythonRun, SandboxStatus
 from spend import QuestionTag, ShadowSpendMeter, estimate_tokens
 from web_tools import (
@@ -274,12 +274,15 @@ class MetaculusRefused(WebCase):
         self.assertIsNotNone(url_refused(f"https://{outlined('archive')}.ph/AbCdE"))
         # A capture host in another form is unwrapped, so what it captures is checked too.
         full_width = "".join(chr(0xFF41 + ord(c) - ord("a")) for c in "web")
-        for host in (f"{full_width}.archive.org", "we" + chr(0x200B) + "b.archive.org", f"{outlined('web')}.archive.org"):
+        capture_hosts = (f"{full_width}.archive.org", "we" + chr(0x200B) + "b.archive.org",
+                         f"{outlined('web')}.archive.org")
+        routes = {"web.archive.org/web/2026/https://archive.ph/AbCdE": page("<p>81%</p>")}
+        for host in capture_hosts:
             url = f"https://{host}/web/2026/https://archive.ph/AbCdE"
             with self.subTest(ascii(host)):
                 self.assertEqual(innermost_url(url), "https://archive.ph/AbCdE")
                 self.assertIsNotNone(url_refused(url))
-                result, web, _ = self.fetch(url, {"web.archive.org/web/2026/https://archive.ph/AbCdE": page("<p>81%</p>")})
+                result, web, _ = self.fetch(url, routes)
                 self.assertEqual((result.kind, web.requests), ("refused", []))
 
     def test_metaculus_refused_after_a_redirect(self):
@@ -418,6 +421,45 @@ class Limits(WebCase):
         self.assertIn("SYNTHETIC line 00999.", third.text)
         missing, _, _ = self.fetch("https://www.example.org/data.csv", routes, part=4, document=True)
         self.assertEqual((missing.ok, missing.kind), (False, "error"))
+
+    def test_each_result_adds_at_most_the_loop_bound_to_the_context(self):
+        bound = LoopLimits().result_tokens_bound
+        empty = request_tokens([{"role": "tool", "tool_call_id": "call_1", "content": ""}], [])
+
+        def added(text: str) -> int:
+            return request_tokens([{"role": "tool", "tool_call_id": "call_1", "content": text}], []) - empty
+
+        chinese = "".join(chr(0x4E00 + (n * 37) % 2000) for n in range(12_000))  # SYNTHETIC characters
+        pages = {
+            # (c) as_data marks every line, and four of each line's six characters are a token each.
+            "full-width role lines": (chr(0xFF55) + chr(0xFF53) + chr(0xFF45) + chr(0xFF52) + ":\n") * 1400,
+            "Chinese": chinese,
+            "English": "SYNTHETIC sentence about the harvest. " * 600,
+        }
+        results = {}
+        for name, body in pages.items():
+            with self.subTest(name):
+                routes = {"www.example.org/a": page(body, "text/plain; charset=utf-8")}
+                call = ToolCall("call_1", FETCH_TOOL, {"url": "https://www.example.org/a"}, "{}")
+                result, _, _ = self.toolbox_run(call, routes)
+                self.assertTrue(result.ok, result.text[:200])
+                self.assertLessEqual(added(result.text), bound)
+                self.assertTrue(result.text.endswith(f'\n</data id="{BOUNDARY}">'))
+                results[name] = result.text
+        self.assertIn("[Cut to fit the model's context: the first ", results["full-width role lines"])
+        # A part of Chinese text is sized to fit, so nothing in it is cut; English keeps 8,000 characters a part.
+        self.assertNotIn("[Cut to fit", results["Chinese"])
+        self.assertIn("Part 1 of 5.", results["Chinese"])
+        self.assertNotIn("[Cut to fit", results["English"])
+        self.assertIn("Part 1 of 3.", results["English"])
+
+        async def runner(code, status, *, limits, secrets, gate):
+            return PythonRun(text=chinese, ok=True, kind="ok")
+
+        result, _, _ = self.toolbox_run(ToolCall("call_1", PYTHON_TOOL, {"code": "print(1)"}, "{}"),
+                                        python_status=SandboxStatus(on=True, why="SYNTHETIC on"), python_runner=runner)
+        self.assertLessEqual(added(result.text), bound)
+        self.assertIn("[Cut to fit", result.text)
 
     def test_pdf_refused_without_pypdf(self):
         cases = {
@@ -600,7 +642,9 @@ class CrowdAndSecrets(WebCase):
                 "<tr><td>Metaculus community prediction (as of Dec. 1)</td><td><div>81%</div></td></tr>"
                 "<tr><td>SYNTHETIC poll</td><td>52%</td></tr></table>"
             ),
-            "a definition list": "<dl><dt>Community forecast</dt><dd><p>81%</p></dd><dt>SYNTHETIC poll</dt><dd>52%</dd></dl>",
+            "a definition list": (
+                "<dl><dt>Community forecast</dt><dd><p>81%</p></dd><dt>SYNTHETIC poll</dt><dd>52%</dd></dl>"
+            ),
             "a hyphen": "<p>Community-prediction: 81%.</p><p>SYNTHETIC poll: 52%.</p>",
             "a possessive": "<p>The community" + chr(0x2019) + "s prediction is 81%.</p><p>SYNTHETIC poll: 52%.</p>",
         }
@@ -718,7 +762,8 @@ class HiddenAndLookAlikeLetters(WebCase):
         for name, character in self.HIDERS.items():
             with self.subTest(name):
                 word = "Meta" + character + "culus"
-                kept, dropped = without_crowd_sentences(f"Harvest rose 3%. On {word} the crowd says 81.23%. Polls shut.")
+                text = f"Harvest rose 3%. On {word} the crowd says 81.23%. Polls shut."
+                kept, dropped = without_crowd_sentences(text)
                 self.assertEqual(dropped, 1)
                 self.assertNotIn("81.23", kept)
                 self.assertIsNotNone(web_tools.page_refused(f"{word} says 81.23%. " * 5, "https://www.example.org/n"))
@@ -820,7 +865,8 @@ class Search(WebCase):
         no_blank_lines = address_first.replace("\n\n", "\n")
         bare_address = (
             "Title: Will the SYNTHETIC event happen?\nhttps://archive.ph/AbCdE\nSummary: It stands at 81%.\n\n"
-            "Title: SYNTHETIC copy\nAddress: https://www.example.org/copy\nSummary: See https://archive.ph/XyZ for 81%.\n\n"
+            "Title: SYNTHETIC copy\nAddress: https://www.example.org/copy\n"
+            "Summary: See https://archive.ph/XyZ for 81%.\n\n"
             "Title: SYNTHETIC harvest news\nAddress: https://www.example.org/harvest\n"
             "Summary: The SYNTHETIC harvest was 42 million tonnes.\n"
         )

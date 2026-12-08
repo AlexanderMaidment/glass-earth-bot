@@ -46,6 +46,7 @@ import binascii
 import copy
 import html
 import ipaddress
+import json
 import logging
 import math
 import re
@@ -66,7 +67,7 @@ import idna
 import comments
 import main
 import python_tool
-from agent_loop import SEARCH_TOOL, ToolCall, ToolResult, status_of, tool_schema
+from agent_loop import SEARCH_TOOL, LoopLimits, ToolCall, ToolResult, status_of, tool_schema
 from metered_llm import MeteredLlm
 from python_tool import PythonRun, SandboxLimits, SandboxStatus
 from spend import (
@@ -75,6 +76,7 @@ from spend import (
     SpendMeter,
     amount_setting,
     cost_of_call,
+    safe_token_estimate,
     usage_from_response,
     utc_day,
     worst_case_call_cost,
@@ -140,6 +142,13 @@ _NEWS_ERROR_STATUS = {
 # ------------------------------------------------------------------ fetch_page and read_document
 
 FETCH_WINDOW_CHARS = 8000  # (m) nostreambot's fetch window
+# (rule) The most one tool result adds to the model's context, in tokens as the loop counts them
+# (agent_loop.request_tokens): the loop's bound, less room for the tool message's own framing.
+RESULT_FRAMING_TOKENS = 100  # (e)
+RESULT_TOKENS = LoopLimits().result_tokens_bound - RESULT_FRAMING_TOKENS
+# (e) A page part is sized to fit in this, which leaves room for the address, the part line, the
+# notes, the data block's wrapper and the marks on quoted lines. 8,000 characters of English fit.
+FETCH_WINDOW_TOKENS = 2800
 MAX_BYTES = 2_000_000  # (e) of the decompressed body
 MAX_REDIRECTS = 5  # (e)
 FETCH_TIMEOUT_S = 20.0  # (e)
@@ -1269,6 +1278,22 @@ class _Page:
     encoding: str | None
 
 
+def _context_tokens(text: str) -> int:
+    """What text adds to the model's context as a message's content, as agent_loop.request_tokens counts it."""
+    return safe_token_estimate(json.dumps(text, ensure_ascii=False)) - safe_token_estimate("")
+
+
+def _window_chars(text: str) -> int:
+    """
+    The characters in one part of a page: FETCH_WINDOW_CHARS, or fewer when the text costs so much a
+    character (Chinese, say, at a token each) that a part would not fit in FETCH_WINDOW_TOKENS.
+    """
+    if not text:
+        return FETCH_WINDOW_CHARS
+    per_character = _context_tokens(text) / len(text)
+    return max(1, min(FETCH_WINDOW_CHARS, int(FETCH_WINDOW_TOKENS / per_character)))
+
+
 def _ascii_host(hostname: str | None) -> str | None:
     if not hostname:
         return None
@@ -1405,12 +1430,13 @@ class Fetcher:
             return ToolResult("blocked: the site gave a page that asks for a captcha or for JavaScript", ok=False,
                               kind="blocked")
         text, dropped = without_crowd_sentences(text)
-        parts = max(1, math.ceil(len(text) / FETCH_WINDOW_CHARS))
+        window = _window_chars(text)
+        parts = max(1, math.ceil(len(text) / window))
         if part > parts:
             return ToolResult(f"error: the page has {parts} part(s), so there is no part {part}", ok=False,
                               kind="error")
         lines = [f"Address: {page.url}", f"Part {part} of {parts}.", ""]
-        lines.append(text[(part - 1) * FETCH_WINDOW_CHARS : part * FETCH_WINDOW_CHARS])
+        lines.append(text[(part - 1) * window : part * window])
         if part < parts:
             lines += ["", f"[Ask for part {part + 1} to read on.]"]
         if dropped:
@@ -1439,9 +1465,11 @@ class WebToolBox:
         boundary: str,
         python_limits: SandboxLimits = SandboxLimits(),
         python_runner: PythonRunner = python_tool.run_python,
+        result_tokens: int = RESULT_TOKENS,
     ) -> None:
         if not BOUNDARY_PATTERN.fullmatch(boundary):
             raise ValueError("The boundary must be 12 lower-case hex characters")
+        self.result_tokens = result_tokens
         self.search = search
         self.news = news
         self.fetcher = fetcher
@@ -1496,7 +1524,7 @@ class WebToolBox:
         schemas.append(
             tool_schema(
                 FETCH_TOOL,
-                f"Read a web page as text, {FETCH_WINDOW_CHARS:,} characters a part. The answer says how many "
+                f"Read a web page as text, up to {FETCH_WINDOW_CHARS:,} characters a part. The answer says how many "
                 "parts there are; ask for a later part with part. Metaculus pages, and copies of them, are refused.",
                 address,
             )
@@ -1504,7 +1532,7 @@ class WebToolBox:
         schemas.append(
             tool_schema(
                 DOCUMENT_TOOL,
-                f"Read a data file or document as text: plain text, CSV, JSON or XML, {FETCH_WINDOW_CHARS:,} "
+                f"Read a data file or document as text: plain text, CSV, JSON or XML, up to {FETCH_WINDOW_CHARS:,} "
                 "characters a part. PDF files cannot be read here.",
                 address,
             )
@@ -1526,11 +1554,33 @@ class WebToolBox:
 
     async def run(self, call: ToolCall, *, deadline: float) -> ToolResult:
         result, source = await self._dispatch(call, deadline)
-        # The characters as_data removes go first, so none can split a secret past the scrub; the
-        # scrub runs again on the wrapped text, whose defused lines and label can be rewritten.
+        # The characters as_data removes go first, so none can split a secret past the scrub.
         text, _ = comments.without_key_like_strings(_plain(result.text), self.secrets)
+        return replace(result, text=self._fitted(source, text))
+
+    def _wrapped(self, source: str, text: str) -> str:
+        """as_data's block, scrubbed again: its defused lines and label can be rewritten."""
         wrapped, _ = comments.without_key_like_strings(as_data(source, text, self.boundary), self.secrets)
-        return replace(result, text=wrapped)
+        return wrapped
+
+    def _fitted(self, source: str, text: str) -> str:
+        """The wrapped text, its end cut off if it would add more than result_tokens to the context."""
+        wrapped = self._wrapped(source, text)
+        if _context_tokens(wrapped) <= self.result_tokens:
+            return wrapped
+
+        def cut(kept: int) -> str:
+            return (text[:kept] + f"\n[Cut to fit the model's context: the first {kept:,} of {len(text):,} "
+                    "characters are shown.]")
+
+        low, high = 0, len(text)
+        while low < high:
+            middle = (low + high + 1) // 2
+            if _context_tokens(self._wrapped(source, cut(middle))) <= self.result_tokens:
+                low = middle
+            else:
+                high = middle - 1
+        return self._wrapped(source, cut(low))
 
     async def _dispatch(self, call: ToolCall, deadline: float) -> tuple[ToolResult, str]:
         arguments = call.arguments if isinstance(call.arguments, dict) else {}
