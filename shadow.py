@@ -812,10 +812,15 @@ def log_unreadable(api: Any, log_dir: Path, checkout_outcome: str) -> str | None
     """
     Why the shadow log cannot be read, or None when it can, or when there is
     none yet (the branch does not exist before the first record run). The
-    log is read when its folder is there and its checkout did not fail;
-    otherwise GitHub is asked whether the branch exists.
+    log is read when its folder is there and its checkout did not fail. A
+    checkout that succeeded with no folder in it holds an empty log: a record
+    job that wrote no line pushes the branch with .gitattributes alone, and
+    the check for unrecorded runs then names that run. Otherwise GitHub is
+    asked whether the branch exists.
     """
     if log_dir.is_dir() and checkout_outcome in ("", "success"):
+        return None
+    if checkout_outcome == "success" and log_dir.parent.is_dir():
         return None
     try:
         exists = api.branch_exists(LOG_BRANCH)

@@ -945,6 +945,46 @@ class Yielding(ShadowCase):
             api.branch_exists("shadow-log")
         self.assertEqual(answers, ["https://api.github.com/repos/synthetic/bot/branches/shadow-log"] * 3)
 
+    def test_a_branch_pushed_with_no_log_folder_is_read_as_an_empty_log(self):
+        """
+        A record job that wrote no line (its plan download failed, say) pushes shadow-log with
+        .gitattributes alone, so the next checkout succeeds with no shadow/ folder. That log was read
+        and is empty, so the halt names the run that spent and how to record it, and ends once it is.
+        """
+        runs = [{"id": 555, "status": "completed", "conclusion": "failure"}]
+        jobs = {555: [{"name": "cards", "conclusion": "success"}, {"name": "loop", "conclusion": "success"},
+                      {"name": "record", "conclusion": "failure"}]}
+        github = FakeGitHub(branches={"shadow-log"}, runs=runs, jobs=jobs)
+        self.post(*lines_for("binary"))
+        self.log_dir.parent.mkdir(parents=True)
+        (self.log_dir.parent / ".gitattributes").write_text("shadow/*.jsonl merge=union\n", encoding="utf-8")
+        env = self.env(**{shadow.LOG_CHECKOUT_ENV: "success"})
+        code, fake, _ = self.cards([load_post("binary")], env=env, github=github)
+        self.assertEqual((code, fake.calls), (1, []))
+        self.assertEqual(self.outputs(), {"loop": "no", "record": "no"})
+        self.assertEqual(
+            self.shown[-1],
+            "Shadow halted: earlier runs spent and were not recorded: 555. "
+            "Record each with: python shadow.py recover --run-id N --log shadow.",
+        )
+        self.assertEqual(
+            shadow.recover_command(555, log_dir=self.log_dir, artifact_dir=None, lost_usd=Decimal("4.50"),
+                                   environ={}, now=NOW),
+            0,
+        )
+        code, fake, _ = self.cards([load_post("binary")], env=env, github=github)
+        self.assertEqual((code, fake.read_ids()), (0, [601]))
+        # A checkout that failed, or whose outcome is not known, still halts when the branch exists.
+        for outcome in ("failure", ""):
+            with self.subTest(outcome=outcome):
+                self.fresh()
+                self.post(*lines_for("binary"))
+                self.log_dir.parent.mkdir(parents=True)
+                code, fake, _ = self.cards([load_post("binary")], env=self.env(**{shadow.LOG_CHECKOUT_ENV: outcome}),
+                                           github=FakeGitHub(branches={"shadow-log"}))
+                self.assertEqual((code, fake.calls), (1, []))
+                self.assertIn("shadow-log exists but its log was not read", self.shown[-1])
+
     def test_unrecorded_run_halts_until_recovered(self):
         self.post(*lines_for("binary"))
         runs = [
