@@ -105,7 +105,13 @@ class RunBudgetInARunTests(OfflineTestCase):
             if checks_inside_budget is not None
             else contextlib.nullcontext()
         )
-        with patch, contextlib.redirect_stdout(io.StringIO()) as console:
+        # The bot's clock: 30 minutes after the SYNTHETIC questions opened
+        # (2026-10-07 20:00 UTC), so the watchdog (watchdog.py, 60 minutes)
+        # has nothing to say about questions left for the next run.
+        thirty_minutes_in = mock.patch.object(
+            main, "_utc_now", return_value=datetime(2026, 10, 7, 20, 30, tzinfo=timezone.utc)
+        )
+        with patch, thirty_minutes_in, contextlib.redirect_stdout(io.StringIO()) as console:
             try:
                 main.run([])
                 stop = None
@@ -136,9 +142,10 @@ class RunBudgetInARunTests(OfflineTestCase):
         self.assertNotIn("Questions left for the next run", console)
 
     def test_a_question_left_behind_that_closes_soon_is_an_error_alert_with_the_question(self):
-        # All five close in half an hour: the three the budget leaves may be
-        # closed before the next run reaches them, and each must say so.
-        soon = (datetime.now(timezone.utc) + timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        # All five close half an hour after the bot's clock (the batch reads
+        # it, review finding 10): the three the budget leaves may be closed
+        # before the next run reaches them, and each must say so.
+        soon = (datetime(2026, 10, 7, 21, 0, tzinfo=timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
         for post in self.metaculus.posts_page["results"]:
             post["question"]["scheduled_close_time"] = soon
         console, stop = self.run_main(checks_inside_budget=2)

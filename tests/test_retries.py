@@ -110,34 +110,25 @@ class RetryTests(OfflineTestCase):
                 self.assertEqual(made.call_count, 1)
                 self.assertEqual(bot.alerts.counts(), {})
 
-    def test_multiple_choice_tries_again_before_it_forecasts_every_option_equally(self):
+    def test_multiple_choice_tries_again_when_its_answer_cannot_be_read(self):
         self.answers(NO_ANSWER)
         report = self.forecast(multiple_choice())
         self.assertNotIsInstance(report, BaseException)
         probabilities = [o.probability for o in report.prediction.predicted_options]
         self.assertNotEqual(len(set(round(p, 6) for p in probabilities)), 1, "a real forecast, not every option equal")
-        self.assertNotIn(main.EQUAL_OPTIONS_NOTE, report.explanation)
         self.assertEqual(self.bot.alerts.counts(), {"retry_used": 1})
 
-    def test_equal_options_are_the_last_resort_and_an_error_alert(self):
+    def test_multiple_choice_with_no_readable_answer_gets_no_forecast_and_an_alert(self):
+        # L3: no default answer. Before it, the last try sent every option the
+        # same probability, with a weak_forecast alert.
         self.models.forecast_answer = lambda model, prompt, n: NO_ANSWER
         report = self.forecast(multiple_choice())
-        self.assertNotIsInstance(report, BaseException)
-        probabilities = [o.probability for o in report.prediction.predicted_options]
-        self.assertEqual(len(set(round(p, 6) for p in probabilities)), 1)
-        self.assertIn(main.EQUAL_OPTIONS_NOTE, report.explanation)
+        self.assertIsInstance(report, BaseException)
+        self.assertEqual(len(self.models.forecast_calls), len(self.bot._forecast_steps()))
         counts = self.bot.alerts.counts()
-        self.assertEqual(counts["weak_forecast"], 1)
+        self.assertEqual(counts["question_failed"], 1)
         self.assertEqual(counts["retry_used"], len(self.bot._forecast_steps()) - 1)
-        weak = [a for a in self.bot.alerts.alerts if a.kind == "weak_forecast"][0]
-        self.assertEqual(weak.level, "error")
-        self.assertNotIn("SYNTHETIC", weak.detail)
-        # Alerts are public. With the question, this one would say what was
-        # forecast on an open question, so it names none and no forecast.
-        self.assertIsNone(weak.question_id)
-        self.assertIsNone(weak.url)
-        for word in ("equal", "option", "1001", "1002", "1003"):
-            self.assertNotIn(word, weak.detail + weak.title)
+        self.assertNotIn("weak_forecast", counts)
 
     def test_a_run_well_past_its_budget_makes_no_further_try(self):
         from run_budget import RETRY_GRACE_MINUTES, RunBudget

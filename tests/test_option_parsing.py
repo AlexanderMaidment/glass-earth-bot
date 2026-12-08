@@ -18,10 +18,11 @@ from forecasting_tools import (
 )
 
 from option_parsing import (
+    FlatAnswer,
     RawPredictedOption,
     RawPredictedOptionList,
-    equal_option_list,
     option_list_from_raw,
+    refuse_flat_options,
 )
 from support import OfflineTestCase, SyntheticModels
 
@@ -173,9 +174,18 @@ class OptionListFromRaw(unittest.TestCase):
         self.assertEqual(got["AB"], 0.01)
         self.assertAlmostEqual(got["A.B"], 0.6 * 0.99, places=9)
 
-    def test_equal_option_list_gives_every_option_the_same(self):
-        for option in equal_option_list(OPTIONS).predicted_options:
-            self.assertAlmostEqual(option.probability, 1 / 12, places=9)
+    def test_an_equal_split_is_refused_as_a_flat_answer(self):
+        # L3: every option the same is a default, never a forecast, whether
+        # written as fractions or as percentages that sum to 100.
+        for values in ([1 / 12] * 12, [8.33] * 12):
+            with self.subTest(values=values[0]), self.assertRaises(FlatAnswer):
+                refuse_flat_options(option_list_from_raw(OPTIONS, raw(zip(OPTIONS, values))))
+        self.assertTrue(issubclass(FlatAnswer, ValueError), "a failed try, like an unreadable answer")
+
+    def test_a_list_with_any_difference_is_not_flat(self):
+        values = [8.3] * 11 + [8.7]
+        got = refuse_flat_options(option_list_from_raw(OPTIONS, raw(zip(OPTIONS, values))))
+        self.assertEqual(len(got.predicted_options), 12)
 
 
 class InsideTheBot(OfflineTestCase):
@@ -186,9 +196,9 @@ class InsideTheBot(OfflineTestCase):
             return SyntheticModels.default_forecast_answer(model, prompt, n)
 
         self.models.forecast_answer = answer
-        bot = self.make_bot(publish=False, skip=False)
+        self.bot = self.make_bot(publish=False, skip=False)
         return asyncio.run(
-            bot.forecast_questions(list(questions) or [twelve_options()], return_exceptions=True)
+            self.bot.forecast_questions(list(questions) or [twelve_options()], return_exceptions=True)
         )
 
     def parser_calls(self):
@@ -204,8 +214,6 @@ class InsideTheBot(OfflineTestCase):
     def test_final_lines_summing_to_98_5_percent_give_a_forecast(self):
         # Question 46579's case. Before the fix the question failed with
         # ExceptionGroup(ValueError) after three parser tries on one sample.
-        import main
-
         [report] = self.forecast(final_lines(OPTIONS, SHARES_98_5))
         got = self.assert_forecast(report)
         self.assertAlmostEqual(got["Shade A"], 20 / 98.5, places=9)
@@ -213,7 +221,7 @@ class InsideTheBot(OfflineTestCase):
         calls = self.parser_calls()
         self.assertEqual(len(calls), 2)
         self.assertIn("RawPredictedOptionList", calls[0]["prompt"])
-        self.assertNotIn(main.EQUAL_OPTIONS_NOTE, report.explanation)
+        self.assertEqual(self.bot.alerts.counts(), {})
 
     def test_final_lines_summing_to_102_percent_give_a_forecast(self):
         [report] = self.forecast(final_lines(OPTIONS, SHARES_102))
@@ -225,33 +233,33 @@ class InsideTheBot(OfflineTestCase):
         got = self.assert_forecast(report)
         self.assertAlmostEqual(got["Shade L"], 2 / 102, places=9)
 
-    def test_unreadable_probabilities_give_every_option_the_same_with_a_warning(self):
-        import main
-
+    def test_unreadable_probabilities_give_no_forecast_and_an_alert(self):
+        # L3: no default answer. Before it, the last try sent every option
+        # the same probability.
         shares = [share * 0.6 for share in SHARES_98_5]  # sum 59.1%: not a forecast
-        with self.assertLogs("main", level="WARNING") as logs:
+        with self.assertLogs("main", level="WARNING"):
             [report] = self.forecast(final_lines(OPTIONS, shares))
-        self.assertTrue(any("every option equally" in line for line in logs.output), logs.output)
-        got = self.assert_forecast(report)
-        for value in got.values():
-            self.assertAlmostEqual(value, 1 / 12, places=9)
-        self.assertIn(main.EQUAL_OPTIONS_NOTE, report.explanation)
-        # The raw list parsed first time, so still one parser call per sample,
-        # for each try: equal options are the last resort, after every try
-        # at a real forecast (tests/test_retries.py).
+        self.assertIsInstance(report, BaseException)
+        # The raw list parsed first time, so one parser call per sample, for
+        # each try: every try at a real forecast is made (tests/test_retries.py).
         self.assertEqual(len(self.parser_calls()), 2 * TRIES)
+        counts = self.bot.alerts.counts()
+        self.assertEqual(counts.get("question_failed"), 1)
+        self.assertNotIn("weak_forecast", counts)
 
-    def test_no_final_lines_give_every_option_the_same(self):
-        import main
-
+    def test_no_final_lines_give_no_forecast(self):
         with self.assertLogs("main", level="WARNING"):
             [report] = self.forecast(
                 "Reference class and base rate: SYNTHETIC.\nNo final probabilities were written."
             )
-        got = self.assert_forecast(report)
-        for value in got.values():
-            self.assertAlmostEqual(value, 1 / 12, places=9)
-        self.assertIn(main.EQUAL_OPTIONS_NOTE, report.explanation)
+        self.assertIsInstance(report, BaseException)
+        self.assertNotIn("weak_forecast", self.bot.alerts.counts())
+
+    def test_final_lines_that_give_every_option_the_same_are_not_sent(self):
+        with self.assertLogs("main", level="WARNING"):
+            [report] = self.forecast(final_lines(OPTIONS, [8.33] * 12))
+        self.assertIsInstance(report, BaseException)
+        self.assertIn("FlatAnswer", repr(report.__cause__) + repr(report))
 
     def test_the_other_questions_in_the_run_are_unaffected(self):
         shares = [share * 0.6 for share in SHARES_98_5]
@@ -259,10 +267,10 @@ class InsideTheBot(OfflineTestCase):
             reports = self.forecast(
                 final_lines(OPTIONS, shares), binary(), twelve_options(), binary(104, 1004)
             )
-        self.assertEqual([type(r).__name__ for r in reports], ["BinaryReport", "MultipleChoiceReport", "BinaryReport"])
+        self.assertEqual([type(r).__name__ for r in (reports[0], reports[2])], ["BinaryReport", "BinaryReport"])
+        self.assertIsInstance(reports[1], BaseException)
         # The synthetic forecaster answers 30%, 35%, 42% in turn. The first
         # question takes call 0, the unreadable one a call per try, and the
         # last question the call after those.
         last = [0.3, 0.35, 0.42][(1 + TRIES) % 3]
         self.assertEqual([reports[0].prediction, reports[2].prediction], [0.3, last])
-        self.assert_forecast(reports[1])

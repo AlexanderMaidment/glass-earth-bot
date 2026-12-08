@@ -56,10 +56,18 @@ ALLOWED_STARTS = (
     # The season settings (season.py): ids, slugs and a count.
     "Season: ",
     "Run budget: ",
+    # The two L2 settings (main.parallel_text): numbers and names only.
+    "Questions at once: ",
     "Fallback forecaster: ",
     "Degrade before skip: ",
     "Read-back: ",
+    # The second lab switch (main.second_lab_text, L4): on or off, no content.
+    "Second lab: ",
+    # The connection retry switch (main.connection_retry_text, L4): on or off.
+    "Connection retry: ",
     "OpenRouter credit left on the bot's key: ",
+    # The runway warning (credit.py, L6): amounts and days only.
+    "OpenRouter credit runs short: ",
     "::warning title=Low OpenRouter credit::",
     "Daily cap: ",
     # The cap's two parts (spend.py, SpendMeter.describe_split): amounts only.

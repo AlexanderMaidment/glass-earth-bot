@@ -370,7 +370,8 @@ class MultipleChoiceGuardrailInTheBotTests(OfflineTestCase):
         self.assertAlmostEqual(got["Red"], 0.98, places=12)
         self.assertIn("- Green: 1.0%", report.explanation)
         self.assertIn(
-            "rescaled to sum to 100%, with every option at least 1%.", report.explanation
+            "rescaled to sum to 100%, with every option at least 1%; an equal split is never sent.",
+            report.explanation,
         )
         [sent] = self.metaculus.forecasts()
         self.assertEqual(sent["probability_yes_per_category"], got)

@@ -64,6 +64,10 @@ for _name in (
     "GLASS_EARTH_FALLBACK_FORECASTER",
     "GLASS_EARTH_DEGRADE_BEFORE_SKIP",
     "GLASS_EARTH_READ_BACK",
+    "GLASS_EARTH_MINIBENCH_FULL_VALUE",
+    "GLASS_EARTH_PARALLEL_QUESTIONS",
+    "GLASS_EARTH_MAX_FAILED_RUNS",
+    "GLASS_EARTH_SECOND_LAB",
 ):
     os.environ.pop(_name, None)
 
@@ -166,6 +170,10 @@ class SyntheticModels:
         # as a string, instead of the default of US$0.001 per 1,000 tokens.
         self.cost_by_model: dict[str, str] = {}
         self.fail_models: set[str] = set()
+        # What the research model answers; a test may replace it.
+        self.research_answer = "SYNTHETIC research: nothing decisive has happened yet."
+        # Errors the next calls raise, one each, whatever their model (L4).
+        self.raise_next: list[BaseException] = []
 
     # Synthetic token counts: 1 token per 4 characters, at least 10.
     @staticmethod
@@ -234,8 +242,10 @@ class SyntheticModels:
         await asyncio.sleep(0)
         if model in self.fail_models:
             raise RuntimeError("SYNTHETIC model failure")
+        if self.raise_next:
+            raise self.raise_next.pop(0)
         if "You are an assistant to a superforecaster" in prompt:
-            answer = "SYNTHETIC research: nothing decisive has happened yet."
+            answer = self.research_answer
         elif "Please summarize the following research" in prompt:
             answer = "SYNTHETIC research summary."
         elif "You are a data analyst helping to convert text into structured data" in prompt:

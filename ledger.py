@@ -37,6 +37,7 @@ from forecasting_tools import (
 )
 from pydantic import BaseModel
 
+from comments import comments_listing_params, known_secrets, without_key_like_strings
 from sealed_ledger import BOXES_FILE, LEDGER_FILE, append_json_line, is_reveal_line, read_json_lines
 
 logger = logging.getLogger(__name__)
@@ -60,6 +61,9 @@ class LedgerClient(MetaculusClient):
     on_comment_failed: Callable[[int, str, Exception], None] | None = None
     # Called with (post_id, text) once a comment's post is accepted.
     on_comment_accepted: Callable[[int, str], None] | None = None
+    # Called with (post_id, how many) when key-like strings were taken out
+    # of a comment before it was posted (comments.py, L5).
+    on_comment_cleaned: Callable[[int, int], None] | None = None
 
     def _post_question_prediction(
         self, question_id: int, forecast_payload: dict
@@ -69,9 +73,16 @@ class LedgerClient(MetaculusClient):
         if self.on_forecast_accepted is not None:
             self.on_forecast_accepted(question_id, forecast_payload)
 
+    def _cleaned(self, post_id: int, comment_text: str) -> str:
+        """The comment without key-like strings or secrets (L5)."""
+        cleaned, removed = without_key_like_strings(comment_text, known_secrets())
+        if removed and self.on_comment_cleaned is not None:
+            self.on_comment_cleaned(post_id, removed)
+        return cleaned
+
     def post_comment_now(self, post_id: int, comment_text: str) -> None:
-        """Post a comment the way the library does, raising if it fails."""
-        super().post_question_comment(post_id, comment_text)
+        """Post a comment the way the library does, private, raising if it fails."""
+        super().post_question_comment(post_id, self._cleaned(post_id, comment_text), True)
 
     def post_question_comment(
         self,
@@ -80,15 +91,18 @@ class LedgerClient(MetaculusClient):
         is_private: bool = True,
         included_forecast: bool = True,
     ) -> None:
+        # Always private (L5), whatever the caller asked: the reasoning is
+        # not shown to other forecasters while the question is open.
+        text = self._cleaned(post_id, comment_text)
         try:
-            super().post_question_comment(post_id, comment_text, is_private, included_forecast)
+            super().post_question_comment(post_id, text, True, included_forecast)
         except Exception as error:
             if self.on_comment_failed is None:
                 raise
-            self.on_comment_failed(post_id, comment_text, error)
+            self.on_comment_failed(post_id, text, error)
             return
         if self.on_comment_accepted is not None:
-            self.on_comment_accepted(post_id, comment_text)
+            self.on_comment_accepted(post_id, text)
 
     def get_post_json(self, post_id: int) -> Any:
         """One post as /api/posts/<id>/ gives it (read-back, comments.py)."""
@@ -101,10 +115,7 @@ class LedgerClient(MetaculusClient):
         against the live site: comments.py treats any other shape as
         "cannot tell".
         """
-        return self._get_json(
-            f"{self.base_url}/comments/",
-            {"post": post_id, "is_private": "true", "limit": 20, "sort": "-created_at"},
-        )
+        return self._get_json(f"{self.base_url}/comments/", comments_listing_params(post_id))
 
     def _get_json(self, url: str, params: dict[str, Any] | None) -> Any:
         # One try, no retries: a read-back that fails is a warning, not a wait.

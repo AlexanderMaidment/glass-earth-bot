@@ -9,6 +9,7 @@ the network.
 import contextlib
 import io
 import re
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from unittest import mock
@@ -33,6 +34,10 @@ from test_bot_batch import TYPICAL_COSTS, binary_post
 REPO = Path(__file__).resolve().parent.parent
 SPRING = "spring-futureeval-2027"
 SPRING_PRIZES = f"{SPRING}=50000/350, market-pulse-27q1=7500/65"
+# When the SYNTHETIC questions opened (tests/test_bot_batch.py), and the bot's
+# fake clock for a day-1 listing test: the next morning.
+OPENED = datetime(2026, 10, 7, 20, 0, tzinfo=timezone.utc)
+LISTED_AT = OPENED + timedelta(hours=13)
 
 
 def spring_post(n: int) -> dict:
@@ -117,9 +122,10 @@ class ListingTestTests(OfflineTestCase):
     """listing_test with made-up listings: what passes and what fails."""
 
     class Q:
-        def __init__(self, slugs, forecast=False):
+        def __init__(self, slugs, forecast=False, open_time=None):
             self.tournament_slugs = slugs
             self.already_forecasted = forecast
+            self.open_time = open_time
 
     def setUp(self):
         super().setUp()
@@ -155,6 +161,38 @@ class ListingTestTests(OfflineTestCase):
         self.assertEqual(lines[0].text(), f"Listing FutureEval ({SPRING}): FAILED (ConnectionError).")
         self.assertNotIn("SYNTHETIC", " ".join(problems) + lines[0].text())
 
+    def test_it_fails_when_the_newest_question_opened_over_a_week_ago(self):
+        # L6, on a fake clock: last season's tournament may still list a few
+        # long questions, all opened weeks before.
+        now = datetime(2027, 1, 12, 9, 0, tzinfo=timezone.utc)
+
+        def listed(*opened):
+            questions = [self.Q([SPRING], open_time=moment) for moment in opened]
+            return {SPRING: questions, "minibench": []}.__getitem__
+
+        _, problems = listing_test(
+            self.season, listed(now - timedelta(days=40), now - timedelta(days=8)), pulse_on=False, now=now
+        )
+        self.assertEqual(
+            problems,
+            [
+                "the season tournament's newest open question opened 8 days ago, "
+                "so GLASS_EARTH_SEASON_TOURNAMENT may name a past season"
+            ],
+        )
+        # One question opened in the last week is enough; seven days is not yet stale.
+        for newest in (now - timedelta(days=2), now - timedelta(days=7)):
+            _, problems = listing_test(
+                self.season, listed(now - timedelta(days=40), newest), pulse_on=False, now=now
+            )
+            self.assertEqual(problems, [])
+        # A time without a zone is read as UTC; a question without an open time is not judged.
+        naive = (now - timedelta(days=9)).replace(tzinfo=None)
+        _, problems = listing_test(self.season, listed(naive), pulse_on=False, now=now)
+        self.assertEqual(len(problems), 1)
+        _, problems = listing_test(self.season, listed(None), pulse_on=False, now=now)
+        self.assertEqual(problems, [])
+
 
 class SeasonInARunTests(OfflineTestCase):
     """main.py as the tournament workflow runs it, pointed at a SYNTHETIC Spring tournament."""
@@ -189,6 +227,13 @@ class SeasonInARunTests(OfflineTestCase):
             except SystemExit as error:
                 stop = error
         return console.getvalue(), stop
+
+    def list_only(self, now=LISTED_AT):
+        """The day-1 listing test (--list-only) on the bot's fake clock."""
+        import main
+
+        with mock.patch.object(main, "_utc_now", return_value=now):
+            return self.run_main(["--list-only"])
 
     def alert_kinds(self):
         path = Path("forecasts/alerts.jsonl")
@@ -239,7 +284,7 @@ class SeasonInARunTests(OfflineTestCase):
 
     def test_the_day_one_listing_test_passes_and_touches_nothing(self):
         self.set_env(GLASS_EARTH_PRIZE_VALUES=SPRING_PRIZES)
-        console, stop = self.run_main(["--list-only"])
+        console, stop = self.list_only()
         self.assertIsNone(stop)
         self.assertIn(
             f"Listing FutureEval ({SPRING}): 10 open question(s), 10 with a prize value, 0 already forecast; "
@@ -256,12 +301,12 @@ class SeasonInARunTests(OfflineTestCase):
 
     def test_the_day_one_listing_test_fails_on_a_stale_setting(self):
         # The prize table has no entry for the new season.
-        console, stop = self.run_main(["--list-only"])
+        console, stop = self.list_only()
         self.assertTrue(str(stop.code).startswith("Listing test failed: 10 of 10 season questions have no prize value"))
         # The tournament setting still names a season with nothing open.
         self.set_env(GLASS_EARTH_PRIZE_VALUES=SPRING_PRIZES)
         self.metaculus.posts_page["results"] = []
-        console, stop = self.run_main(["--list-only"])
+        console, stop = self.list_only()
         self.assertIn("has no open question: check GLASS_EARTH_SEASON_TOURNAMENT", str(stop.code))
         # Metaculus cannot be listed.
         with mock.patch.object(
@@ -274,10 +319,27 @@ class SeasonInARunTests(OfflineTestCase):
             "get_all_open_questions_from_tournament",
             side_effect=ConnectionError("SYNTHETIC: must not show"),
         ):
-            console, stop = self.run_main(["--list-only"])
+            console, stop = self.list_only()
         self.assertIn("could not be listed (ConnectionError)", str(stop.code))
         self.assertNotIn("SYNTHETIC", str(stop.code) + console)
         self.assertEqual(self.models.calls, [])
+
+    def test_the_day_one_listing_test_fails_on_a_past_seasons_tournament(self):
+        # L6, on the bot's fake clock: eight days after the SYNTHETIC
+        # questions opened, the tournament looks like last season's; one day
+        # after, it does not.
+        self.set_env(GLASS_EARTH_PRIZE_VALUES=SPRING_PRIZES)
+        console, stop = self.list_only(OPENED + timedelta(days=8))
+        self.assertEqual(
+            stop.code,
+            "Listing test failed: the season tournament's newest open question opened 8 days ago, "
+            "so GLASS_EARTH_SEASON_TOURNAMENT may name a past season.",
+        )
+        console, stop = self.list_only(OPENED + timedelta(days=1))
+        self.assertIsNone(stop)
+        self.assertIn("The rest of the day-1 checklist is in SEASON_DAY1.md.", console)
+        self.assertEqual(self.models.calls, [])
+        self.assertTrue(Path(__file__).resolve().parents[1].joinpath("SEASON_DAY1.md").exists())
 
     def test_the_listing_test_needs_no_model_key_and_no_ledger_key(self):
         import os
@@ -285,7 +347,7 @@ class SeasonInARunTests(OfflineTestCase):
         self.set_env(GLASS_EARTH_PRIZE_VALUES=SPRING_PRIZES)
         for name in ("OPENROUTER_API_KEY", "GLASS_EARTH_LEDGER_KEY"):
             os.environ.pop(name, None)
-        console, stop = self.run_main(["--list-only"])
+        console, stop = self.list_only()
         self.assertIsNone(stop)
         self.assertIn("Listing test passed", console)
 

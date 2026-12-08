@@ -147,3 +147,111 @@ class ThirdTriggerTests(OfflineTestCase):
             {"__future__", "argparse", "json", "os", "re", "sys", "urllib", "datetime", "typing"},
         )
         self.assertNotIn("print(", source.replace("out: Callable[[str], Any] = print", ""))
+
+
+class GitHubWithRuns:
+    """
+    A fake GitHub that keeps the forecast workflow's runs: a dispatch creates
+    a run at the fake clock's time, and the list answers with the newest. Like
+    the real workflow's concurrency group, runs never overlap: each starts when
+    the one before it ends (RUN_MINUTES later at the most).
+    """
+
+    RUN_MINUTES = 35
+
+    def __init__(self, clock):
+        self.clock = clock
+        self.created = []
+        self.dispatches = 0
+
+    def cron(self):
+        """GitHub's own schedule (or the computer's dispatcher) creating a run."""
+        self.created.append(self.clock())
+
+    def __call__(self, method, url, headers, body):
+        if method == "GET":
+            runs = [{"created_at": max(self.created).strftime("%Y-%m-%dT%H:%M:%SZ")}] if self.created else []
+            return 200, json.dumps({"workflow_runs": runs}).encode()
+        self.dispatches += 1
+        self.created.append(self.clock())
+        return 204, b""
+
+    def run_windows(self):
+        """(start, end) of each run, one after another as the concurrency group keeps them."""
+        windows, free_at = [], None
+        for created in sorted(self.created):
+            start = created if free_at is None or created >= free_at else free_at
+            windows.append((start, start + timedelta(minutes=self.RUN_MINUTES)))
+            free_at = windows[-1][1]
+        return windows
+
+
+class SecondTriggerAloneAndTogether(OfflineTestCase):
+    def setUp(self):
+        super().setUp()
+        self.now = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
+        self.github = GitHubWithRuns(lambda: self.now)
+        self.lines = []
+
+    def fire(self):
+        return trigger.run(
+            [],
+            environ={trigger.TOKEN_ENV: FAKE_TOKEN},
+            transport=self.github,
+            now=lambda: self.now,
+            out=self.lines.append,
+        )
+
+    def test_the_second_trigger_alone_starts_a_run_and_keeps_them_coming(self):
+        # GitHub's cron and the computer are both silent for 3 hours (the time
+        # a question is open). The trigger fires at 13, 33 and 53 past the hour.
+        start = self.now
+        for minute in range(0, 180):
+            self.now = start + timedelta(minutes=minute)
+            if self.now.minute in (13, 33, 53):
+                self.assertEqual(self.fire(), 0)
+        created = sorted(self.github.created)
+        self.assertEqual(created[0], start + timedelta(minutes=13))  # its first firing starts a run
+        gaps = [(b - a).total_seconds() / 60 for a, b in zip(created, created[1:])]
+        self.assertLessEqual(max(gaps), 40)  # the 25-minute window and the 20-minute schedule
+        # A question that opens at any minute of those 3 hours sees a run start
+        # within 40 minutes, inside the watchdog's 60.
+        for minute in range(13, 140):
+            opened = start + timedelta(minutes=minute)
+            first = min(c for c in created if c >= opened)
+            self.assertLessEqual((first - opened).total_seconds() / 60, 40)
+
+    def test_two_triggers_at_once_give_one_run(self):
+        # Two outside triggers fire in the same minute: the second sees the
+        # first one's run inside its window and starts nothing.
+        self.now = datetime(2026, 12, 14, 12, 13, tzinfo=timezone.utc)
+        self.assertEqual(self.fire(), 0)
+        self.assertEqual(self.fire(), 0)
+        self.assertEqual(self.github.dispatches, 1)
+        self.assertIn("no run started", self.lines[-1])
+
+    def test_a_trigger_right_after_github_cron_starts_nothing(self):
+        self.now = datetime(2026, 12, 14, 12, 7, tzinfo=timezone.utc)
+        self.github.cron()
+        self.now += timedelta(minutes=6)
+        self.fire()
+        self.assertEqual(self.github.dispatches, 0)
+        self.assertEqual(len(self.github.created), 1)
+
+    def test_runs_that_both_get_through_never_overlap(self):
+        # If two triggers race (both read before either starts a run), GitHub
+        # queues the second behind the first in the workflow's concurrency
+        # group, and the bot skips what the first already forecast
+        # (tests/test_bot_batch.py). The group is checked here.
+        import yaml
+
+        workflow = yaml.safe_load(
+            (Path(__file__).resolve().parent.parent / ".github" / "workflows" / "run_bot_on_tournament.yaml")
+            .read_text(encoding="utf-8")
+        )
+        self.assertEqual(workflow["concurrency"], {"group": "glass-earth-forecast", "cancel-in-progress": False})
+        self.assertIn("workflow_dispatch", workflow[True])  # PyYAML reads the key "on" as True
+        self.github.cron()
+        self.github.cron()
+        (first, second) = self.github.run_windows()
+        self.assertGreaterEqual(second[0], first[1])

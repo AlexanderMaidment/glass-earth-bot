@@ -1,0 +1,30 @@
+# Changes
+
+The bot's significant updates, newest first, for its description: the
+tournament rules ask that a bot's description include any significant
+updates. Each line has its date and the fingerprint of the prompts and model
+ids it describes. The offline tests fail when the prompts or the model ids
+change and no dated line here carries the new fingerprint
+(scripts/check_changes.py). Run `python scripts/check_changes.py` to print
+the fingerprint, then add a line at the top of the list:
+
+    - YYYY-MM-DD (fingerprint 0123456789ab): what changed and why.
+
+A model chosen by a repository variable is a setting, not code: log a change
+of one here by hand. Earlier changes are in the git history and LESSONS.md.
+
+- 2026-12-08 (fingerprint 51353f0de46f): Phase 0 guards. Every forecast
+  prompt (binary, multiple choice, numeric, date) and the research prompt
+  now hold the resolution criteria, the fine print and today's date in UTC;
+  the research prompt also holds a numeric or date question's unit and
+  bounds, and a missing unit reads "not stated". The research prompt asks
+  for the latest published value with its date and source, and for nothing
+  from Metaculus on the question; a research sentence citing metaculus.com
+  is dropped before the forecaster sees it. A second lab stands in when
+  research or parsing fails, behind GLASS_EARTH_SECOND_LAB (off by
+  default): Claude Sonnet 5.5 with web search for research, Claude Haiku
+  5.5 for parsing. Other models unchanged: Claude Opus 5.5 forecasts,
+  Claude Fable 5.1 forecasts high-value questions behind
+  GLASS_EARTH_HIGH_VALUE_MODEL, GPT-6.1 Terra is the fallback forecaster
+  and (with web search) the researcher, GPT-6 Luna summarises and parses
+  and (with web search) researches on the cheaper path.

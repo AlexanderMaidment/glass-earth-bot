@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import re
 import time
+from datetime import timedelta
 from typing import Callable
 
 RUN_BUDGET_ENV = "GLASS_EARTH_RUN_BUDGET_MINUTES"
@@ -43,6 +44,63 @@ def run_budget_minutes_from_env(override: str | None = None) -> int:
         raise RunBudgetSettingError(
             f"{RUN_BUDGET_ENV} must be a whole number of minutes from 1 to {MAX_RUN_BUDGET_MINUTES}, "
             f"but it is {raw!r}. Leave it unset for the default of {DEFAULT_RUN_BUDGET_MINUTES}."
+        )
+    return int(text)
+
+
+PARALLEL_ENV = "GLASS_EARTH_PARALLEL_QUESTIONS"
+DEFAULT_PARALLEL_QUESTIONS = 1
+MAX_PARALLEL_QUESTIONS = 8
+MAX_FAILED_RUNS_ENV = "GLASS_EARTH_MAX_FAILED_RUNS"
+MAX_FAILED_RUNS_LIMIT = 20
+# What the limit counts: a question's question_failed lines of the last
+# FAILED_RUNS_WINDOW, leaving out those whose error names an outage (the
+# network or the provider down, a model rested, the cap reached). An outage
+# fails every question, and must not give them all up.
+FAILED_RUNS_WINDOW = timedelta(hours=24)
+OUTAGE_ERRORS = frozenset(
+    {
+        "APIConnectionError", "APIError", "APIStatusError", "APITimeoutError", "BadGatewayError",
+        "CancelledError", "ClientConnectorError", "ConnectError", "ConnectTimeout", "ConnectionError",
+        "ConnectionResetError", "InternalServerError", "ModelRested", "PoolTimeout", "RateLimitError",
+        "ReadTimeout", "RemoteProtocolError", "ServerDisconnectedError", "ServiceUnavailableError",
+        "SpendCapReached", "Timeout", "TimeoutError", "WriteTimeout",
+    }
+)
+
+
+def parallel_questions_from_env(override: str | None = None) -> int:
+    """
+    How many questions one run forecasts at once (GLASS_EARTH_PARALLEL_QUESTIONS):
+    1 to 8, default 1, which is one at a time as before. Above 1 each running
+    question holds its reservation of the cap (spend.py), soonest close first.
+    """
+    raw = override if override is not None else os.getenv(PARALLEL_ENV)
+    if raw is None or raw.strip() == "":
+        return DEFAULT_PARALLEL_QUESTIONS
+    text = raw.strip()
+    if not re.fullmatch(r"[0-9]+", text) or not 1 <= int(text) <= MAX_PARALLEL_QUESTIONS:
+        raise RunBudgetSettingError(
+            f"{PARALLEL_ENV} must be a whole number from 1 to {MAX_PARALLEL_QUESTIONS}, but it is {raw!r}. "
+            f"Leave it unset for one question at a time."
+        )
+    return int(text)
+
+
+def max_failed_runs_from_env(override: str | None = None) -> int | None:
+    """
+    In how many runs a failing question is tried before it is given up
+    (GLASS_EARTH_MAX_FAILED_RUNS): a whole number from 1 to 20, or unset for
+    no limit, as before. A question given up raises question_given_up.
+    """
+    raw = override if override is not None else os.getenv(MAX_FAILED_RUNS_ENV)
+    if raw is None or raw.strip() == "":
+        return None
+    text = raw.strip()
+    if not re.fullmatch(r"[0-9]+", text) or not 1 <= int(text) <= MAX_FAILED_RUNS_LIMIT:
+        raise RunBudgetSettingError(
+            f"{MAX_FAILED_RUNS_ENV} must be a whole number from 1 to {MAX_FAILED_RUNS_LIMIT}, but it is {raw!r}. "
+            "Leave it unset for no limit."
         )
     return int(text)
 

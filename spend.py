@@ -38,6 +38,7 @@ import logging
 import math
 import os
 import re
+import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -236,6 +237,26 @@ MODEL_PRICES: dict[str, ModelPrice] = {
         long_prompt=Decimal("0.000002"),
         long_completion=Decimal("0.0000075"),
     ),
+    # L4's second lab. Not from the list above: from the models sheet of the
+    # edge job (Anthropic's model page, read in Dec 2026). US$2 / US$10 per
+    # million; the cache price is an estimate (a tenth of the prompt price).
+    "anthropic/claude-sonnet-5.5": ModelPrice(
+        prompt=Decimal("0.000002"),
+        completion=Decimal("0.00001"),
+        cache_read=Decimal("0.0000002"),
+        web_search=Decimal("0.01"),
+    ),
+    # US$0.10 / US$0.50 per million; dearer from 100,000 prompt tokens, priced
+    # here at double (an estimate: the sheet does not give the long price).
+    "anthropic/claude-haiku-5.5": ModelPrice(
+        prompt=Decimal("0.0000001"),
+        completion=Decimal("0.0000005"),
+        cache_read=Decimal("0.00000001"),
+        web_search=Decimal("0.01"),
+        long_prompt_from_tokens=100000,
+        long_prompt=Decimal("0.0000002"),
+        long_completion=Decimal("0.000001"),
+    ),
     # US$0.10 / US$0.50 per million, doubled from 272,000 prompt tokens.
     "openai/gpt-6-luna": ModelPrice(
         prompt=Decimal("0.0000001"),
@@ -408,6 +429,12 @@ class QuestionTag:
 current_question: ContextVar[QuestionTag | None] = ContextVar(
     "current_question", default=None
 )
+
+
+def _tag_key(tag: QuestionTag) -> tuple[str, int]:
+    # A tag is not hashable; while its question runs, the tag object itself
+    # is in the question's context, so its identity names the hold.
+    return ("question", id(tag))
 
 
 def utc_day(moment: datetime) -> str:
@@ -618,6 +645,34 @@ class Reservation:
     # Above zero when the call fitted only under the allowance of the
     # question it was made for (see SpendMeter.question_running).
     over_cap_allowance: Decimal = ZERO
+    # The running question whose hold this call draws on, or None.
+    hold_key: Any = None
+
+
+@dataclass
+class QuestionHold:
+    """
+    What one running question holds of the cap (SpendMeter.question_running):
+    its reservation and allowance past the cap (for its own calls), its
+    calculated worst case (what every other question counts it at), and what
+    its calls have booked and have in flight since it started.
+    """
+
+    reservation: Decimal
+    allowance: Decimal
+    worst_case: Decimal
+    booked: Decimal = ZERO
+    in_flight: Decimal = ZERO
+
+    @property
+    def outstanding(self) -> Decimal:
+        """The part of its reservation not yet booked or in flight."""
+        return max(ZERO, self.reservation - self.booked - self.in_flight)
+
+    @property
+    def blocks(self) -> Decimal:
+        """What other questions count it at: its worst case not yet booked or in flight."""
+        return max(ZERO, self.worst_case - self.booked - self.in_flight)
 
 
 @dataclass
@@ -693,10 +748,15 @@ class SpendMeter:
         self.by_question: dict[int | None, QuestionCost] = {}
         self.skips: list[dict[str, Any]] = []
         self._batch_running = False
-        # How far past the cap the question now running may go; zero when
-        # no question is running.
-        self.over_cap_allowance = ZERO
-        self._question_running = False
+        # The questions now running, each with what it holds of the cap
+        # (QuestionHold). One at a time unless max_questions_at_once is set
+        # higher (main.py, GLASS_EARTH_PARALLEL_QUESTIONS); with one, every
+        # check is the one it always was.
+        self.max_questions_at_once = 1
+        self._holds: dict[Any, QuestionHold] = {}
+        # Checks and bookings happen under this lock, so a reservation is
+        # never decided on a total another call is changing.
+        self._lock = threading.RLock()
 
     def _set_day_limits(self) -> None:
         """
@@ -909,6 +969,42 @@ class SpendMeter:
     def remaining(self) -> Decimal:
         return self.cap - self.counted_today - self.in_flight
 
+    @property
+    def over_cap_allowance(self) -> Decimal:
+        """
+        How far past the cap a call made now may go: the allowance of the
+        question it is made for (by its tag), or of the one question running.
+        Zero when no question is running.
+        """
+        hold = self._holds.get(self._hold_key_for_call())
+        return hold.allowance if hold is not None else ZERO
+
+    @property
+    def held(self) -> Decimal:
+        """What running questions hold back from others: their worst cases not yet booked or sent."""
+        return sum((hold.blocks for hold in self._holds.values()), ZERO)
+
+    @property
+    def committed(self) -> Decimal:
+        """
+        What the cap check before a question counts: what counts today, what
+        is in flight, and what the questions already running hold. With no
+        question running it is counted_today plus in_flight, as before.
+        """
+        return self.counted_today + self.in_flight + self.held
+
+    def questions_running(self) -> int:
+        return len(self._holds)
+
+    def _hold_key_for_call(self) -> Any:
+        """The hold a call draws on: its question's, or the only one running."""
+        tag = current_question.get()
+        if tag is not None and _tag_key(tag) in self._holds:
+            return _tag_key(tag)
+        if len(self._holds) == 1:
+            return next(iter(self._holds))
+        return None
+
     def can_afford(self, amount: Decimal, keep_free: Decimal = ZERO) -> bool:
         self.refresh_day()
         return self.counted_today + self.in_flight + amount + keep_free <= self.cap
@@ -935,11 +1031,11 @@ class SpendMeter:
         """
         Held while a batch of questions is forecast against this meter.
 
-        The cap check before a question counts what is spent and in flight,
-        not the rest of a question still running, so questions must run one
-        at a time. This refuses a second batch that would run alongside one
-        already running (from the same bot or another bot sharing this meter)
-        before it spends anything.
+        The cap check before a question counts what is spent, in flight and
+        held by the questions of this batch (one at a time, or side by side
+        with each holding its worst case: question_running). This refuses a
+        second batch that would run alongside one already running (from the
+        same bot or another bot sharing this meter) before it spends anything.
         """
         if self._batch_running:
             raise OverlappingBatchRefused(
@@ -954,7 +1050,9 @@ class SpendMeter:
             self._batch_running = False
 
     @contextmanager
-    def question_running(self, *, reservation: Decimal, worst_case: Decimal) -> Iterator[Decimal]:
+    def question_running(
+        self, *, reservation: Decimal, worst_case: Decimal, whole: bool = False
+    ) -> Iterator[Decimal]:
         """
         Held while a question that the route let start is forecast; yields
         the question's allowance.
@@ -967,19 +1065,41 @@ class SpendMeter:
         max(0, worst_case - reservation). When it ends, the allowance is gone:
         a call outside a question is checked against the cap alone, and no
         new question can start once the cap is passed.
+
+        With several questions at once (max_questions_at_once above 1), every
+        other question counts a running one at its whole worst case. A
+        question started whole (whole=True: its worst case fitted in what was
+        left) holds that worst case and has no allowance; one started on its
+        reservation alone runs with nothing beside it (main.py waits for
+        that), so the most the day can reach is the cap plus one question's
+        allowance, as with one at a time.
         """
         for amount in (reservation, worst_case):
             if not isinstance(amount, Decimal):
                 raise TypeError("Money must be Decimal")
-        if self._question_running:
-            raise RuntimeError("Questions run one at a time against the daily cap")
-        self._question_running = True
-        self.over_cap_allowance = max(ZERO, worst_case - reservation)
+        with self._lock:
+            if len(self._holds) >= self.max_questions_at_once:
+                if self.max_questions_at_once == 1:
+                    raise RuntimeError("Questions run one at a time against the daily cap")
+                raise RuntimeError(f"At most {self.max_questions_at_once} questions run at once against the daily cap")
+            # Keyed by the question's tag (main.py sets it first); a question
+            # without one gets a key of its own.
+            tag = current_question.get()
+            key: Any = _tag_key(tag) if tag is not None and _tag_key(tag) not in self._holds else object()
+            if whole and self.max_questions_at_once > 1:
+                hold = QuestionHold(reservation=worst_case, allowance=ZERO, worst_case=worst_case)
+            else:
+                hold = QuestionHold(
+                    reservation=reservation,
+                    allowance=max(ZERO, worst_case - reservation),
+                    worst_case=max(worst_case, reservation),
+                )
+            self._holds[key] = hold
         try:
-            yield self.over_cap_allowance
+            yield hold.allowance
         finally:
-            self.over_cap_allowance = ZERO
-            self._question_running = False
+            with self._lock:
+                self._holds.pop(key, None)
 
     # ------------------------------------------------------------ calls
 
@@ -991,6 +1111,10 @@ class SpendMeter:
         for a call that fits within the cap. A call to a rested model is
         refused first (ModelRested), whatever room the cap has.
         """
+        with self._lock:
+            return self._ensure_affordable(amount, model, purpose)
+
+    def _ensure_affordable(self, amount: Decimal, model: str, purpose: str) -> Decimal:
         self.refresh_day()
         rest = self.rest_state(model)
         if rest is not None:
@@ -1005,11 +1129,26 @@ class SpendMeter:
                 f"failed calls have booked US${money_display(self.failed_today)} of today's "
                 f"US${money_display(self.cap)} cap. It is rested {until}."
             )
-        if self.can_afford(amount):
-            return ZERO
-        allowance = self.over_cap_allowance
-        if allowance > ZERO and self.counted_today + self.in_flight + amount <= self.cap + allowance:
-            return allowance
+        if self.max_questions_at_once <= 1:
+            # One question at a time: the check as it always was.
+            if self.can_afford(amount):
+                return ZERO
+            allowance = self.over_cap_allowance
+            if allowance > ZERO and self.counted_today + self.in_flight + amount <= self.cap + allowance:
+                return allowance
+        else:
+            # Several at once: the other running questions count at their
+            # worst case, and a call first draws on its own question's hold.
+            key = self._hold_key_for_call()
+            own = self._holds.get(key)
+            others = sum((h.blocks for k, h in self._holds.items() if k != key), ZERO)
+            need = max(amount, own.outstanding) if own is not None else amount
+            total = self.counted_today + self.in_flight + others + need
+            if total <= self.cap:
+                return ZERO
+            allowance = own.allowance if own is not None else ZERO
+            if allowance > ZERO and total <= self.cap + allowance:
+                return allowance
         self._record_refusal(amount, model, purpose)
         past = (
             f" This question may go up to US${money_display(allowance)} past the cap, "
@@ -1023,17 +1162,23 @@ class SpendMeter:
         )
 
     def reserve_call(self, amount: Decimal, model: str, purpose: str) -> Reservation:
-        allowance = self.ensure_affordable(amount, model, purpose)
-        self.in_flight += amount
-        key = rest_key(model)
-        self._calls_in_flight[key] = self._calls_in_flight.get(key, 0) + 1
-        return Reservation(
-            amount=amount,
-            model=model,
-            purpose=purpose,
-            tag=current_question.get(),
-            over_cap_allowance=allowance,
-        )
+        with self._lock:
+            allowance = self._ensure_affordable(amount, model, purpose)
+            self.in_flight += amount
+            key = rest_key(model)
+            self._calls_in_flight[key] = self._calls_in_flight.get(key, 0) + 1
+            hold_key = self._hold_key_for_call()
+            hold = self._holds.get(hold_key)
+            if hold is not None:
+                hold.in_flight += amount
+            return Reservation(
+                amount=amount,
+                model=model,
+                purpose=purpose,
+                tag=current_question.get(),
+                over_cap_allowance=allowance,
+                hold_key=hold_key if hold is not None else None,
+            )
 
     def settle(self, reservation: Reservation, usage: CallUsage) -> Decimal | None:
         cost, source = cost_of_call(reservation.model, usage)
@@ -1058,8 +1203,24 @@ class SpendMeter:
         outcome: str,
         usage: CallUsage,
     ) -> None:
+        with self._lock:
+            self._finish_locked(reservation, cost, source, outcome=outcome, usage=usage)
+
+    def _finish_locked(
+        self,
+        reservation: Reservation,
+        cost: Decimal | None,
+        source: str,
+        *,
+        outcome: str,
+        usage: CallUsage,
+    ) -> None:
         self.in_flight -= reservation.amount
         cap_basis = cost if cost is not None else reservation.amount
+        hold = self._holds.get(reservation.hold_key) if reservation.hold_key is not None else None
+        if hold is not None:
+            hold.in_flight -= reservation.amount
+            hold.booked += cap_basis
         self.spent_this_run += cap_basis
         tag = reservation.tag
         question_id = tag.question_id if tag else None

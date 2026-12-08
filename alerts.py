@@ -73,17 +73,32 @@ KINDS: dict[str, tuple[str, str]] = {
     "left_closing_soon": ("error", "Question left for the next run closes soon"),
     "retry_used": ("warning", "Forecast needed a retry"),
     "fallback_forecaster": ("warning", "Fallback forecaster used"),
-    # Raised for the run, never for a question: with the question's number it
-    # would say what was forecast on an open question, in a public file.
+    # No longer raised: since L3 no last-resort forecast is ever sent. Kept so
+    # that alert files written before it still read.
     "weak_forecast": ("error", "A last-resort forecast was sent on one question"),
     "degraded": ("warning", "Question forecast on the cheaper path"),
     "comment_missing": ("error", "Forecast stands without its comment"),
+    # L6: the credit left covers under 14 days at the last 7 days' spending.
+    "credit_runway": ("error", "OpenRouter credit runs short"),
+    # L4: one model answered empty three times in a row (metered_llm.py).
+    "empty_answers": ("error", "A model answered empty three times in a row"),
+    # L4: research or a parse failed and the second lab did it instead.
+    "second_lab": ("warning", "Second lab stood in"),
+    # A key-like string, or a secret's value, was taken out of a comment
+    # before it was posted (comments.py, L5).
+    "key_in_comment": ("error", "Key-like string removed from a comment"),
     "comment_reposted": ("warning", "Missing comment posted again"),
     "forecast_mismatch": ("error", "Metaculus holds a different forecast from the one sent"),
     "read_back_unavailable": ("warning", "Read-back could not be done"),
     "spend_line_unreadable": ("error", "Unreadable line in the spend record"),
     "model_rested": ("error", "A model that keeps failing is rested"),
     "setting_ignored": ("warning", "A setting could not be used"),
+    # The watchdog on forecasts accepted (watchdog.py): an open question with
+    # no forecast from us an hour after it opened.
+    "forecast_overdue": ("error", "Question open an hour with no forecast from us"),
+    # GLASS_EARTH_MAX_FAILED_RUNS: a question that failed in that many runs
+    # is not tried again.
+    "question_given_up": ("error", "Question given up after failing in several runs"),
 }
 
 # Kinds raised at most once per UTC day for the same detail. A season with no
@@ -92,7 +107,11 @@ KINDS: dict[str, tuple[str, str]] = {
 # day (measured on 7 December 2026: each of the first two runs after P1 went
 # live pushed a commit for that one line). Every other kind is recorded each
 # time it happens, as before.
-ONCE_A_DAY: frozenset[str] = frozenset({"season_empty"})
+# An overdue question (the watchdog) is said once a day per question too: a
+# question the cap skips stays overdue in every run until it is forecast.
+ONCE_A_DAY: frozenset[str] = frozenset(
+    {"season_empty", "forecast_overdue", "question_given_up", "credit_runway"}
+)
 
 _SAFE_DETAIL = re.compile(r"[^A-Za-z0-9 .,:;()$%/_=+\-']")
 
@@ -184,6 +203,9 @@ class AlertBook:
         # written and not listed again, only counted on the "Alerts:" line.
         self.raised_earlier_today: list[Alert] = []
         self._seen_today: set[tuple[str, int | None, str | None]] | None = None
+        # Lines on file by (kind, question id), read once, for times_recorded.
+        self._all_counts: dict[tuple[str, Any], int] | None = None
+        self._failures: list[tuple[Any, datetime | None, str]] | None = None
 
     # ------------------------------------------------------------ reading
 
@@ -270,6 +292,52 @@ class AlertBook:
         except OSError as error:
             logger.error(f"Could not record an alert in {self.path}: {type(error).__name__}")
         return alert
+
+    def times_recorded(self, kind: str, question_id: int) -> int:
+        """How many lines of this kind the file holds for the question, on any day."""
+        if self._all_counts is None:
+            counts: dict[tuple[str, Any], int] = {}
+            try:
+                lines = read_json_lines(self.path)
+            except (OSError, UnicodeDecodeError):  # an unreadable file must never stop a run
+                lines = []
+            for line in lines:
+                key = (line.get("kind"), line.get("question_id"))
+                counts[key] = counts.get(key, 0) + 1
+            self._all_counts = counts
+        return self._all_counts.get((kind, question_id), 0)
+
+    def failures_counted(self, question_id: int, *, since: datetime, ignore: frozenset[str]) -> int:
+        """
+        The question's question_failed lines recorded at or after since,
+        leaving out those whose detail (the error's type names) names one of
+        ignore, and those with no time that can be read. Read once a run.
+        """
+        if self._failures is None:
+            failures: list[tuple[Any, datetime | None, str]] = []
+            try:
+                lines = read_json_lines(self.path)
+            except (OSError, UnicodeDecodeError):  # an unreadable file must never stop a run
+                lines = []
+            for line in lines:
+                if line.get("kind") != "question_failed":
+                    continue
+                try:
+                    when: datetime | None = datetime.strptime(
+                        str(line.get("recorded_at_utc")), "%Y-%m-%dT%H:%M:%SZ"
+                    ).replace(tzinfo=timezone.utc)
+                except ValueError:
+                    when = None
+                failures.append((line.get("question_id"), when, str(line.get("detail") or "")))
+            self._failures = failures
+        count = 0
+        for failed_id, when, detail in self._failures:
+            if failed_id != question_id or when is None or when < since:
+                continue
+            if ignore & set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", detail)):
+                continue
+            count += 1
+        return count
 
     def _say(self, text: str) -> None:
         if self._out is not None:

@@ -8,7 +8,8 @@ question is forecast at all.
   still has room for a Fable question at its worst case plus one more default
   question's reservation after it.
 - A low-value question is skipped rather than start in the reserve that is
-  kept for high-value questions.
+  kept for high-value questions. While GLASS_EARTH_MINIBENCH_FULL_VALUE is
+  true (season.py), a MiniBench question counts as high value (H1).
 - A question is skipped when what it needs to start does not fit in what is
   left of the cap. For Opus that is its reservation, from the measured cost
   of a real question (QUESTION_RESERVATION_USD in spend.py); for Fable, its
@@ -34,7 +35,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Literal
 
-from season import Season, season_from_env
+from season import MINIBENCH_FULL_VALUE_ENV, Season, season_from_env
 from spend import MODEL_PRICES, ZERO, is_web_search_model, money_display, price_key
 
 DEFAULT_FORECASTER = "openrouter/anthropic/claude-opus-5.5"
@@ -176,12 +177,40 @@ HIGH_VALUE_THRESHOLD_USD = Decimal(100)
 def prize_value_usd(
     tournament_slugs: list[str], question_weight: float | None, season: Season | None = None
 ) -> Decimal:
-    """The prize money a question carries, before anyone's share of it."""
-    base = (season if season is not None else season_from_env()).prize_for(tournament_slugs)
-    if question_weight is None:
-        return base
-    # The weight comes from Metaculus as a float; its text form is exact enough.
-    return base * Decimal(repr(float(question_weight)))
+    """
+    The prize money a question carries, before anyone's share of it. A
+    MiniBench question counts as high value, whatever its weight, while
+    GLASS_EARTH_MINIBENCH_FULL_VALUE is true (H1).
+    """
+    season = season if season is not None else season_from_env()
+    slugs = list(tournament_slugs)
+    value = _prize_before_the_lift(slugs, question_weight, season)
+    if season.minibench_full_value and season.is_minibench(slugs):
+        return max(value, HIGH_VALUE_THRESHOLD_USD)
+    return value
+
+
+def _prize_before_the_lift(slugs: list[str], question_weight: float | None, season: Season) -> Decimal:
+    value = season.prize_for(slugs)
+    if question_weight is not None:
+        # The weight comes from Metaculus as a float; its text form is exact enough.
+        value = value * Decimal(repr(float(question_weight)))
+    return value
+
+
+def lifted_to_full_value(
+    tournament_slugs: list[str], question_weight: float | None, season: Season | None = None
+) -> bool:
+    """
+    Whether the question is high value only because MiniBench counts at
+    full value (H1). The lift is there so that no such question is skipped
+    while the cap has room: it keeps Opus, never Fable.
+    """
+    season = season if season is not None else season_from_env()
+    slugs = list(tournament_slugs)
+    if not (season.minibench_full_value and season.is_minibench(slugs)):
+        return False
+    return not is_high_value(_prize_before_the_lift(slugs, question_weight, season))
 
 
 def is_high_value(value_usd: Decimal) -> bool:
@@ -208,6 +237,7 @@ def choose_route(
     cap_usd: Decimal,
     reserve_usd: Decimal,
     use_high_value_model: bool,
+    full_value_minibench: bool = False,
 ) -> Route:
     """
     Pick the model for one question from what is left of today's cap.
@@ -215,7 +245,8 @@ def choose_route(
     needs left of the cap to start with Opus and with Fable: main.py passes
     Opus's reservation (from measured cost) and Fable's calculated worst
     case. With use_high_value_model off, high-value questions go to Opus,
-    and high_value_question_usd may be None.
+    and high_value_question_usd may be None. A MiniBench question lifted to
+    full value (full_value_minibench, H1) is high value but keeps Opus.
     """
     amounts = [value_usd, default_question_usd, spent_today_usd, cap_usd, reserve_usd]
     if high_value_question_usd is not None:
@@ -227,13 +258,17 @@ def choose_route(
         raise ValueError("Routing to Fable needs Fable's worst case for the question")
     left = cap_usd - spent_today_usd
     high = is_high_value(value_usd)
-    value_text = f"prize value US${money_display(value_usd)} per question"
+    value_text = (
+        f"MiniBench at full value ({MINIBENCH_FULL_VALUE_ENV})"
+        if full_value_minibench
+        else f"prize value US${money_display(value_usd)} per question"
+    )
     needs_text = (
         f"daily cap: US${money_display(left)} left; a question needs "
         f"US${money_display(default_question_usd)} to start"
     )
     if high:
-        if use_high_value_model:
+        if use_high_value_model and not full_value_minibench:
             assert high_value_question_usd is not None
             if high_value_question_usd + default_question_usd <= left:
                 return Route(
@@ -244,6 +279,8 @@ def choose_route(
                     f"high value ({value_text}); the cap has room for Fable",
                 )
             fallback = f"high value ({value_text}), but the cap has no room for Fable, so Opus"
+        elif full_value_minibench:
+            fallback = f"high value ({value_text}), with Opus"
         else:
             fallback = f"high value ({value_text}); Fable is off ({HIGH_VALUE_MODEL_ENV}), so Opus"
         if default_question_usd <= left:

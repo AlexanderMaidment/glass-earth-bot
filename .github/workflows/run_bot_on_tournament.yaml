@@ -118,6 +118,7 @@ jobs:
           # a change here, checked with the "Day-1 listing test" workflow.
           GLASS_EARTH_SEASON_TOURNAMENT: ${{ vars.GLASS_EARTH_SEASON_TOURNAMENT }}
           GLASS_EARTH_MINIBENCH_TOURNAMENT: ${{ vars.GLASS_EARTH_MINIBENCH_TOURNAMENT }}
+          GLASS_EARTH_MINIBENCH_FULL_VALUE: ${{ vars.GLASS_EARTH_MINIBENCH_FULL_VALUE }}
           GLASS_EARTH_MARKET_PULSE_TOURNAMENT: ${{ vars.GLASS_EARTH_MARKET_PULSE_TOURNAMENT }}
           GLASS_EARTH_PRIZE_VALUES: ${{ vars.GLASS_EARTH_PRIZE_VALUES }}
           # Alerts (alerts.py): every skip, failed question and fallback is
@@ -136,11 +137,24 @@ jobs:
           # Minutes a run keeps starting questions (default 30); keep it well
           # under this step's timeout-minutes.
           GLASS_EARTH_RUN_BUDGET_MINUTES: ${{ vars.GLASS_EARTH_RUN_BUDGET_MINUTES }}
+          # Questions at once (1 to 8; unset: 1, one at a time). Above 1,
+          # each running question holds its worst case of the cap, soonest
+          # close first (run_budget.py, spend.py).
+          GLASS_EARTH_PARALLEL_QUESTIONS: ${{ vars.GLASS_EARTH_PARALLEL_QUESTIONS }}
+          # In how many runs a failing question is tried before it is given
+          # up with an alert (1 to 20; unset: no limit).
+          GLASS_EARTH_MAX_FAILED_RUNS: ${{ vars.GLASS_EARTH_MAX_FAILED_RUNS }}
           # Read-back (comments.py): read each forecast and comment back after
           # posting. Unset or false: off, until the comments answer has been
           # checked against the live site. A comment whose post fails is
           # tried again and kept sealed for the next run either way.
           GLASS_EARTH_READ_BACK: ${{ vars.GLASS_EARTH_READ_BACK }}
+          # L4: true sends research that fails to Claude Sonnet 5.5 and a
+          # parse that fails to Claude Haiku 5.5. Unset or false: off.
+          GLASS_EARTH_SECOND_LAB: ${{ vars.GLASS_EARTH_SECOND_LAB }}
+          # L4: true tries a dropped connection again after 5 and 20 seconds;
+          # each failed try is booked at its worst case. Unset or false: off.
+          GLASS_EARTH_CONNECTION_RETRY: ${{ vars.GLASS_EARTH_CONNECTION_RETRY }}
       - name: Commit the forecast ledger and spend record
         # Runs even if the bot step failed, so forecasts submitted and money
         # spent before the failure are still recorded, and so is the day a

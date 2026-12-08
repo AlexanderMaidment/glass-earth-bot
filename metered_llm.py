@@ -4,14 +4,30 @@ A GeneralLlm whose every call goes through the SpendMeter (see spend.py).
 Before each call it works out the most the call could cost and asks the meter
 for room under the daily cap; the meter refuses (SpendCapReached) if there is
 none. After the call it records the cost against the current question.
+
+Two guards on every call (L4):
+- With the bot's GLASS_EARTH_CONNECTION_RETRY on (off by default), a dropped
+  connection, with no answer and no status from the provider, is tried again
+  after 5 and then 20 seconds (CONNECTION_RETRY_WAITS) before the call counts
+  as failed. Each try is metered on its own, and a failed one is booked at its
+  worst case, so in an outage the retries reach the meter's failed-call share
+  (spend.py) sooner. A timeout is not tried again here: it has already waited
+  its full time.
+- An empty answer is logged and counted for its model (AnswerWatch). Three in
+  a row from one model (EMPTY_ANSWER_ALERT_AFTER) raise the bot's alert; an
+  answer with text starts the count again.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 from decimal import Decimal
-from typing import Any
+from typing import Any, Callable
 
+import httpx
+import openai
 from forecasting_tools import GeneralLlm
 
 from spend import (
@@ -21,6 +37,70 @@ from spend import (
     usage_from_response,
     worst_case_call_cost,
 )
+
+logger = logging.getLogger(__name__)
+
+# Waits, in seconds, before each new try after a dropped connection (L4).
+CONNECTION_RETRY_WAITS = (5.0, 20.0)
+# Empty answers in a row from one model that raise the alert (L4).
+EMPTY_ANSWER_ALERT_AFTER = 3
+# How a retry waits. Tests replace it with a fake clock.
+nap: Callable[[float], Any] = asyncio.sleep
+
+
+def _chain(error: BaseException) -> list[BaseException]:
+    """The error and what caused it, at most 10 deep."""
+    found: list[BaseException] = []
+    item: BaseException | None = error
+    while item is not None and len(found) < 10 and all(item is not seen for seen in found):
+        found.append(item)
+        item = item.__cause__ or item.__context__
+    return found
+
+
+def is_dropped_connection(error: BaseException) -> bool:
+    """
+    Whether a call failed because its connection dropped or never opened, so
+    no answer and no status came back (L4). A timeout is not one.
+    """
+    chain = _chain(error)
+    if any(isinstance(e, (TimeoutError, openai.APITimeoutError, httpx.TimeoutException)) for e in chain):
+        return False
+    return any(isinstance(e, (openai.APIConnectionError, httpx.TransportError, ConnectionError)) for e in chain)
+
+
+def is_empty_answer(response: Any) -> bool:
+    """Whether a model's reply holds no answer text."""
+    try:
+        message = response.choices[0].message
+        content = message.content
+    except (AttributeError, IndexError, TypeError):
+        return False
+    if content is None:
+        # The library answers from the reasoning text when there is no content.
+        reasoning = getattr(message, "reasoning_content", None)
+        return not (isinstance(reasoning, str) and reasoning.strip())
+    return isinstance(content, str) and not content.strip()
+
+
+class AnswerWatch:
+    """Empty answers, counted per model across a run (L4)."""
+
+    def __init__(self, on_streak: Callable[[str, str, int], None] | None = None) -> None:
+        self.on_streak = on_streak
+        self.in_a_row: dict[str, int] = {}
+        self.total = 0
+
+    def note(self, model: str, purpose: str, empty: bool) -> None:
+        if not empty:
+            self.in_a_row[model] = 0
+            return
+        self.total += 1
+        streak = self.in_a_row.get(model, 0) + 1
+        self.in_a_row[model] = streak
+        logger.warning(f"Empty answer from {model} ({purpose}): {streak} in a row, {self.total} in this run")
+        if streak == EMPTY_ANSWER_ALERT_AFTER and self.on_streak is not None:
+            self.on_streak(model, purpose, streak)
 
 
 def _prompt_text(prompt: Any) -> str:
@@ -42,6 +122,8 @@ class MeteredLlm(GeneralLlm):
         max_tokens: int,
         max_searches: int = 0,
         search_context_tokens: int = 0,
+        watch: AnswerWatch | None = None,
+        retry_waits: tuple[float, ...] = (),
         **kwargs: Any,
     ) -> None:
         if max_tokens <= 0:
@@ -53,6 +135,9 @@ class MeteredLlm(GeneralLlm):
         self.max_output_tokens = max_tokens
         self.max_searches = max_searches
         self.search_context_tokens = search_context_tokens
+        self.watch = watch
+        # Waits before each new try after a dropped connection; none: no new try.
+        self.retry_waits = tuple(retry_waits)
 
     def worst_case_for_prompt(self, prompt: Any) -> Decimal:
         prompt_tokens = estimate_tokens(_prompt_text(prompt)) + self.search_context_tokens
@@ -70,13 +155,25 @@ class MeteredLlm(GeneralLlm):
         return await super().invoke(prompt, system_prompt)
 
     async def _call_litellm(self, prompt: Any) -> Any:
-        reservation = self.meter.reserve_call(
-            self.worst_case_for_prompt(prompt), self.model, self.purpose
-        )
-        try:
-            response = await super()._call_litellm(prompt)
-        except BaseException as error:
-            self.meter.settle_failed(reservation, type(error).__name__)
-            raise
-        self.meter.settle(reservation, usage_from_response(response))
-        return response
+        waits = list(self.retry_waits)
+        while True:
+            reservation = self.meter.reserve_call(
+                self.worst_case_for_prompt(prompt), self.model, self.purpose
+            )
+            try:
+                response = await super()._call_litellm(prompt)
+            except BaseException as error:
+                self.meter.settle_failed(reservation, type(error).__name__)
+                if waits and isinstance(error, Exception) and is_dropped_connection(error):
+                    wait = waits.pop(0)
+                    logger.warning(
+                        f"{self.model} ({self.purpose}): the connection dropped ({type(error).__name__}); "
+                        f"trying again in {wait:.0f} s"
+                    )
+                    await nap(wait)
+                    continue
+                raise
+            self.meter.settle(reservation, usage_from_response(response))
+            if self.watch is not None:
+                self.watch.note(self.model, self.purpose, is_empty_answer(response))
+            return response

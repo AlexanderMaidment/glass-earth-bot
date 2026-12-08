@@ -15,6 +15,12 @@ commit it even though the run failed.
 
 If the check fails, the credit is Unknown: logged as Unknown, never treated
 as zero, and never a reason to fail the run.
+
+Runway (L6): when the credit left covers fewer than RUNWAY_ALERT_DAYS (14)
+days at the mean spending of the BURN_DAYS (7) whole UTC days before today,
+from the spend logs, the run says so in its log and on the summary page and
+raises the credit_runway alert (alerts.py), once a UTC day. An Unknown
+credit, or no spending on record in those days, raises nothing.
 """
 
 from __future__ import annotations
@@ -24,8 +30,8 @@ import logging
 import os
 import urllib.request
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from decimal import Decimal
+from datetime import date, datetime, timedelta, timezone
+from decimal import ROUND_DOWN, Decimal
 from pathlib import Path
 from typing import Any, Callable
 
@@ -39,6 +45,13 @@ FETCH_TIMEOUT_SECONDS = 20
 WARN_BELOW_USD = Decimal("5.00")
 WARNINGS_PATH = Path("forecasts/credit_warnings.jsonl")
 WARNINGS_VERSION = 1
+# L6: alert when the credit left covers fewer days than this at the mean
+# daily spending of the BURN_DAYS whole UTC days before today.
+RUNWAY_ALERT_DAYS = 14
+BURN_DAYS = 7
+# The credit_runway alert's detail: the same words in every run of a day, so
+# that the alert is recorded once a day (alerts.ONCE_A_DAY).
+RUNWAY_DETAIL = f"credit covers under {RUNWAY_ALERT_DAYS} days at the last {BURN_DAYS} days' spending"
 
 KeyInfoFetch = Callable[[str], dict[str, Any]]
 
@@ -228,3 +241,60 @@ def end_of_run_failure(
         f"{credit.warning()} Forecasting finished normally. This run ends with a failure on "
         "purpose, at most once per UTC day, so that GitHub emails you."
     )
+
+
+def daily_burn(paths: list[Path], today: str) -> Decimal | None:
+    """
+    The mean spending per UTC day over the BURN_DAYS whole days before today
+    (YYYY-MM-DD): what the spend logs' lines of those days booked against the
+    cap (cap_basis_usd), over BURN_DAYS, so a day with no line counts as zero.
+    None when no line falls in those days. A line or a file that cannot be
+    read is skipped.
+    """
+    last = date.fromisoformat(today)
+    first = last - timedelta(days=BURN_DAYS)
+    total = Decimal("0")
+    seen = False
+    for path in paths:
+        try:
+            if not path.exists():
+                continue
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+                day = date.fromisoformat(record["utc_day"])
+                if first <= day < last:
+                    total += to_decimal(record.get("cap_basis_usd", "0"))
+                    seen = True
+            except (json.JSONDecodeError, KeyError, ValueError, TypeError, AttributeError, ArithmeticError):
+                continue
+    return total / BURN_DAYS if seen else None
+
+
+def runway_warning(credit: Credit, burn: Decimal | None) -> str | None:
+    """
+    The runway warning (L6), or None: the credit or the spending is Unknown,
+    nothing was spent, or the credit lasts RUNWAY_ALERT_DAYS or more.
+    """
+    if credit.remaining_usd is None or burn is None or burn <= 0:
+        return None
+    days = max(credit.remaining_usd, Decimal("0")) / burn
+    if days >= RUNWAY_ALERT_DAYS:
+        return None
+    return (
+        f"OpenRouter credit runs short: US${money_display(credit.remaining_usd)} left on the bot's key "
+        f"covers {days.quantize(Decimal('0.1'), rounding=ROUND_DOWN)} days at the last {BURN_DAYS} days' "
+        f"spending of US${money_display(burn)} a day, "
+        f"under {RUNWAY_ALERT_DAYS} days. Top up the key before it runs out."
+    )
+
+
+def say_runway(message: str, *, step_summary: str | None, out: Callable[[str], None] = print) -> None:
+    """Say the runway warning in the run log and on the summary page (the alert tells GitHub)."""
+    out(message)
+    _add_to_summary(step_summary, f"**OpenRouter credit runs short.** {message}")

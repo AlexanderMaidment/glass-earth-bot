@@ -3,8 +3,10 @@ name: Day-1 listing test
 # Run by hand on the first day of a new season, after setting the season
 # variables (season.py). It lists each tournament the bot would forecast with
 # those settings and fails unless the season tournament has open questions
-# that each carry a prize value. It calls no model, posts nothing and spends
-# nothing: one read-only listing per tournament, with the bot's own token.
+# that each carry a prize value, the newest opened in the last 7 days (an
+# older one means a past season's tournament). It calls no model, posts
+# nothing and spends nothing: one read-only listing per tournament, with the
+# bot's own token. The whole day-1 checklist is in SEASON_DAY1.md.
 on:
   workflow_dispatch:
 

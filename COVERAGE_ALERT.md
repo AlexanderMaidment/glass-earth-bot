@@ -36,7 +36,7 @@ could be a forecasting run). Its tests are `tests/coverage_alert_checks.py`, whi
 uv run --locked python -m unittest discover -s tests -p coverage_alert_checks.py
 ```
 
-18 checks (m, 25 Nov). The default suite (`discover -s tests`) still runs 265, the same as `main` (m).
+33 checks (m, 8 Dec). The default suite (`discover -s tests`) runs 571 tests without them (m, 8 Dec).
 
 ## Steps to switch it on, and the words each needs
 
