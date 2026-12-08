@@ -28,6 +28,14 @@ GitHub Actions error line and a line on the run's summary page, and the run
 ends with a failing exit code, so GitHub emails the owner. A check that could
 not read Metaculus fails the same way, so a broken alert is seen too.
 
+Watch mode (--watch): the watchdog on forecasts accepted (watchdog.py). It
+reads only the open questions, and names each one that opened 60 minutes or
+more ago (WATCHDOG_MINUTES) with no forecast from us, with the same failing
+exit code. It is for a scheduler that runs it every 20 minutes or so, from
+GitHub or from outside it, so that a missing forecast is seen while the
+question is still open, even when no forecast run starts at all. One GET per
+tournament (more only past 100 open posts).
+
 It reads Metaculus with GETs only, with the bot's METACULUS_TOKEN, one at a
 time, PAUSE_SECONDS apart, never retried: the first 429, refusal, error or
 page that is not JSON stops it. It never forecasts, posts, comments or spends,
@@ -38,6 +46,7 @@ link only, never by their title or text.
 
 from __future__ import annotations
 
+import argparse
 import os
 import sys
 import time
@@ -55,6 +64,7 @@ from forecasting_tools import MetaculusClient  # noqa: E402
 
 from ledger import LEDGER_PATH, ForecastLedger  # noqa: E402
 from season import MARKET_PULSE_ENV, market_pulse_on, season_from_env  # noqa: E402,F401
+from watchdog import WATCHDOG_MINUTES, WatchedQuestion, overdue  # noqa: E402
 
 API_BASE = "https://www.metaculus.com/api"
 PAUSE_SECONDS = 4.0
@@ -242,6 +252,26 @@ def find_gaps(
     return gaps, checked
 
 
+def watched_questions(open_posts: list[dict[str, Any]], ours: set[int]) -> list[WatchedQuestion]:
+    """The open questions of these posts as the watchdog sees them (watchdog.py)."""
+    found: list[WatchedQuestion] = []
+    for post in open_posts:
+        for q in questions_in_post(post):
+            if q.get("status") != "open" or not isinstance(q.get("id"), int):
+                continue
+            post_id = post.get("id") if isinstance(post.get("id"), int) else None
+            found.append(
+                WatchedQuestion(
+                    question_id=q["id"],
+                    post_id=post_id,
+                    url=f"https://www.metaculus.com/questions/{post_id}/" if post_id else None,
+                    opened=parse_time(q.get("open_time")),
+                    ours=forecast_on_metaculus(q) or q["id"] in ours,
+                )
+            )
+    return found
+
+
 def _workflow_text(text: str) -> str:
     # GitHub's escaping for the message of a workflow command (as in credit.py).
     return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
@@ -265,8 +295,12 @@ def run(
     pause: Callable[[float], None] = time.sleep,
     ledger_path: Path = LEDGER_PATH,
     step_summary: str | None = None,
+    watch_minutes: int | None = None,
 ) -> int:
-    """One check. Returns the exit code: 0 with no gap, 1 with a gap or when the check failed."""
+    """
+    One check. Returns the exit code: 0 with no gap, 1 with a gap or when the
+    check failed. With watch_minutes, the watchdog only (open questions).
+    """
     environ = os.environ if environ is None else environ
     now = now if now is not None else datetime.now(timezone.utc)
     token = (environ.get("METACULUS_TOKEN") or "").strip()
@@ -284,6 +318,8 @@ def run(
         return 1
     ours = ForecastLedger(Path(ledger_path)).question_ids()
     reader = MetaculusReader(token, get=get, pause=pause)
+    if watch_minutes is not None:
+        return _watch(reader, targets, ours, now, watch_minutes, step_summary)
     gaps: list[Gap] = []
     checked: dict[str, int] = {}
     try:
@@ -324,8 +360,57 @@ def run(
     return 1
 
 
-def main() -> int:
-    return run(step_summary=os.getenv("GITHUB_STEP_SUMMARY"))
+def _watch(
+    reader: MetaculusReader,
+    targets: list[tuple[str, int | str]],
+    ours: set[int],
+    now: datetime,
+    minutes: int,
+    step_summary: str | None,
+) -> int:
+    """The watchdog on forecasts accepted, on the open questions only. Exit code as run()."""
+    late: list[tuple[str, Any]] = []
+    checked: dict[str, int] = {}
+    try:
+        for name, tournament in targets:
+            watched = watched_questions(reader.posts(tournament, ["open"]), ours)
+            checked[f"{name} ({tournament})"] = len(watched)
+            late += [(name, item) for item in overdue(watched, now, minutes)]
+    except CheckStopped as stop:
+        message = f"Could not read Metaculus: {stop}. Nothing was checked; nothing is retried."
+        print(f"::error title=Watchdog failed::{_workflow_text(message)}")
+        _summary(step_summary, [f"**Watchdog failed.** {message}"])
+        return 1
+    where = ", ".join(f"{k}: {v} open" for k, v in checked.items())
+    if not late:
+        print(f"Watchdog OK at {utc_text(now)}. {where}. No open question has gone {minutes} minutes without our forecast.")
+        return 0
+    lines = [f"**Watchdog at {utc_text(now)}.** {where}.", ""]
+    for name, item in late:
+        q = item.question
+        line = (
+            f"{name}: question {q.question_id} ({q.url}) opened {utc_text(q.opened)} and has had no forecast "
+            f"from us for {item.minutes_open} minutes"
+        )
+        print(f"::error title=Forecast overdue::{_workflow_text(line)}")
+        lines.append(f"- {line}")
+    _summary(step_summary, lines)
+    print(f"Watchdog: {len(late)} open question(s) without our forecast {minutes} minutes or more after opening. {where}.")
+    return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="The coverage alert, or with --watch the watchdog.")
+    parser.add_argument(
+        "--watch",
+        action="store_true",
+        help=f"Check only open questions: alert on any open {WATCHDOG_MINUTES} minutes without our forecast.",
+    )
+    args = parser.parse_args(argv)
+    return run(
+        step_summary=os.getenv("GITHUB_STEP_SUMMARY"),
+        watch_minutes=WATCHDOG_MINUTES if args.watch else None,
+    )
 
 
 if __name__ == "__main__":

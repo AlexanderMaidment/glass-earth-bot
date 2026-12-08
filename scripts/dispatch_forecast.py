@@ -36,6 +36,25 @@ Setup notes (for the owner; none of this has been done):
   could not be reached (a 401, 403, 404 or 429 is said by number and never
   retried); 2 the settings cannot be used.
 
+Where it can run (setup notes, 8 Dec 2026; nothing here is done):
+- The Cloudflare Worker in the repository glass-earth-dispatch-worker is this
+  trigger's deployed form: in shadow since 25 Nov 2026 (cron 19,39,59 UTC,
+  SHADOW_MODE "true": it logs would_dispatch and starts nothing). Going live
+  is its SHADOW_MODE set to "false" and a deploy, a Cloudflare step that
+  needs the owner's yes. Its README says the token reached Workers Logs on
+  two fires on 25 Nov; rotate it first if that was not done.
+- This script is the same trigger for any other scheduler with Python 3.11.
+
+The watchdog (watchdog.py) is the other half: it looks at forecasts accepted,
+not at runs started. The bot raises forecast_overdue in every publishing run;
+python scripts/coverage_alert.py --watch does the same check from any
+scheduler with the repository's packages and METACULUS_TOKEN.
+
+Two triggers at once give one run: a trigger that sees a run created inside
+its window starts nothing, and two runs that both get through queue one
+behind the other in the workflow's concurrency group, where the second skips
+what the first forecast (tests/test_dispatch_forecast.py).
+
 It prints one content-free line per step: no token, no question, no answer
 body.
 """

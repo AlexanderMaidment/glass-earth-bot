@@ -57,6 +57,7 @@ from forecasting_tools.data_models.markdown_tree import MarkdownTree
 # the offline tests can replace it and never reach the network.
 import credit
 from alerts import AlertBook, alerts_enabled_from_env
+from watchdog import WatchedQuestion, overdue
 from guardrails import (
     BINARY_MAX,
     BINARY_MIN,
@@ -503,6 +504,11 @@ def _question_ids_submitted_for(question: MetaculusQuestion) -> list[int]:
     return [part.id_of_question for part in parts if part.id_of_question is not None]
 
 
+def _utc_now() -> datetime:
+    """The bot's clock unless one is given (a test replaces this)."""
+    return datetime.now(timezone.utc)
+
+
 class GlassEarthBot(ForecastBot):
     """
     Glass Earth v0, built on FallTemplateBot2026, the Metaculus template bot for
@@ -622,8 +628,12 @@ class GlassEarthBot(ForecastBot):
         fallback_forecaster: str | None = FALLBACK_FROM_ENV,
         degrade_before_skip: bool | None = None,
         read_back: bool | None = None,
+        clock: Callable[[], datetime] | None = None,
         **kwargs: Any,
     ) -> None:
+        # The time now, in UTC. Tests give a fake clock; the watchdog on
+        # forecasts accepted (watchdog.py) reads it.
+        self.clock: Callable[[], datetime] = clock if clock is not None else _utc_now
         # Comments whose post failed (comments.py): tried again at the end of
         # the run, then kept sealed for the next one. Read-back of what was
         # published is off unless given or set in the environment.
@@ -1130,6 +1140,53 @@ class GlassEarthBot(ForecastBot):
             detail=detail,
         )
 
+    def _watch_forecasts(self, questions: Sequence[MetaculusQuestion], sent: set[int]) -> None:
+        """
+        The watchdog on forecasts accepted (watchdog.py): each open question
+        of this listing that opened an hour or more ago and has no forecast
+        from us (on Metaculus, in the ledger, or sent in this run) raises
+        forecast_overdue, an error, once a day per question. It is for the
+        misses nothing else names: a question that already has an error
+        alert in this run (skipped by the cap, failed, closing soon) gets no
+        second one. It reads only what the run already holds: no request,
+        no spending.
+        """
+        named = {
+            alert.question_id
+            for alert in self.alerts.alerts
+            if alert.level == "error" and alert.question_id is not None
+        }
+        try:
+            in_ledger = self.ledger.question_ids()
+        except Exception as error:  # the watchdog must never stop a run
+            logger.warning(f"Watchdog: the ledger could not be read ({type(error).__name__})")
+            in_ledger = set()
+        watched: list[WatchedQuestion] = []
+        by_id: dict[int, MetaculusQuestion] = {}
+        for question in questions:
+            if question.state is not None and question.state != QuestionState.OPEN:
+                continue
+            question_id = question.id_of_question
+            if not isinstance(question_id, int) or question_id in named:
+                continue
+            opened = question.open_time
+            if opened is not None and opened.tzinfo is None:
+                opened = opened.replace(tzinfo=timezone.utc)
+            by_id[question_id] = question
+            watched.append(
+                WatchedQuestion(
+                    question_id=question_id,
+                    post_id=question.id_of_post,
+                    url=question.page_url,
+                    opened=opened,
+                    ours=bool(question.already_forecasted)
+                    or question_id in in_ledger
+                    or question_id in sent,
+                )
+            )
+        for late in overdue(watched, self.clock()):
+            self._alert("forecast_overdue", by_id[late.question.question_id], late.detail())
+
     def _cost_text(self, question: MetaculusQuestion) -> str:
         cost = self.meter.question_cost(question.id_of_question)
         if cost.unknown_calls:
@@ -1442,6 +1499,8 @@ class GlassEarthBot(ForecastBot):
             for question, reason in skips:
                 note(self._outcome_line(question, skipped(reason)))
             posted = failures = left_for_next_run = 0
+            # Questions this run sent a forecast for (the watchdog's "ours").
+            sent: set[int] = set()
             started = datetime.now(timezone.utc)
             for question, reason in soonest_to_close_first(selected):
                 if self.run_budget is not None and self.run_budget.used_up():
@@ -1534,6 +1593,8 @@ class GlassEarthBot(ForecastBot):
                             await self._run_individual_question_with_error_propagation(question)
                         )
                     posted += 1
+                    if isinstance(question.id_of_question, int):
+                        sent.add(question.id_of_question)
                     note(self._outcome_line(question, done(publishing), self._cost_text(question)))
                 except Exception as e:
                     failures += 1
@@ -1553,6 +1614,8 @@ class GlassEarthBot(ForecastBot):
             # A comment whose post failed gets one more try, then waits for
             # the next run (comments.py).
             self._retry_failed_comments()
+            if publishing:
+                self._watch_forecasts(questions, sent)
             # A model that keeps failing is rested once failed calls have
             # booked their share of the day's cap (spend.py,
             # FAILED_CALL_SHARE). Said once a run for each such model. The

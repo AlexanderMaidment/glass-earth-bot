@@ -105,7 +105,13 @@ class RunBudgetInARunTests(OfflineTestCase):
             if checks_inside_budget is not None
             else contextlib.nullcontext()
         )
-        with patch, contextlib.redirect_stdout(io.StringIO()) as console:
+        # The bot's clock: 30 minutes after the SYNTHETIC questions opened
+        # (2026-10-07 20:00 UTC), so the watchdog (watchdog.py, 60 minutes)
+        # has nothing to say about questions left for the next run.
+        thirty_minutes_in = mock.patch.object(
+            main, "_utc_now", return_value=datetime(2026, 10, 7, 20, 30, tzinfo=timezone.utc)
+        )
+        with patch, thirty_minutes_in, contextlib.redirect_stdout(io.StringIO()) as console:
             try:
                 main.run([])
                 stop = None

@@ -296,9 +296,12 @@ class OnceADayTests(OfflineTestCase):
     def lines(self):
         return self.read_jsonl(self.PATH)
 
-    def test_the_empty_season_warning_is_the_only_once_a_day_kind(self):
-        self.assertEqual(ONCE_A_DAY, frozenset({"season_empty"}))
+    def test_the_empty_season_warning_and_the_overdue_question_are_the_only_once_a_day_kinds(self):
+        # forecast_overdue (watchdog.py) stays true in every run until the
+        # question is forecast, so it is said once a day per question.
+        self.assertEqual(ONCE_A_DAY, frozenset({"season_empty", "forecast_overdue"}))
         self.assertEqual(KINDS["season_empty"][0], "warning")
+        self.assertEqual(KINDS["forecast_overdue"][0], "error")
 
     def test_one_line_a_day_for_each_tournament(self):
         morning = datetime(2027, 3, 1, 0, 5, tzinfo=timezone.utc)

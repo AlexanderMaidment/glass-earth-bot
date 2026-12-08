@@ -84,6 +84,9 @@ KINDS: dict[str, tuple[str, str]] = {
     "spend_line_unreadable": ("error", "Unreadable line in the spend record"),
     "model_rested": ("error", "A model that keeps failing is rested"),
     "setting_ignored": ("warning", "A setting could not be used"),
+    # The watchdog on forecasts accepted (watchdog.py): an open question with
+    # no forecast from us an hour after it opened.
+    "forecast_overdue": ("error", "Question open an hour with no forecast from us"),
 }
 
 # Kinds raised at most once per UTC day for the same detail. A season with no
@@ -92,7 +95,9 @@ KINDS: dict[str, tuple[str, str]] = {
 # day (measured on 7 December 2026: each of the first two runs after P1 went
 # live pushed a commit for that one line). Every other kind is recorded each
 # time it happens, as before.
-ONCE_A_DAY: frozenset[str] = frozenset({"season_empty"})
+# An overdue question (the watchdog) is said once a day per question too: a
+# question the cap skips stays overdue in every run until it is forecast.
+ONCE_A_DAY: frozenset[str] = frozenset({"season_empty", "forecast_overdue"})
 
 _SAFE_DETAIL = re.compile(r"[^A-Za-z0-9 .,:;()$%/_=+\-']")
 
