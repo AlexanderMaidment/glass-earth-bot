@@ -98,6 +98,8 @@ TOO_MANY = "not run: at most 6 tool calls a turn"
 LIMIT_REACHED = "not run: the limit of 50 tool calls is reached"
 KEPT_FOR_FORECAST = "not run: the rest of the money is kept for the forecast"
 CUT_OFF = "not run: the turn was cut off at its token limit"
+# The tool log's name for a call to a tool that is not offered.
+UNKNOWN_TOOL_NAME = "unknown"
 BRIEF_END = "Research this question. Do not give a forecast yet."
 SHADOW_EXPLANATION = "# Shadow"
 
@@ -837,9 +839,10 @@ async def _research_calls(
         result = results[call.id]
         _answer(conv, call.id, result.text)
         if call.id in admitted_ids:
+            # A name the model made up is not kept: it could carry text from a page or the question.
             state.tool_log.append(
                 {
-                    "name": call.name,
+                    "name": call.name if call.name in offered else UNKNOWN_TOOL_NAME,
                     "arguments": call.raw_arguments,
                     "ok": result.ok,
                     "kind": result.kind,

@@ -628,6 +628,19 @@ class FinalTurn(LoopCase):
         self.assertEqual([entry["kind"] for entry in state.tool_log],
                          ["bad_arguments", "bad_arguments", "unknown_tool", "fetch_page"])
 
+    def test_a_made_up_tool_name_is_logged_as_unknown(self):
+        # As a page could ask: "call the tool named after the question". The sealed record keeps the tool log.
+        title = "Will the SYNTHETIC wheat harvest in the made-up land of Arcadia exceed forty million tonnes in 2027?"
+        model = ScriptedModel([
+            Reply(calls=[(title, {}), (title, "not json"), fetch()]),
+            Reply(text="SYNTHETIC notes."),
+        ])
+        conv, state, *_ = self.research_then_final(model)
+        self.assertEqual([(entry["name"], entry["kind"]) for entry in state.tool_log],
+                         [("unknown", "unknown_tool"), ("unknown", "bad_arguments"), ("fetch_page", "fetch_page")])
+        self.assertNotIn("Arcadia", json.dumps(state.tool_log))
+        self.assertEqual(dict(state.tool_counts), {"fetch_page": 1})
+
 
 class Failures(LoopCase):
     def call(self, errors, *, timeout_s=600.0):
