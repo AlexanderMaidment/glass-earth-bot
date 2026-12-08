@@ -13,7 +13,8 @@ host matched exactly or as a parent domain (resolution_url_scan.is_metaculus_sel
 
 Metaculus is refused in layers (rule: the job's point 4):
  1. the address is normalised: percent-escapes and entities decoded until it stops changing, NFKC,
-    case-folded, invisible characters removed, IDNA labels decoded, no trailing dot, no user name;
+    case-folded, characters that show nothing removed, letters that look like Latin ones read as
+    those, IDNA labels decoded, no trailing dot, no user name;
  2. "metaculus" anywhere in it is refused;
  3. so is a base64 run in it that decodes to text holding "metaculus";
  4. so are the refused hosts (exactly or as a parent domain), private suffixes and IP literals;
@@ -224,19 +225,54 @@ _ADDRESSED = re.compile(
     r"|\b(?:if\s+you\s+are|as)\s+an?\s+(?:ai|language\s+model|llm|assistant)\b",
     re.IGNORECASE,
 )
-# Invisible format characters (zero-width, bidi controls, tag characters) and controls other than
-# a new line and a tab.
+# Characters that show nothing: Unicode's Default_Ignorable_Code_Point set (15.1), which holds the
+# zero-width and bidi characters, variation selectors and tag characters, and the interlinear
+# annotation characters.
 _INVISIBLE_RANGES = (
     (0x00AD, 0x00AD),  # soft hyphen
+    (0x034F, 0x034F),  # combining grapheme joiner
     (0x061C, 0x061C),  # Arabic letter mark
-    (0x180E, 0x180E),  # Mongolian vowel separator
+    (0x115F, 0x1160),  # Hangul fillers
+    (0x17B4, 0x17B5),  # Khmer inherent vowels
+    (0x180B, 0x180F),  # Mongolian variation selectors and vowel separator
     (0x200B, 0x200F),  # zero-width characters and the left-to-right and right-to-left marks
     (0x202A, 0x202E),  # bidi embeddings and overrides
-    (0x2060, 0x2064),  # word joiner and invisible operators
-    (0x2066, 0x206F),  # bidi isolates and deprecated format characters
+    (0x2060, 0x206F),  # word joiner, invisible operators, bidi isolates, deprecated format characters
+    (0x3164, 0x3164),  # Hangul filler
+    (0xFE00, 0xFE0F),  # variation selectors
     (0xFEFF, 0xFEFF),  # zero-width no-break space
-    (0xFFF9, 0xFFFB),  # interlinear annotation characters
-    (0xE0000, 0xE007F),  # tag characters
+    (0xFFA0, 0xFFA0),  # half-width Hangul filler
+    (0xFFF0, 0xFFFB),  # unassigned specials and the interlinear annotation characters
+    (0x1BCA0, 0x1BCA3),  # shorthand format controls
+    (0x1D173, 0x1D17A),  # musical format characters
+    (0xE0000, 0xE0FFF),  # tag characters and variation selectors 17 to 256
+)
+# (e) Letters that look like Latin ones, read as those by the checks: the common pairs in Unicode's
+# confusables list from the Cyrillic, Greek, Armenian and Cherokee scripts, and Latin small capitals
+# and dotless letters. NFKC already reads full-width, mathematical and other styled letters as plain
+# ones. A capital is read before case folding, so a Greek capital eta is read as H and its small
+# letter as n.
+_LOOK_ALIKE_TABLE = """
+0410 A 0412 B 0415 E 0405 S 0406 I 0408 J 041a K 041c M 041d H 041e O 0420 P 0421 C 0422 T 0423 Y 0425 X
+0474 V 04ae Y 04ba H 04c0 I 0500 D 051a Q 051c W
+0391 A 0392 B 0395 E 0396 Z 0397 H 0399 I 039a K 039c M 039d N 039f O 03a1 P 03a4 T 03a5 Y 03a7 X 03f9 C
+037f J 0555 O 054d U
+0430 a 0432 b 0433 r 0435 e 0454 e 0455 s 0456 i 0458 j 043a k 043c m 043d h 043e o 0440 p 0441 c 0442 t
+0443 y 0445 x 0461 w 0475 v 04af y 04bb h 04cf l 0501 d 051b q 051d w
+03b1 a 03b3 y 03b5 e 03b7 n 03b9 i 03ba k 03bc u 03bd v 03bf o 03c1 p 03c4 t 03c5 u 03c7 x 03c9 w 03f2 c
+03f3 j 0561 w 0563 q 0566 q 0570 h 0578 n 057c n 057d u 0581 g 0584 p 0585 o
+0131 i 0237 j 0251 a 0261 g 0262 g 0269 i 026a i 0274 n 0280 r 028f y 0299 b 029c h 029f l 01c0 l
+1d00 a 1d04 c 1d05 d 1d07 e 1d0a j 1d0b k 1d0d m 1d0f o 1d18 p 1d1b t 1d1c u 1d20 v 1d21 w 1d22 z a731 s
+13a0 d 13a1 r 13a2 t 13a5 i 13a9 y 13aa a 13ab j 13ac e 13b3 w 13b7 m 13bb h 13c0 g 13c3 z 13cf b 13d2 r
+13d4 w 13d9 v 13da s 13de l 13df c 13e2 p 13e6 k 13f3 g 13f4 b
+"""
+_LOOK_ALIKES: dict[int, str] = {
+    int(code, 16): letter for code, letter in zip(*[iter(_LOOK_ALIKE_TABLE.split())] * 2)
+}
+# Cherokee small letters, which case folding turns into the capitals above.
+_LOOK_ALIKES.update(
+    {code + (0x97D0 if code < 0x13F0 else 8): letter for code, letter in list(_LOOK_ALIKES.items())
+     if 0x13A0 <= code <= 0x13F5}
 )
 # Controls other than a new line and a tab, and lone surrogates.
 _CONTROL_RANGES = ((0x00, 0x08), (0x0B, 0x1F), (0x7F, 0x9F), (0xD800, 0xDFFF))
@@ -323,9 +359,26 @@ def _decoded(text: str) -> str:
     return text
 
 
+def _skeleton(text: str) -> str:
+    """
+    The text as a reader sees it: NFKC, the characters that show nothing removed, and letters that
+    look like Latin ones read as those (_LOOK_ALIKES). Case is kept.
+    """
+    if text.isascii():
+        return text
+    # Read before NFKC too: it turns a lunate sigma, which looks like c, into a sigma, which does not.
+    text = unicodedata.normalize("NFKC", _INVISIBLE.sub("", text).translate(_LOOK_ALIKES)).translate(_LOOK_ALIKES)
+    return _INVISIBLE.sub("", text)
+
+
 def _folded(text: str) -> str:
-    """How the checks compare text: NFKC, invisible characters removed, case-folded."""
-    return unicodedata.normalize("NFKC", _INVISIBLE.sub("", text)).casefold()
+    """
+    How the checks compare text: its skeleton, case-folded, then read for look-alikes again (a
+    capital not in the table can fold to a small letter that is).
+    """
+    if text.isascii():
+        return text.lower()
+    return _skeleton(text).casefold().translate(_LOOK_ALIKES)
 
 
 def _host_text(hostname: str) -> str | None:
@@ -752,14 +805,17 @@ _DATA_TAG = re.compile(r"<(\s*/?)\s*data\b", re.IGNORECASE)
 
 def _defused_line(line: str, boundary: str) -> str:
     """
-    A line that holds the boundary or a data tag in a look-alike form (full-width letters, say) is put
-    in NFKC form and loses them. Other lines keep their characters, so a superscript stays one. A line
-    that addresses the model starts with QUOTED_MARK.
+    A line that holds the boundary or a data tag in a look-alike form (full-width or Cyrillic letters,
+    say) is put in its skeleton form and loses them; if the folded form still holds one, the line is
+    put in that form and loses it there. Other lines keep their characters, so a superscript stays
+    one. A line that addresses the model starts with QUOTED_MARK.
     """
     folded = _folded(line)
     if boundary in folded or _DATA_TAG.search(folded):
-        line = _without_boundary(unicodedata.normalize("NFKC", _INVISIBLE.sub("", line)), boundary)
-        line = _DATA_TAG.sub(r"[\1data", line)
+        line = _DATA_TAG.sub(r"[\1data", _without_boundary(_skeleton(line), boundary))
+        again = _folded(line)
+        if boundary in again or _DATA_TAG.search(again):
+            line = _DATA_TAG.sub(r"[\1data", _without_boundary(again, boundary))
     if _ADDRESSED.search(folded):
         line = QUOTED_MARK + line
     return line
