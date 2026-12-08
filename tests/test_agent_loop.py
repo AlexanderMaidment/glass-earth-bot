@@ -668,6 +668,74 @@ class Failures(LoopCase):
             error.calls = calls
             raise
 
+    def test_each_request_sent_through_litellm_has_its_own_reservation(self):
+        """
+        litellm 1.105.1 sends a request again on a new client when its connection drops, though OpenRouter may
+        have run and billed the first. Through the real litellm.acompletion, with httpx's send replaced, no host
+        looked up and a SYNTHETIC key: a drop is a failed try, booked at its worst case, then one retry.
+        """
+        import socket
+        from unittest import mock
+
+        import litellm.main as litellm_main
+
+        class FakeEncoding:
+            """litellm's tokenizer, which it would otherwise download."""
+
+            name = "cl100k_base"
+
+            def encode(self, text, **kwargs):
+                return list(range(max(1, len(str(text)) // 4)))
+
+            def decode(self, tokens, **kwargs):
+                return ""
+
+        body = {
+            "id": "gen-SYNTHETIC", "object": "chat.completion", "created": 1765702800, "model": LOOP_MODEL,
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": "SYNTHETIC notes."}}],
+            "usage": {"prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150, "cost": 0.0123},
+        }
+        self.set_env(OPENROUTER_API_KEY="SYNTHETIC-openrouter-key-for-the-tests")
+
+        def call(drops):
+            sends, waits = [], []
+
+            async def send(client, request, **kwargs):
+                sends.append(str(request.url))
+                if len(sends) <= drops:
+                    raise httpx.RemoteProtocolError("SYNTHETIC: peer closed connection", request=request)
+                return httpx.Response(200, json=body, request=request)
+
+            async def sleep(seconds):
+                waits.append(seconds)
+
+            meter = shadow_meter("12.00", log_path=f"out/litellm-{drops}.jsonl")
+
+            async def go():
+                with meter.shadow_question(main._question_tag(binary_question())):
+                    return await metered_completion(
+                        meter, messages=[{"role": "user", "content": "SYNTHETIC brief"}], tools=[], max_tokens=1000,
+                        limits=LoopLimits(), purpose="shadow_research", timeout_s=600.0, sleep=sleep,
+                    )
+
+            # A real event loop, as litellm runs part of each call in a worker thread; nothing waits on it.
+            with mock.patch.object(socket, "getaddrinfo", side_effect=AssertionError("SYNTHETIC: no host lookup")), \
+                    mock.patch.object(litellm_main, "_encoding_cache", FakeEncoding()), \
+                    mock.patch.object(httpx.AsyncClient, "send", send):
+                asyncio.run(go())
+            lines = [line for line in self.read_jsonl(f"out/litellm-{drops}.jsonl") if line["event"] == "model_call"]
+            return sends, waits, lines
+
+        sends, waits, lines = call(0)
+        self.assertEqual((len(sends), waits, [line["outcome"] for line in lines]), (1, [], ["ok"]))
+        sends, waits, lines = call(1)
+        self.assertEqual(sends, ["https://openrouter.ai/api/v1/chat/completions"] * 2)
+        self.assertEqual(waits, [agent_loop.RETRY_WAIT_S])
+        # Two requests went out, so two reservations were made: the dropped one is booked at its worst case.
+        self.assertEqual([line["outcome"] for line in lines], ["failed (APIConnectionError)", "ok"])
+        self.assertGreater(Decimal(lines[0]["cap_basis_usd"]), Decimal(lines[1]["cap_basis_usd"]))
+
     def test_retry_rules_by_status(self):
         retried = {
             "503": StatusError(503),

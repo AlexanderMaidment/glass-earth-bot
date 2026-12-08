@@ -57,6 +57,7 @@ from forecasting_tools import (
     MultipleChoiceQuestion,
     NumericQuestion,
 )
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 
 import main
 import routing
@@ -479,6 +480,27 @@ def is_timeout(error: BaseException) -> bool:
     )
 
 
+class SendOnceHandler(AsyncHTTPHandler):
+    """
+    litellm's HTTP client for one loop-model call, which sends the request
+    once. When a connection drops, litellm 1.105.1 sends the same request
+    again on a new client (single_connection_post_request) and returns that
+    answer, under the one reservation metered_completion made, though the
+    first may have been billed. Here the drop is raised instead: the try is
+    booked as failed, and metered_completion's own retry gets a reservation.
+    """
+
+    async def single_connection_post_request(self, url: str, client: Any, *args: Any, **kwargs: Any) -> Any:
+        raise httpx.RemoteProtocolError("The connection dropped; the request is not sent again on a new client")
+
+
+async def _close_quietly(client: AsyncHTTPHandler) -> None:
+    try:
+        await client.close()
+    except Exception as error:  # a client that does not close leaks a connection, nothing more
+        logger.debug("Closing a loop-model client failed: %s", type(error).__name__)
+
+
 async def metered_completion(
     meter: ShadowSpendMeter,
     *,
@@ -499,7 +521,10 @@ async def metered_completion(
     dropped connection or a 5xx gets one retry after RETRY_WAIT_S when time
     allows. A 4xx is never retried: 429 raises RateLimited, 402 OutOfCredit,
     401 or 403 KeyRefused. A call that runs out of time raises ModelTimedOut.
+    Through litellm, each try has its own SendOnceHandler, so every request
+    sent has its own reservation.
     """
+    send_once = acompletion is None
     if acompletion is None:
         import litellm
 
@@ -514,8 +539,15 @@ async def metered_completion(
             raise ModelTimedOut(f"No time was left for a {purpose} call")
         reservation = meter.reserve_call(worst, LOOP_MODEL, purpose)
         kwargs = request_kwargs(messages=messages, tools=tools, max_tokens=max_tokens, limits=limits, timeout_s=left)
+        client = SendOnceHandler(timeout=left) if send_once else None
+        if client is not None:
+            kwargs["client"] = client
         try:
-            response = await asyncio.wait_for(acompletion(**kwargs), timeout=left)
+            try:
+                response = await asyncio.wait_for(acompletion(**kwargs), timeout=left)
+            finally:
+                if client is not None:
+                    await _close_quietly(client)
         except BaseException as error:
             meter.settle_failed(reservation, type(error).__name__)
             if not isinstance(error, Exception):
