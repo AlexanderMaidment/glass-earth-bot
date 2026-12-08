@@ -1595,8 +1595,9 @@ def credit_reason(
 ) -> str | None:
     """
     "credit_floor" when the key's credit is unknown, or when what is left,
-    less the worst case the running questions hold and one more question's
-    cap, is under the floor; None when a question may start.
+    less what the running questions may still add to the bill (held: their
+    calls in flight included) and one more question's cap, is under the
+    floor; None when a question may start.
     """
     if credit_now.remaining_usd is None:
         logger.info("Credit unknown (%s): no question starts", credit_now.unknown_because)
@@ -1694,7 +1695,8 @@ def run_in_shadow(
                 credit_now = await asyncio.to_thread(credit.read_credit, api_key, fetch)
             else:
                 credit_now = credit.read_credit(api_key, fetch)
-            return credit_reason(credit_now, held=meter.held_worst_case(), floor=settings.floor_on(utc_day(now_utc())))
+            return credit_reason(credit_now, held=meter.unbilled_worst_case(),
+                                 floor=settings.floor_on(utc_day(now_utc())))
 
         runner = ShadowRunner(
             forecaster=forecaster,

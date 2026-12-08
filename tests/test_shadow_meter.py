@@ -219,6 +219,19 @@ class ShadowMeter(OfflineTestCase):
             self.assertEqual(current_question.get(), tag(1))
         self.assertEqual(meter.held_worst_case(), Decimal("0"))
 
+    def test_unbilled_worst_case_counts_calls_in_flight(self):
+        meter = self.meter("12.00", at_once=2)
+        with meter.shadow_question(tag(1)):
+            self.assertEqual(meter.unbilled_worst_case(), Decimal("1.50"))
+            reservation = meter.reserve_call(Decimal("0.30"), OPUS, "shadow_research")
+            # (c) 1.20 held and 0.30 in flight: neither is billed yet.
+            self.assertEqual((meter.held_worst_case(), meter.unbilled_worst_case()),
+                             (Decimal("1.20"), Decimal("1.50")))
+            meter.settle_fixed(reservation, Decimal("0.10"))
+            # (c) The 0.10 booked is billed; 1.40 may still be.
+            self.assertEqual(meter.unbilled_worst_case(), Decimal("1.40"))
+        self.assertEqual(meter.unbilled_worst_case(), Decimal("0"))
+
     def test_logs_run_mode_shadow_to_its_own_file(self):
         meter = self.meter("12.00")
         with meter.shadow_question(tag(1)):

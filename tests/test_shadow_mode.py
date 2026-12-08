@@ -1028,6 +1028,56 @@ class Money(ShadowCase):
                          ["completed", "completed"])
         self.assertEqual(self.credit_checks, [OPENROUTER_KEY, OPENROUTER_KEY])
 
+    def test_credit_floor_counts_calls_still_in_flight(self):
+        """A call in flight is not billed yet, so the key's credit does not show it; the floor check must."""
+
+        class SlowFirstCallFor(ResearchingModel):
+            def __init__(self, marker):
+                super().__init__()
+                self.marker, self.slowed = marker, False
+
+            def _next(self, n):
+                reply = super()._next(n)
+                if not self.slowed and self.marker in json.dumps(self.requests[-1]["messages"], default=str):
+                    self.slowed, reply.seconds = True, 300.0
+                return reply
+
+        env = self.env()
+        settings = shadow.settings_from_env(env)
+        self.assertEqual(settings.floor_on(DAY), Decimal("10.00"))
+        cards = [binary_card(n, NOW + timedelta(hours=3, minutes=10 * n)) for n in (41, 42, 43)]
+        model = SlowFirstCallFor("event number 42")
+        checks = []
+
+        def credit_fetch(api_key):
+            at = asyncio.get_running_loop().time() - START
+            # (SYNTHETIC) US$13.00 left at the first two starts, US$12.99 when 7041 has ended.
+            remaining = "13.00" if at == 0 else "12.99"
+            checks.append((at, remaining, captured["meter"].in_flight))
+            return {"data": {"limit": "200.00", "limit_remaining": remaining}}
+
+        captured = {}
+
+        def factory(meter):
+            captured["meter"] = meter
+            return lambda: FakeToolBox(meter)
+
+        outcomes, _ = shadow.run_in_shadow(
+            env, settings, cards=cards, budget=Decimal("40.00"), out_dir=self.out, run_id=RUN_ID, at_once=2,
+            now_utc=virtual_now, complete=functools.partial(metered_completion, acompletion=model),
+            toolbox_factory=factory, credit_fetch=credit_fetch,
+            python_status=SandboxStatus(on=False, why="SYNTHETIC: off in the tests"),
+            runner_loop=lambda coroutine: run_virtual(coroutine, VirtualTimeLoop(start=START)),
+        )
+        by_id = {outcome.question_ids[0]: (outcome.status, outcome.reason) for outcome in outcomes}
+        self.assertEqual(by_id[7041], ("completed", None))
+        self.assertEqual(by_id[7042], ("completed", None))
+        # The check before 7043: 7042 has billed nothing and has its first call in flight.
+        [later] = [check for check in checks if check[0] > 0]
+        self.assertGreater(later[2], ZERO)
+        # (c) 12.99 - 1.50 (7042 may still bill all of its cap) - 1.50 (7043) = 9.99 < 10.00.
+        self.assertEqual(by_id[7043], ("not_started", "credit_floor"))
+
     def test_402_stops_for_the_day_and_429_pauses_ten_minutes(self):
         # 429: the question fails, and no question starts for 10 minutes (e).
         cards = [binary_card(40 + n, NOW + timedelta(hours=3, minutes=n)) for n in range(3)]

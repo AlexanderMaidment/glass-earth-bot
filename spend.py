@@ -1564,6 +1564,15 @@ class ShadowSpendMeter(SpendMeter):
         with self._lock:
             return self.held
 
+    def unbilled_worst_case(self) -> Decimal:
+        """
+        What the running questions may still add to the provider's bill at most: each one's cap not yet
+        booked, its calls in flight included. A call in flight is not billed yet, so a credit report
+        does not show it.
+        """
+        with self._lock:
+            return self.held + self.in_flight
+
     def settle(self, reservation: Reservation, usage: CallUsage) -> Decimal | None:
         """
         As the base meter books a call, except that a cost worked out from the
