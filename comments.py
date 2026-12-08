@@ -25,16 +25,23 @@ written), which is why read-back is off until one call confirms it. A
 read-back the bot cannot do or cannot understand is a warning and switches
 read-back off for the rest of the run; it never fails a question and never
 posts a comment twice.
+
+Every comment is private, and nothing that looks like a key leaves in one
+(L5): before a comment is posted, each key-like string in it, and the value
+of each secret in the environment, is replaced, with an error alert
+(key_in_comment). A comment is a condition of any prize, so the comment is
+still posted, without the string.
 """
 
 from __future__ import annotations
 
 import base64
 import os
+import re
 import secrets
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -65,6 +72,46 @@ DEFAULT_READ_BACK = False
 # How much of a comment is compared when looking for it in a read-back.
 COMPARED_CHARACTERS = 400
 FORECAST_TOLERANCE = 1e-6
+
+
+# Strings shaped like a key or a token (L5): model, GitHub and cloud keys, a
+# private key block, and an Authorization header's value.
+KEY_LIKE = re.compile(
+    # Each starts at a word boundary, so a word such as "risk-adjusted" is
+    # never read as a key.
+    r"\bsk-[A-Za-z0-9_-]{20,}"
+    r"|\bgh[pousr]_[A-Za-z0-9]{30,}|\bgithub_pat_[A-Za-z0-9_]{30,}"
+    r"|\bAKIA[0-9A-Z]{16}\b"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+    r"|\b(?:Token|Bearer) [A-Za-z0-9._-]{20,}"
+)
+REMOVED = "[removed: key-like string]"
+# Environment variables whose values are secrets, by name.
+SECRET_NAME = re.compile(r"KEY|TOKEN|SECRET|PASSWORD", re.IGNORECASE)
+# A shorter value is too likely to occur by chance in a comment.
+SECRET_MIN_CHARACTERS = 12
+
+
+def known_secrets(environ: Mapping[str, str] | None = None) -> list[str]:
+    """The values of the environment's secrets, longest first."""
+    environ = os.environ if environ is None else environ
+    values = {
+        value.strip()
+        for name, value in environ.items()
+        if SECRET_NAME.search(name) and len(value.strip()) >= SECRET_MIN_CHARACTERS
+    }
+    return sorted(values, key=len, reverse=True)
+
+
+def without_key_like_strings(text: str, secrets_to_hide: Sequence[str] = ()) -> tuple[str, int]:
+    """The text with each secret's value and each key-like string replaced, and how many were."""
+    removed = 0
+    for value in secrets_to_hide:
+        if value and value in text:
+            removed += text.count(value)
+            text = text.replace(value, REMOVED)
+    text, found = KEY_LIKE.subn(REMOVED, text)
+    return text, removed + found
 
 
 class ReadBackSettingError(ValueError):
@@ -254,3 +301,36 @@ def comment_in_listing(listing: Any, text: str) -> bool | None:
         if _squash(comment["text"]) == wanted:
             return True
     return False
+
+
+# Our private comments on one post, newest first: the listing read-back and
+# the comment sweep (scripts/coverage_alert.py, L5) both read. Not yet
+# checked against the live site.
+COMMENTS_LIMIT = 20
+
+
+def comments_listing_params(post_id: int) -> dict[str, Any]:
+    """The parameters of /api/comments/ for our private comments on one post."""
+    return {"post": post_id, "is_private": "true", "limit": COMMENTS_LIMIT, "sort": "-created_at"}
+
+
+def comment_count(listing: Any, post_id: int) -> int | None:
+    """
+    How many of our private comments a comments listing shows on one post
+    (the comment sweep, L5). A deleted or empty comment is not counted.
+    None: the listing is not in the shape expected (a dict with a list under
+    "results", each with a "text"), or it holds a comment of another post or
+    a public one, so it was not filtered as asked and nothing can be said.
+    """
+    if not isinstance(listing, dict) or not isinstance(listing.get("results"), list):
+        return None
+    count = 0
+    for comment in listing["results"]:
+        if not isinstance(comment, dict) or not isinstance(comment.get("text"), str):
+            return None
+        if comment.get("on_post", post_id) != post_id or comment.get("is_private", True) is not True:
+            return None
+        if comment.get("is_soft_deleted") is True or not comment["text"].strip():
+            continue
+        count += 1
+    return count

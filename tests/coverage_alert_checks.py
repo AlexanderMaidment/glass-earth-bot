@@ -334,6 +334,195 @@ class CoverageAlertTest(OfflineTestCase):
             self.assertNotIn(Path(__file__).name, text)
 
 
+# The comment sweep (--comments, L5): each post with a recent forecast of
+# ours holds our private comments, one per question.
+
+
+def made(qid, *, made_hours_ago, status="open", **kwargs):
+    """A SYNTHETIC question with a forecast of ours made that many hours before NOW."""
+    q = question(qid, status=status, **kwargs)
+    q["my_forecasts"] = {"history": [{"start_time": (NOW - timedelta(hours=made_hours_ago)).timestamp()}]}
+    return q
+
+
+def our_comment(pid, text="SYNTHETIC comment"):
+    return {"id": pid * 10, "on_post": pid, "is_private": True, "text": text, "created_at": stamp(NOW)}
+
+
+class CommentFakeApi(FakeApi):
+    """FakeApi that also lists our private comments on a post."""
+
+    def __init__(self):
+        super().__init__()
+        self.comments = {}
+        self.comments_answer = None  # a body to send for every comments listing instead
+
+    def __call__(self, url, params=None, headers=None, timeout=None):
+        if url != "https://www.metaculus.com/api/comments/":
+            return super().__call__(url, params=params, headers=headers, timeout=timeout)
+        self.calls.append({"url": url, "params": dict(params or {}), "headers": dict(headers or {})})
+        if self.answer is not None:
+            return FakeResponse(*self.answer)
+        if self.comments_answer is not None:
+            return FakeResponse(200, self.comments_answer)
+        return FakeResponse(200, {"results": self.comments.get(params["post"], [])})
+
+
+class CommentSweepTest(OfflineTestCase):
+    def setUp(self):
+        super().setUp()
+        self.api = CommentFakeApi()
+        self.pauses = []
+        self.summary = Path("summary.md")
+        self.environ = {"METACULUS_TOKEN": FAKE_TOKEN}
+
+    def sweep(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = coverage_alert.run(
+                now=NOW,
+                environ=self.environ,
+                get=self.api,
+                pause=self.pauses.append,
+                step_summary=str(self.summary),
+                comment_sweep=True,
+            )
+        summary = self.summary.read_text(encoding="utf-8") if self.summary.exists() else ""
+        return code, out.getvalue(), summary
+
+    def comment_gets(self):
+        return [c for c in self.api.calls if c["url"].endswith("/comments/")]
+
+    def test_a_forecast_with_no_comment_is_named(self):
+        self.api.open[FE] = [post(101, made(1001, made_hours_ago=3))]
+        code, text, summary = self.sweep()
+        self.assertEqual(code, 1)
+        self.assertIn("::error title=Forecast without comment::", text)
+        self.assertIn("post 101 (https://www.metaculus.com/questions/101/)", text)
+        self.assertIn("1 question(s) (1001) and 0 comment(s) of ours", text)
+        self.assertIn("post 101", summary)
+        self.assertNotIn(TITLE, text + summary)
+        self.assertNotIn(FAKE_TOKEN, text + summary)
+
+    def test_a_forecast_with_its_comment_passes(self):
+        self.api.open[FE] = [post(101, made(1001, made_hours_ago=3))]
+        self.api.comments[101] = [our_comment(101)]
+        code, text, _ = self.sweep()
+        self.assertEqual(code, 0)
+        self.assertIn("Comments OK", text)
+        self.assertIn("1 post(s)", text)
+
+    def test_a_question_that_closed_is_swept_too(self):
+        self.api.closed[MB] = [post(102, made(1002, status="closed", made_hours_ago=5, closed_hours_ago=2))]
+        code, text, _ = self.sweep()
+        self.assertEqual(code, 1)
+        self.assertIn("post 102", text)
+
+    def test_each_question_of_a_group_needs_its_comment(self):
+        group = post(103, made(1031, made_hours_ago=3), made(1032, made_hours_ago=3), question(1033), group=True)
+        self.api.open[FE] = [group]
+        self.api.comments[103] = [our_comment(103)]
+        code, text, _ = self.sweep()
+        self.assertEqual(code, 1)
+        self.assertIn("2 question(s) (1031, 1032) and 1 comment(s) of ours", text)
+        self.api.comments[103].append(our_comment(103, "SYNTHETIC second comment"))
+        code, _, _ = self.sweep()
+        self.assertEqual(code, 0)
+
+    def test_a_forecast_in_the_ledger_counts_at_its_ledger_time(self):
+        # The ledger line is from 21.5 hours before NOW; Metaculus does not show it yet.
+        CoverageAlertTest.write_ledger(self, 1004)
+        self.api.open[FE] = [post(104, question(1004))]
+        code, text, _ = self.sweep()
+        self.assertEqual(code, 1)
+        self.assertIn("post 104", text)
+
+    def test_a_forecast_of_the_last_hour_waits_for_the_next_sweep(self):
+        self.api.open[FE] = [post(105, made(1005, made_hours_ago=0.5))]
+        code, _, _ = self.sweep()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.comment_gets(), [])
+
+    def test_a_forecast_older_than_36_hours_was_swept_before(self):
+        self.api.open[FE] = [post(106, made(1006, made_hours_ago=40))]
+        code, _, _ = self.sweep()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.comment_gets(), [])
+
+    def test_no_forecast_of_ours_or_an_annulled_question_is_not_read(self):
+        self.api.open[FE] = [post(107, question(1007))]
+        self.api.closed[FE] = [
+            post(108, made(1008, status="resolved", made_hours_ago=5, closed_hours_ago=2, resolution="annulled"))
+        ]
+        code, _, _ = self.sweep()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.comment_gets(), [])
+
+    def test_a_forecast_whose_time_cannot_be_told_is_swept_while_open_or_lately_closed(self):
+        timeless = question(1009)
+        timeless["my_forecasts"] = {"history": [{}]}
+        old = question(1010, status="closed", closed_hours_ago=48)
+        old["my_forecasts"] = {"history": [{}]}
+        self.api.open[FE] = [post(109, timeless)]
+        self.api.closed[FE] = [post(110, old)]
+        code, text, _ = self.sweep()
+        self.assertEqual(code, 1)
+        self.assertIn("post 109", text)
+        self.assertNotIn("post 110", text)
+
+    def test_the_listing_is_asked_as_the_read_back_asks_and_requests_are_paused(self):
+        self.api.open[FE] = [post(101, made(1001, made_hours_ago=3))]
+        self.api.comments[101] = [our_comment(101)]
+        self.sweep()
+        (get,) = self.comment_gets()
+        self.assertEqual(get["params"], {"post": 101, "is_private": "true", "limit": 20, "sort": "-created_at"})
+        self.assertEqual(get["headers"]["Authorization"], f"Token {FAKE_TOKEN}")
+        self.assertEqual(self.pauses, [coverage_alert.PAUSE_SECONDS] * (len(self.api.calls) - 1))
+
+    def test_a_listing_of_another_shape_stops_the_sweep_with_an_error(self):
+        self.api.open[FE] = [post(101, made(1001, made_hours_ago=3)), post(111, made(1011, made_hours_ago=3))]
+        for listing in (
+            {"comments": []},
+            {"results": [{"body": "x"}]},
+            {"results": [our_comment(999)]},  # another post's: the filter was not applied
+            {"results": [dict(our_comment(101), is_private=False)]},  # a public comment
+        ):
+            with self.subTest(listing=listing):
+                self.api.calls.clear()
+                self.api.comments_answer = listing
+                code, text, _ = self.sweep()
+                self.assertEqual(code, 1)
+                self.assertIn("::error title=Comment sweep failed::", text)
+                self.assertIn("not in the shape expected", text)
+                self.assertEqual(len(self.comment_gets()), 1)
+
+    def test_a_refusal_stops_the_sweep(self):
+        self.api.open[FE] = [post(101, made(1001, made_hours_ago=3))]
+        self.api.answer = (403, {})
+        code, text, _ = self.sweep()
+        self.assertEqual(code, 1)
+        self.assertIn("::error title=Comment sweep failed::", text)
+        self.assertIn("HTTP 403", text)
+        self.assertEqual(len(self.api.calls), 1)
+
+    def test_a_deleted_comment_does_not_count(self):
+        self.api.open[FE] = [post(101, made(1001, made_hours_ago=3))]
+        self.api.comments[101] = [dict(our_comment(101), is_soft_deleted=True)]
+        code, _, _ = self.sweep()
+        self.assertEqual(code, 1)
+
+    def test_the_command_line_and_the_workflow_step(self):
+        with mock.patch.object(coverage_alert, "run", return_value=0) as run:
+            self.assertEqual(coverage_alert.main(["--comments"]), 0)
+        self.assertTrue(run.call_args.kwargs["comment_sweep"])
+        self.assertIsNone(run.call_args.kwargs["watch_minutes"])
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            coverage_alert.main(["--comments", "--watch"])
+        text = (REPO / ".github" / "workflows" / "coverage_alert.yaml").read_text(encoding="utf-8")
+        self.assertIn("if: ${{ !cancelled() && vars.GLASS_EARTH_COMMENT_SWEEP == 'true' }}", text)
+        self.assertIn("uv run --locked python scripts/coverage_alert.py --comments", text)
+
+
 if __name__ == "__main__":
     import unittest
 

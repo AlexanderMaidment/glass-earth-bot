@@ -906,6 +906,7 @@ class GlassEarthBot(ForecastBot):
             self.metaculus_client.on_forecast_accepted = self._record_submitted_forecast
             self.metaculus_client.on_comment_failed = self._comment_failed
             self.metaculus_client.on_comment_accepted = self._comment_accepted
+            self.metaculus_client.on_comment_cleaned = self._comment_cleaned
         elif self.publish_reports_to_metaculus:
             raise ValueError(
                 "Publishing needs a LedgerClient, so that every submitted forecast is recorded"
@@ -1223,7 +1224,10 @@ class GlassEarthBot(ForecastBot):
             if isinstance(question, BinaryQuestion):
                 return f"{source}, {binary_guardrail}."
             if isinstance(question, MultipleChoiceQuestion):
-                return f"{source}, its option probabilities rescaled to sum to 100%{option_guardrail}."
+                return (
+                    f"{source}, its option probabilities rescaled to sum to 100%{option_guardrail}; "
+                    "an equal split is never sent."
+                )
             if isinstance(question, (NumericQuestion, DateQuestion)):
                 return f"{source}, submitted as its cumulative distribution{numeric_guardrail}."
             return (
@@ -1239,7 +1243,7 @@ class GlassEarthBot(ForecastBot):
         if isinstance(question, MultipleChoiceQuestion):
             return (
                 f"the median of each option's probability across {source}, "
-                f"rescaled to sum to 100%{option_guardrail}."
+                f"rescaled to sum to 100%{option_guardrail}; an equal split is never sent."
             )
         if isinstance(question, (NumericQuestion, DateQuestion)):
             return (
@@ -2046,6 +2050,15 @@ class GlassEarthBot(ForecastBot):
         )
 
     ############################ COMMENTS AND READ-BACK ############################
+
+    def _comment_cleaned(self, post_id: int, removed: int) -> None:
+        """Key-like strings were taken out of a comment before it was posted (L5)."""
+        self._alert_post(
+            "key_in_comment",
+            post_id,
+            None,
+            f"{removed} key-like string(s) were removed from the comment before it was posted",
+        )
 
     def _alert_post(
         self,

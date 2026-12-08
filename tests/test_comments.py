@@ -444,6 +444,104 @@ class ReadBackTests(RunCase):
         self.assertEqual(self.models.calls, [])
 
 
+class KeyLikeStringTests(OfflineTestCase):
+    """L5: nothing that looks like a key leaves in a comment. Every key here is SYNTHETIC."""
+
+    def test_key_like_strings_and_secret_values_are_replaced(self):
+        key = "sk-or-v1-" + "0a" * 32
+        token = "ghp_" + "S" * 36
+        secret = "SYNTHETIC-secret-value-42"
+        text = f"SYNTHETIC reasoning. A key {key}, a token {token}, a header Token {'f' * 40}, and {secret}."
+        cleaned, removed = comments.without_key_like_strings(text, [secret])
+        self.assertEqual(removed, 4)
+        for gone in (key, token, "f" * 40, secret):
+            self.assertNotIn(gone, cleaned)
+        self.assertEqual(cleaned.count(comments.REMOVED), 4)
+        self.assertTrue(cleaned.startswith("SYNTHETIC reasoning. A key [removed"))
+        self.assertEqual(comments.without_key_like_strings(cleaned, [secret]), (cleaned, 0))
+
+    def test_ordinary_text_is_left_alone(self):
+        for text in (
+            "A risk-adjusted-probability-estimate-for-the-question",
+            "Token economics and Bearer bonds",
+            "https://example.org/sk-short and AKIA alone",
+            "The 2026-12-14 MiniBench round has 60 questions",
+        ):
+            self.assertEqual(comments.without_key_like_strings(text), (text, 0), text)
+
+    def test_the_secrets_are_the_long_values_of_secret_names(self):
+        environ = {
+            "OPENROUTER_API_KEY": "sk-or-synthetic-value-1234",
+            "METACULUS_TOKEN": "f" * 40,
+            "DB_PASSWORD": "  SYNTHETIC-password-1  ",
+            "SHORT_KEY": "abc",
+            "GLASS_EARTH_ALERTS": "true-and-long-enough",
+        }
+        self.assertEqual(
+            comments.known_secrets(environ), ["f" * 40, "sk-or-synthetic-value-1234", "SYNTHETIC-password-1"]
+        )
+
+    def test_comments_are_counted_only_in_a_listing_filtered_as_asked(self):
+        def ours(post, **extra):
+            return {"on_post": post, "is_private": True, "text": "SYNTHETIC comment", **extra}
+
+        self.assertEqual(comments.comment_count({"results": []}, 7), 0)
+        self.assertEqual(comments.comment_count({"results": [ours(7), ours(7)]}, 7), 2)
+        self.assertEqual(comments.comment_count({"results": [{"text": "SYNTHETIC comment"}]}, 7), 1)
+        self.assertEqual(comments.comment_count({"results": [ours(7, is_soft_deleted=True), ours(7, text=" ")]}, 7), 0)
+        for unknown in (
+            None,
+            {"comments": []},
+            {"results": [{"body": "x"}]},
+            {"results": [ours(8)]},
+            {"results": [ours(7, is_private=False)]},
+        ):
+            self.assertIsNone(comments.comment_count(unknown, 7), unknown)
+        self.assertEqual(
+            comments.comments_listing_params(7), {"post": 7, "is_private": "true", "limit": 20, "sort": "-created_at"}
+        )
+
+
+class CommentSafetyTests(RunCase):
+    def test_a_key_in_the_reasoning_never_reaches_the_comment_and_the_comment_is_still_posted(self):
+        leaked = "sk-or-synthetic-comments-key"  # the OPENROUTER_API_KEY value RunCase sets
+        token = "ghp_" + "S" * 36
+        self.models.forecast_answer = lambda model, prompt, n: (
+            f"SYNTHETIC reasoning that quotes {leaked} and {token}.\nProbability: 35%"
+        )
+        console, stop = self.run_main()
+        self.assertIsNone(stop)
+        self.assertEqual(len(self.metaculus.forecasts()), 3)
+        texts = [c["text"] for c in self.metaculus.comments_accepted]
+        self.assertEqual(len(texts), 3)
+        for text in texts:
+            self.assertNotIn(leaked, text)
+            self.assertNotIn(token, text)
+            self.assertIn(comments.REMOVED, text)
+        found = self.alerts("key_in_comment")
+        self.assertEqual(len(found), 3)
+        self.assertEqual({a["level"] for a in found}, {"error"})
+        self.assertEqual(sorted(a["post_id"] for a in found), [7001, 7002, 7003])
+        alert_file = Path("forecasts/alerts.jsonl").read_text(encoding="utf-8")
+        self.assertNotIn(leaked, alert_file)
+        self.assertNotIn(leaked, console)
+
+    def test_a_comment_without_a_key_raises_no_alert(self):
+        self.run_main()
+        self.assertEqual(self.alerts("key_in_comment"), [])
+        self.assertNotIn(comments.REMOVED, " ".join(c["text"] for c in self.metaculus.comments_accepted))
+
+    def test_every_comment_is_private_whatever_the_caller_asks(self):
+        from ledger import LedgerClient
+
+        self.run_main()
+        client = LedgerClient()
+        client.post_question_comment(7001, "SYNTHETIC comment asked public", is_private=False)
+        client.post_comment_now(7002, "SYNTHETIC comment posted later")
+        self.assertEqual(len(self.metaculus.comments_accepted), 5)
+        self.assertEqual({c["is_private"] for c in self.metaculus.comments_accepted}, {True})
+
+
 class WorkflowTests(OfflineTestCase):
     def test_the_workflows_pass_the_setting_and_commit_the_waiting_file(self):
         workflows = Path(main.__file__).resolve().parent / ".github" / "workflows"

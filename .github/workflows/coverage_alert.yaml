@@ -57,3 +57,18 @@ jobs:
           GLASS_EARTH_SEASON_TOURNAMENT: ${{ vars.GLASS_EARTH_SEASON_TOURNAMENT }}
           GLASS_EARTH_MINIBENCH_TOURNAMENT: ${{ vars.GLASS_EARTH_MINIBENCH_TOURNAMENT }}
           GLASS_EARTH_MARKET_PULSE_TOURNAMENT: ${{ vars.GLASS_EARTH_MARKET_PULSE_TOURNAMENT }}
+      - name: Sweep for forecasts without a comment
+        # L5: every post that holds our forecast must hold our private comment.
+        # Off until the repository variable GLASS_EARTH_COMMENT_SWEEP is true:
+        # the comments listing it reads has not been checked against the live
+        # site (comments.py), the same as read-back. It runs after a coverage
+        # gap too. Reads only; one GET per post, 4 seconds apart.
+        if: ${{ !cancelled() && vars.GLASS_EARTH_COMMENT_SWEEP == 'true' }}
+        run: |
+          uv run --locked python scripts/coverage_alert.py --comments
+        env:
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+          GLASS_EARTH_MARKET_PULSE: ${{ vars.GLASS_EARTH_MARKET_PULSE }}
+          GLASS_EARTH_SEASON_TOURNAMENT: ${{ vars.GLASS_EARTH_SEASON_TOURNAMENT }}
+          GLASS_EARTH_MINIBENCH_TOURNAMENT: ${{ vars.GLASS_EARTH_MINIBENCH_TOURNAMENT }}
+          GLASS_EARTH_MARKET_PULSE_TOURNAMENT: ${{ vars.GLASS_EARTH_MARKET_PULSE_TOURNAMENT }}
