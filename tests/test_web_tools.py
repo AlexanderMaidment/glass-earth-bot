@@ -593,6 +593,32 @@ class CrowdAndSecrets(WebCase):
              Hit("https://www.example.org/b", "SYNTHETIC B", "Three.", None)],
         )
 
+    def test_a_crowd_label_apart_from_its_number_or_spelled_otherwise_is_dropped(self):
+        pages = {
+            "a table row": (
+                "<table><tr><th>Source</th><th>Probability</th></tr>"
+                "<tr><td>Metaculus community prediction (as of Dec. 1)</td><td><div>81%</div></td></tr>"
+                "<tr><td>SYNTHETIC poll</td><td>52%</td></tr></table>"
+            ),
+            "a definition list": "<dl><dt>Community forecast</dt><dd><p>81%</p></dd><dt>SYNTHETIC poll</dt><dd>52%</dd></dl>",
+            "a hyphen": "<p>Community-prediction: 81%.</p><p>SYNTHETIC poll: 52%.</p>",
+            "a possessive": "<p>The community" + chr(0x2019) + "s prediction is 81%.</p><p>SYNTHETIC poll: 52%.</p>",
+        }
+        for name, body in pages.items():
+            with self.subTest(name):
+                result, _, _ = self.fetch("https://www.example.org/s", {"www.example.org/s": page(body)})
+                self.assertTrue(result.ok, result.text)
+                self.assertNotIn("81", result.text)
+                self.assertIn("52%", result.text)
+        self.assertIn("SYNTHETIC poll | 52%", html_to_text(pages["a table row"]))
+        data = '{\n  "question": "SYNTHETIC event by 2027",\n  "community_prediction": 0.81,\n  "poll": 0.52\n}\n'
+        routes = {"www.example.org/data.json": page(data, "application/json")}
+        result, _, _ = self.fetch("https://www.example.org/data.json", routes, document=True)
+        self.assertNotIn("0.81", result.text)
+        self.assertIn('"poll": 0.52', result.text)
+        hit = Hit("https://www.example.org/a", "SYNTHETIC community_forecast tracker", "x", None)
+        self.assertEqual(kept_hits([hit]), ([], 1))
+
     def test_outgoing_secret_refused(self):
         secret = "SYNTHETIC-secret-value-1234"
         key_like = "sk-" + "SYNTHETIC" + "x" * 16

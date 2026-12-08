@@ -25,7 +25,8 @@ Metaculus is refused in layers (rule: the job's point 4):
     checked address (pinned), so a DNS rebind cannot move it;
  8. a page that names Metaculus 3 or more times, or whose canonical or og:url address is Metaculus,
     is refused whole;
- 9. sentences that name Metaculus or a community prediction or forecast are dropped;
+ 9. sentences that name Metaculus or a community prediction or forecast, in any spelling, are
+    dropped; a table row, or a term with its description, is read as one line and goes whole;
 10. a search hit whose address fails a layer, or whose title names either, is dropped.
 
 Every result reaches the model only inside as_data's marked block, scrubbed of secrets and key-like
@@ -619,11 +620,16 @@ def address_refused(address: Address) -> str | None:
 _SKIPPED_TAGS = frozenset({"script", "style", "noscript", "template", "svg", "canvas", "iframe", "object", "embed"})
 _BREAK_TAGS = frozenset(
     {
-        "address", "article", "aside", "blockquote", "br", "caption", "dd", "div", "dl", "dt", "figcaption",
-        "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "li", "main", "nav", "ol", "p",
-        "pre", "section", "table", "td", "th", "title", "tr", "ul",
+        "address", "article", "aside", "blockquote", "br", "caption", "div", "dl", "figcaption", "footer",
+        "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "li", "main", "nav", "ol", "p", "pre",
+        "section", "table", "title", "tr", "ul",
     }
 )
+# A table row, or a term with its description, is read as one line, its cells joined by
+# CELL_SEPARATOR, so a label and its number stay together for the crowd check (layer 9).
+_CELL_TAGS = frozenset({"td", "th", "dt", "dd"})
+_ROW_TAGS = frozenset({"tr", "table", "dl"})
+CELL_SEPARATOR = " | "
 # Elements with no content: a hidden one hides nothing.
 _VOID_TAGS = frozenset(
     {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
@@ -648,6 +654,7 @@ class _PageParser(HTMLParser):
     The text of a page a reader sees, without scripts, styles and other code, and the addresses it
     says it is. Text inside an element with the hidden attribute or a hiding inline style is left
     out; hiding by a class in a style sheet is not read, so the marks in as_data stay the guard there.
+    A table row or a term with its description is one line (_CELL_TAGS).
     """
 
     def __init__(self) -> None:
@@ -658,6 +665,16 @@ class _PageParser(HTMLParser):
         # The hidden element being read past, and how many of its tag are open inside it.
         self._hidden_tag: str | None = None
         self._hidden_depth = 0
+        # Inside a cell, a block gives a space, not a new line; the cells so far on this line.
+        self._in_cell = False
+        self._cells_on_line = 0
+
+    def _break(self) -> None:
+        if self._in_cell:
+            self.parts.append(" ")
+        else:
+            self.parts.append("\n")
+            self._cells_on_line = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag = tag.lower()
@@ -682,8 +699,16 @@ class _PageParser(HTMLParser):
             self.handle_starttag(tag, attrs)
 
     def _note(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag in _BREAK_TAGS:
-            self.parts.append("\n")
+        if tag in _ROW_TAGS or tag == "dt":
+            self._in_cell = False
+        if tag in _CELL_TAGS:
+            if tag == "dt":
+                self._break()
+            self.parts.append(CELL_SEPARATOR if self._cells_on_line else " ")
+            self._cells_on_line += 1
+            self._in_cell = True
+        elif tag in _BREAK_TAGS:
+            self._break()
         values = {name.lower(): (value or "") for name, value in attrs}
         if tag == "link" and "canonical" in values.get("rel", "").lower().split():
             self.addresses.append(values.get("href", ""))
@@ -699,8 +724,10 @@ class _PageParser(HTMLParser):
             self._hidden_depth -= 1
             if self._hidden_depth == 0:
                 self._hidden_tag = None
+        if tag in _CELL_TAGS or tag in _ROW_TAGS:
+            self._in_cell = False
         if tag in _BREAK_TAGS:
-            self.parts.append("\n")
+            self._break()
 
     def handle_data(self, data: str) -> None:
         if not self._skipping and self._hidden_tag is None:
@@ -742,16 +769,36 @@ def page_refused(text: str, final_url: str) -> str | None:
 
 
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
+_POSSESSIVE = re.compile("['’ʼ]s\\b")
+_CROWD_SQUASHED = tuple(phrase.replace(" ", "") for phrase in CROWD_PHRASES)
+
+
+def _squashed(text: str) -> str:
+    """The folded text without possessives and without anything but letters and digits."""
+    return re.sub(r"[\W_]+", "", _POSSESSIVE.sub("", _folded(text)))
+
+
+def _names_crowd(text: str) -> bool:
+    """A CROWD_PHRASES phrase in any spelling: community_prediction, Community-forecast, the community's prediction."""
+    squashed = _squashed(text)
+    return any(phrase in squashed for phrase in _CROWD_SQUASHED)
 
 
 def without_crowd_sentences(text: str) -> tuple[str, int]:
-    """Layer 9: the text without the sentences that hold a CROWD_PHRASES phrase, and how many went."""
+    """
+    Layer 9: the text without the sentences that name the crowd (_names_crowd), and how many went.
+    A table row (cells joined by CELL_SEPARATOR) that names it goes whole.
+    """
     dropped = 0
     lines = []
     for line in text.split("\n"):
+        if CELL_SEPARATOR in line and _names_crowd(line):
+            dropped += 1
+            lines.append("")
+            continue
         kept = []
         for sentence in _SENTENCE_END.split(line):
-            if any(phrase in _folded(sentence) for phrase in CROWD_PHRASES):
+            if _names_crowd(sentence):
                 dropped += 1
                 continue
             kept.append(sentence)
@@ -779,7 +826,7 @@ def kept_hits(hits: Sequence[Hit]) -> tuple[list[Hit], int]:
     kept: list[Hit] = []
     dropped = 0
     for hit in hits:
-        if url_refused(hit.url) is not None or any(p in _folded(_decoded(hit.title)) for p in CROWD_PHRASES):
+        if url_refused(hit.url) is not None or _names_crowd(_decoded(hit.title)):
             dropped += 1
             continue
         excerpt, _ = without_crowd_sentences(hit.excerpt)
@@ -1442,7 +1489,7 @@ class WebToolBox:
                 return ToolResult(f"error: a query has at most {QUERY_MAX_CHARS} characters", ok=False,
                                   kind="error"), name
             reason = outgoing_refused(query, self.secrets)
-            if reason is None and ("metaculus" in _folded(_decoded(query)) or _base64_names_metaculus(query)):
+            if reason is None and ("metaculus" in _squashed(_decoded(query)) or _base64_names_metaculus(query)):
                 reason = REFUSED_METACULUS
             if reason is not None:
                 return ToolResult(reason, ok=False, kind="refused"), name
