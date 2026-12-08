@@ -59,7 +59,10 @@ jobs:
           path: code
           persist-credentials: false
       - name: Check out the shadow log, read only
-        # The branch does not exist before the first record run.
+        # The branch does not exist before the first record run. The plan
+        # step reads this step's outcome: when the checkout failed and the
+        # branch exists, it halts.
+        id: log
         continue-on-error: true
         uses: actions/checkout@v4
         with:
@@ -93,6 +96,7 @@ jobs:
           GLASS_EARTH_SHADOW_UNTIL_UTC: ${{ vars.GLASS_EARTH_SHADOW_UNTIL_UTC }}
           GLASS_EARTH_SHADOW_CREDIT_FLOOR_USD: ${{ vars.GLASS_EARTH_SHADOW_CREDIT_FLOOR_USD }}
           GLASS_EARTH_MINIBENCH_TOURNAMENT: ${{ vars.GLASS_EARTH_MINIBENCH_TOURNAMENT }}
+          GLASS_EARTH_SHADOW_LOG_CHECKOUT: ${{ steps.log.outcome }}
       - name: Keep the plan
         if: steps.cards.outputs.record == 'yes'
         uses: actions/upload-artifact@v4

@@ -52,6 +52,7 @@ import os
 import re
 import secrets
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
@@ -172,6 +173,8 @@ UNRECORDED_DAYS = 7
 # nothing while a run of either is queued or running.
 LIVE_WORKFLOWS = ("run_bot_on_tournament.yaml", "run_bot_on_metaculus_cup.yaml")
 SHADOW_WORKFLOW = "shadow_loop.yaml"
+# The branch that holds the shadow log (log_dir is shadow/ on it).
+LOG_BRANCH = "shadow-log"
 GITHUB_API = "https://api.github.com"
 GITHUB_TIMEOUT_S = 20.0
 
@@ -250,6 +253,8 @@ CREDIT_FLOOR_ENV = "GLASS_EARTH_SHADOW_CREDIT_FLOOR_USD"
 HANDOFF_KEY_ENV = "GLASS_EARTH_SHADOW_HANDOFF_KEY"
 PARALLEL_ENV = "GLASS_EARTH_SHADOW_PARALLEL"
 EFFORT_ENV = "GLASS_EARTH_SHADOW_EFFORT"
+# The outcome of the cards job's checkout of the shadow log (steps.log.outcome); unset outside Actions.
+LOG_CHECKOUT_ENV = "GLASS_EARTH_SHADOW_LOG_CHECKOUT"
 # (rule) 8 at once at most, as the live path.
 DEFAULT_PARALLEL = 8
 MAX_PARALLEL = 8
@@ -750,7 +755,7 @@ class GitHubApi:
     def _get(self, path: str, params: Mapping[str, Any]) -> Any:
         query = urllib.parse.urlencode({key: value for key, value in params.items() if value is not None})
         request = urllib.request.Request(
-            f"{self.base_url}/repos/{self.repository}/{path}?{query}",
+            f"{self.base_url}/repos/{self.repository}/{path}" + (f"?{query}" if query else ""),
             headers={
                 "Authorization": f"Bearer {self._token}",
                 "Accept": "application/vnd.github+json",
@@ -779,6 +784,35 @@ class GitHubApi:
         data = self._get(f"actions/runs/{int(run_id)}/jobs", {"per_page": 100})
         jobs = data.get("jobs", []) if isinstance(data, dict) else []
         return [job for job in jobs if isinstance(job, dict)]
+
+    def branch_exists(self, branch: str) -> bool:
+        """Whether the branch exists: GitHub answers 404 when it does not. Any other failure raises."""
+        try:
+            self._get(f"branches/{urllib.parse.quote(branch, safe='')}", {})
+        except urllib.error.HTTPError as error:
+            if error.code == 404:
+                return False
+            raise
+        return True
+
+
+def log_unreadable(api: Any, log_dir: Path, checkout_outcome: str) -> str | None:
+    """
+    Why the shadow log cannot be read, or None when it can, or when there is
+    none yet (the branch does not exist before the first record run). The
+    log is read when its folder is there and its checkout did not fail;
+    otherwise GitHub is asked whether the branch exists.
+    """
+    if log_dir.is_dir() and checkout_outcome in ("", "success"):
+        return None
+    try:
+        exists = api.branch_exists(LOG_BRANCH)
+    except Exception as error:  # nothing can be planned without knowing
+        return (f"the shadow log was not read and GitHub did not say whether {LOG_BRANCH} exists "
+                f"({type(error).__name__})")
+    if exists:
+        return f"{LOG_BRANCH} exists but its log was not read (checkout: {checkout_outcome or 'not known'})"
+    return None
 
 
 def live_runs_busy(api: Any) -> bool:
@@ -929,9 +963,10 @@ def cards_command(
     api: Any = None,
 ) -> int:
     """
-    The cards job (section 11): settings, the halt on an unrecorded run, the
-    yield to a live run, the due lines, one GET a due post, the cards and
-    skips, the run budget, plan.json, cards.bin and the outputs.
+    The cards job (section 11): settings, the halt on a log it cannot read
+    and on an unrecorded run, the yield to a live run, the due lines, one GET
+    a due post, the cards and skips, the run budget, plan.json, cards.bin and
+    the outputs.
     """
     outputs = {"loop": "no", "record": "no"}
     today = utc_day(now)
@@ -943,6 +978,11 @@ def cards_command(
         return 0
     run_id = run_id_from_env(environ)
     api = api if api is not None else GitHubApi.from_env(environ)
+    unreadable = log_unreadable(api, paths.log_dir, (environ.get(LOG_CHECKOUT_ENV) or "").strip())
+    if unreadable:
+        _show(f"Shadow halted: {unreadable}. Nothing is planned until the log can be read.")
+        write_outputs(environ, outputs)
+        return 1
     runs_path = paths.log_dir / RUNS_FILE
     unrecorded = unrecorded_runs(api, runs_path, now=now, current_run_id=int(run_id))
     if unrecorded:

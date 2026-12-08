@@ -207,6 +207,16 @@ class Workflow(unittest.TestCase):
                     self.assertTrue("uv run python shadow.py" in step or "uv run python scripts/shadow_smoke.py" in step,
                                     step)
 
+    def test_the_plan_step_knows_whether_the_log_was_checked_out(self):
+        # The checkout of shadow-log goes on after an error (the branch is absent before the first record run),
+        # so its outcome goes to the plan step, which halts when the branch exists but was not checked out.
+        cards = steps(self.jobs["cards"])
+        [log] = [step for step in cards if field(step, "ref") == "shadow-log"]
+        self.assertEqual((field(log, "id"), field(log, "continue-on-error")), ("log", "true"))
+        [plan] = [step for step in cards if field(step, "id") == "cards"]
+        self.assertIn(f"          {shadow.LOG_CHECKOUT_ENV}: ${{{{ steps.log.outcome }}}}\n", plan + "\n")
+        self.assertLess(cards.index(log), cards.index(plan))
+
     def test_permissions_and_credentials(self):
         self.assertIn("\npermissions: {}\n", self.body)
         expected = {

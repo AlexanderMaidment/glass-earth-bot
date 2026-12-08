@@ -44,6 +44,7 @@ import json
 import re
 import shutil
 import unittest
+import urllib.error
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -268,13 +269,26 @@ class FakePosts:
 
 
 class FakeGitHub:
-    """Stands in for GitHubApi: the live workflows' runs, and this workflow's runs and jobs."""
+    """
+    Stands in for GitHubApi: the live workflows' runs, this workflow's runs and jobs, and its branches. The
+    shadow-log branch exists once a record job has succeeded (it pushed), or when branches names it.
+    """
 
-    def __init__(self, *, live=None, runs=None, jobs=None):
+    def __init__(self, *, live=None, runs=None, jobs=None, branches=(), branch_error=None):
         self.live = live or {}
         self.runs = runs or []
         self.job_lists = jobs or {}
+        self.branches = set(branches)
+        self.branch_error = branch_error
         self.calls = []
+
+    def branch_exists(self, branch):
+        self.calls.append(("branch", branch))
+        if self.branch_error is not None:
+            raise self.branch_error
+        pushed = any(job.get("name") == "record" and job.get("conclusion") == "success"
+                     for jobs in self.job_lists.values() for job in jobs)
+        return branch in self.branches or (branch == shadow.LOG_BRANCH and pushed)
 
     def workflow_runs(self, workflow, *, created_since=None, per_page=100, max_pages=6):
         self.calls.append(("runs", workflow, created_since))
@@ -871,6 +885,64 @@ class Yielding(ShadowCase):
                 self.assertEqual(self.shown[-1], "Shadow: a live run was queued while the posts were read, "
                                                  "so nothing is planned (1 post(s) read).")
                 self.assertFalse((self.handoff / shadow.PLAN_FILE).exists())
+
+    def test_a_log_that_was_not_read_halts_unless_its_branch_is_absent(self):
+        """A failed checkout of shadow-log must not read as "no log yet": the caps and the shadowed ids are there."""
+        halted = "Shadow halted: shadow-log exists but its log was not read (checkout: {}). " \
+                 "Nothing is planned until the log can be read."
+        cases = {
+            # name: (log folder there, checkout outcome, GitHub fake, halts)
+            "the first run: no branch yet": (False, "failure", FakeGitHub(), False),
+            "checkout failed, branch there": (False, "failure", FakeGitHub(branches={"shadow-log"}), True),
+            "no folder, outcome not known": (False, "", FakeGitHub(branches={"shadow-log"}), True),
+            "a record job pushed the branch": (
+                False, "", FakeGitHub(jobs={555: [{"name": "record", "conclusion": "success"}]}), True),
+            "GitHub cannot say": (False, "failure", FakeGitHub(branch_error=ConnectionRefusedError("SYNTHETIC")), True),
+            "folder there, checkout failed": (True, "failure", FakeGitHub(branches={"shadow-log"}), True),
+            "folder there, checkout succeeded": (True, "success", FakeGitHub(branches={"shadow-log"}), False),
+        }
+        for name, (folder, outcome, github, halts) in cases.items():
+            with self.subTest(name):
+                self.fresh()
+                self.post(*lines_for("binary"))
+                if folder:
+                    self.log_dir.mkdir(parents=True)
+                env = self.env(**{shadow.LOG_CHECKOUT_ENV: outcome})
+                code, fake, _ = self.cards([load_post("binary")], env=env, github=github)
+                if halts:
+                    self.assertEqual((code, fake.calls), (1, []))
+                    self.assertEqual(self.outputs(), {"loop": "no", "record": "no"})
+                    self.assertTrue(self.shown[-1].startswith("Shadow halted: "), self.shown[-1])
+                    self.assertFalse((self.handoff / shadow.PLAN_FILE).exists())
+                else:
+                    self.assertEqual((code, fake.read_ids()), (0, [601]))
+                    self.assertEqual(self.outputs(), {"loop": "yes", "record": "yes"})
+                self.assertEqual(("branch", "shadow-log") in github.calls, not (folder and outcome == "success"))
+        self.assertEqual(self.shown[-1], "Shadow plan: 1 due, 0 left for a later run, 0 skipped, 1 post(s) read, "
+                                         "run budget US$1.50.")
+        self.fresh()
+        self.post(*lines_for("binary"))
+        self.cards([load_post("binary")], env=self.env(**{shadow.LOG_CHECKOUT_ENV: "failure"}),
+                   github=FakeGitHub(branches={"shadow-log"}))
+        self.assertEqual(self.shown[-1], halted.format("failure"))
+
+        # The real client asks for the branch; 404 means it does not exist, and any other failure raises.
+        answers = []
+
+        def opener(request, timeout):
+            answers.append(request.full_url)
+            status = statuses.pop(0)
+            if status != 200:
+                raise urllib.error.HTTPError(request.full_url, status, "SYNTHETIC", {}, None)
+            return io.BytesIO(json.dumps({"name": "shadow-log"}).encode("utf-8"))
+
+        api = shadow.GitHubApi(token="SYNTHETIC-github-token", repository="synthetic/bot", opener=opener)
+        statuses = [200, 404, 500]
+        self.assertTrue(api.branch_exists("shadow-log"))
+        self.assertFalse(api.branch_exists("shadow-log"))
+        with self.assertRaises(urllib.error.HTTPError):
+            api.branch_exists("shadow-log")
+        self.assertEqual(answers, ["https://api.github.com/repos/synthetic/bot/branches/shadow-log"] * 3)
 
     def test_unrecorded_run_halts_until_recovered(self):
         self.post(*lines_for("binary"))
