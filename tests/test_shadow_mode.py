@@ -841,6 +841,37 @@ class Yielding(ShadowCase):
         with self.assertRaises(shadow.ShadowSettingError):
             shadow.GitHubApi.from_env({})
 
+    def test_no_read_once_a_live_run_is_queued_between_reads(self):
+        names = ("binary", "numeric", "date")
+        queued = {"run_bot_on_tournament.yaml": [{"id": 2, "status": "queued"}]}
+        for when in ("after the first read", "in the gap before the second read"):
+            with self.subTest(when):
+                self.fresh()
+                self.post(*lines_for(*names))
+                github = FakeGitHub()
+                fake = FakePosts([load_post(name) for name in names])
+                get, sleep = fake.get, fake.sleep
+
+                def queued_get(url, **kwargs):
+                    response = get(url, **kwargs)
+                    if when == "after the first read":
+                        github.live = queued
+                    return response
+
+                def queued_sleep(seconds):
+                    sleep(seconds)
+                    github.live = queued
+
+                fake.get = queued_get
+                if when != "after the first read":
+                    fake.sleep = queued_sleep
+                code, fake, _ = self.cards(fake, github=github)
+                self.assertEqual((code, fake.read_ids()), (0, [601]))
+                self.assertEqual(self.outputs(), {"loop": "no", "record": "no"})
+                self.assertEqual(self.shown[-1], "Shadow: a live run was queued while the posts were read, "
+                                                 "so nothing is planned (1 post(s) read).")
+                self.assertFalse((self.handoff / shadow.PLAN_FILE).exists())
+
     def test_unrecorded_run_halts_until_recovered(self):
         self.post(*lines_for("binary"))
         runs = [

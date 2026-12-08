@@ -272,6 +272,10 @@ class MetaculusStopped(RuntimeError):
     """Metaculus answered 403 or 429, so no further request is made."""
 
 
+class LiveRunBusy(RuntimeError):
+    """A live run was queued or running before a Metaculus read, so the cards job reads no more and plans nothing."""
+
+
 @dataclass(frozen=True)
 class ShadowSettings:
     """Every shadow setting (A1 design, section 5). Unset means off, or nothing starts."""
@@ -517,14 +521,18 @@ class MetaculusReader:
         self.stopped: str | None = None
         self._last: float | None = None
 
-    def post(self, post_id: int) -> dict[str, Any] | None:
-        """The post's JSON, or None when it could not be read (or the reader has stopped)."""
-        if self.stopped is not None:
-            return None
+    def wait_turn(self) -> None:
+        """Waits until gap_s has passed since the last request."""
         if self._last is not None:
             wait = self.gap_s - (self.clock() - self._last)
             if wait > 0:
                 self.sleep(wait)
+
+    def post(self, post_id: int) -> dict[str, Any] | None:
+        """The post's JSON, or None when it could not be read (or the reader has stopped)."""
+        if self.stopped is not None:
+            return None
+        self.wait_turn()
         self.requests += 1
         try:
             response = self._get(
@@ -661,13 +669,19 @@ def due_reason(question: MetaculusQuestion, *, now: datetime, season: Season) ->
 
 
 def plan_cards(
-    due_lines: Sequence[Mapping[str, Any]], *, reader: MetaculusReader, now: datetime, season: Season
+    due_lines: Sequence[Mapping[str, Any]],
+    *,
+    reader: MetaculusReader,
+    now: datetime,
+    season: Season,
+    busy: Callable[[], bool] = lambda: False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """
     One GET a due post: its questions parsed after strip_crowd_json, then
     carded when due (a group's posted sub-question; a conditional's one card
     for its four ids) or listed as skipped with a reason code. A post that
-    could not be read stays due for a later run.
+    could not be read stays due for a later run. Before each GET, once the
+    gap since the last has passed, busy() is asked; LiveRunBusy when it is.
     """
     by_post: dict[int, list[int]] = {}
     skipped: list[dict[str, Any]] = []
@@ -679,6 +693,10 @@ def plan_cards(
         by_post.setdefault(post_id, []).append(line["question_id"])
     cards: list[dict[str, Any]] = []
     for post_id, ids in by_post.items():
+        if reader.stopped is None:
+            reader.wait_turn()
+            if busy():
+                raise LiveRunBusy(f"a live run was queued or running before post {post_id} was read")
         post = reader.post(post_id)
         if post is None:
             continue
@@ -976,7 +994,15 @@ def cards_command(
         write_outputs(environ, outputs)
         return 0
     reader = reader if reader is not None else MetaculusReader(token=environ.get("METACULUS_TOKEN"))
-    cards, skipped = plan_cards(due_lines, reader=reader, now=now, season=settings.season)
+    try:
+        cards, skipped = plan_cards(
+            due_lines, reader=reader, now=now, season=settings.season, busy=lambda: live_runs_busy(api)
+        )
+    except LiveRunBusy:
+        _show(f"Shadow: a live run was queued while the posts were read, so nothing is planned "
+              f"({reader.requests} post(s) read).")
+        write_outputs(environ, outputs)
+        return 0
     budget = budget_for(len(cards))
     planned = cards if budget >= SHADOW_QUESTION_CAP_USD else []
     plan = {
