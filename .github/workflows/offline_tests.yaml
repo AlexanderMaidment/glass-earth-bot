@@ -51,3 +51,9 @@ jobs:
             grep -E '^(Ran |FAILED|FAIL: |ERROR: )' "$log" || true
             exit 1
           fi
+      - name: Check the change log
+        # L7: fails when a prompt or a model id changed and CHANGES.md has no
+        # dated line with the new fingerprint (scripts/check_changes.py). It
+        # reads files only, and runs even when a test failed.
+        if: ${{ !cancelled() }}
+        run: uv run --locked python scripts/check_changes.py
