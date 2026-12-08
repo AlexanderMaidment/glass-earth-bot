@@ -10,9 +10,19 @@ that adapts its code starts with a two-line notice that names the source file an
 | Our file | Adapted in part from (nostreambot, commit 2ceefed) |
 |---|---|
 | python_tool.py | metaculus_bot/research/agentic/python_tool.py |
+| agent_loop.py | metaculus_bot/research/agentic/loop.py, loop_state.py, llm.py, driver_prompt.py and tool_schemas.py |
 
 What python_tool.py takes from it: running model-written code in a separate python3 with -I, in new
 namespaces from unshare with no network, with a reduced environment, reading the output in chunks up
 to a cap, and killing the run at its time limit or when it is cancelled. The sudo sandbox around it
 (a read-only root, tmpfs mounts, the user nobody, prlimit limits), the probe that checks it, and the
 switch that keeps it off by default are new.
+
+What agent_loop.py takes from it: the shape of each model request (cache marks on the system message and the
+last message, the provider pinned with no fallbacks, parallel tool calls, the reasoning effort passed through,
+no temperature), the replay of each assistant message with its reasoning details or thinking blocks exactly as
+they came, the tool schema shape, three prompt rules (the batching rule and the compute-from-primary-data rule
+word for word, the no-forecast-during-research rule cut to what applies), one nudge for a turn with no tool
+call, and "Tool call cancelled." for a call left unanswered. The limits (calls, time and money, each leaving
+room for the forecast), the question cap on the meter, the final turn through the live forecast functions and
+everything about shadow mode are new.

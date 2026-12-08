@@ -1389,3 +1389,199 @@ def spend_log_paths(github_actions: bool | None = None) -> tuple[Path, list[Path
     if github_actions:
         return SPEND_LOG_PATH, [SPEND_LOG_PATH]
     return LOCAL_SPEND_LOG_PATH, [SPEND_LOG_PATH, LOCAL_SPEND_LOG_PATH]
+
+
+# ---------------------------------------------------------------- the shadow (A1)
+#
+# The research loop runs in shadow (agent_loop.py, shadow.py): after the live
+# path has posted on a question, the loop forecasts it too and seals what it
+# found. It posts nothing. It books against its own spend log and its own
+# caps (ShadowSpendMeter below, and the shadow caps further down), never
+# against forecasts/spend.jsonl or the live daily cap. Everything here is new
+# and nothing above calls it.
+
+# The run mode on every shadow spend line. It is not a forecast run mode, so
+# a shadow line can never count as a live run's spending.
+SHADOW_RUN_MODE = "shadow"
+# (rule) A five-minute prompt-cache write costs 1.25 times the input price
+# (Anthropic's pricing; OpenRouter passes it on). The shadow's worst case
+# counts every prompt token at that price, so a call is covered whatever the
+# cache does.
+CACHE_WRITE_SHARE = Decimal("1.25")
+# (rule) PT-A: the loop may spend at most US$1.50 on a question.
+SHADOW_QUESTION_CAP_USD = Decimal("1.50")
+
+
+class QuestionCapReached(SpendCapReached):
+    """A shadow call was refused: no question was running, or it could take its question past the question cap."""
+
+
+def worst_case_cached_call_cost(
+    model: str,
+    prompt_tokens: int,
+    max_output_tokens: int,
+    max_searches: int = 0,
+) -> Decimal:
+    """
+    The most one call can cost when every prompt token may be a cache write:
+    the prompt at CACHE_WRITE_SHARE times the input price, every output
+    token, every search. Never less than worst_case_call_cost.
+    """
+    price = price_for(model)
+    prompt_price, completion_price = price.per_token(prompt_tokens)
+    cost = (
+        Decimal(prompt_tokens) * prompt_price * CACHE_WRITE_SHARE
+        + Decimal(max_output_tokens) * completion_price
+    )
+    if max_searches:
+        cost += Decimal(max_searches) * price.web_search
+    return cost
+
+
+def safe_token_estimate(text: str) -> int:
+    """
+    A token count that errs high on any script: a third of the ASCII
+    characters (English runs near four to a token), one for every other
+    character, and 50 for the message framing.
+    """
+    ascii_characters = sum(1 for character in text if ord(character) < 128)
+    return math.ceil(ascii_characters / 3) + (len(text) - ascii_characters) + 50
+
+
+class ShadowSpendMeter(SpendMeter):
+    """
+    The shadow's meter. Its cap is the run budget (shadow.py works it out from
+    the shadow's own daily and total caps), it reads and writes only its own
+    log, and it adds the question cap: every call is made inside a running
+    question (shadow_question), and a call whose worst case could take that
+    question past the cap is refused before it is made (QuestionCapReached).
+    A call outside a question is refused too.
+
+    The run budget does not start again at midnight (refresh_day does
+    nothing): a run is held to the budget it started with.
+    """
+
+    def __init__(
+        self,
+        *,
+        run_budget: Decimal,
+        log_path: Path,
+        question_cap: Decimal = SHADOW_QUESTION_CAP_USD,
+        at_once: int = 1,
+        clock: Callable[[], datetime] = _now,
+        dry_run: bool = False,
+    ) -> None:
+        for amount in (run_budget, question_cap):
+            if not isinstance(amount, Decimal) or not amount.is_finite() or amount < ZERO:
+                raise ValueError("The run budget and the question cap must be Decimal amounts, zero or more")
+        if isinstance(at_once, bool) or not isinstance(at_once, int) or at_once < 1:
+            raise ValueError("at_once must be a whole number from 1")
+        super().__init__(
+            cap=run_budget,
+            reserve=ZERO,
+            log_path=log_path,
+            read_paths=[log_path],
+            run_mode=SHADOW_RUN_MODE,
+            dry_run=dry_run,
+            clock=clock,
+            side_allowance=None,
+        )
+        self.question_cap = question_cap
+        self.max_questions_at_once = at_once
+
+    def refresh_day(self) -> None:
+        """Nothing: the run budget is the run's, whatever the UTC day (the base class would start it again)."""
+        return None
+
+    def _own_hold(self) -> QuestionHold | None:
+        tag = current_question.get()
+        if tag is None:
+            return None
+        return self._holds.get(_tag_key(tag))
+
+    def _ensure_affordable(self, amount: Decimal, model: str, purpose: str) -> Decimal:
+        hold = self._own_hold()
+        if hold is None:
+            self._record_refusal(amount, model, purpose)
+            raise QuestionCapReached(
+                f"Refused a {purpose} call to {price_key(model)}: the shadow makes calls only inside a running question."
+            )
+        if hold.booked + hold.in_flight + amount > self.question_cap:
+            self._record_refusal(amount, model, purpose)
+            left = max(ZERO, self.question_cap - hold.booked - hold.in_flight)
+            raise QuestionCapReached(
+                f"Refused a {purpose} call to {price_key(model)}: it could cost up to "
+                f"US${money_display(amount)}, and its question has US${money_display(left)} left of its "
+                f"US${money_display(self.question_cap)} cap."
+            )
+        return super()._ensure_affordable(amount, model, purpose)
+
+    @contextmanager
+    def shadow_question(self, tag: QuestionTag) -> Iterator[None]:
+        """
+        Held while the loop works on one question. It starts only when the
+        whole question cap fits in what is left of the run budget, after what
+        is spent, in flight and held by the questions already running; the
+        check and the registration happen together, under the lock.
+        """
+        with self._lock:
+            if len(self._holds) >= self.max_questions_at_once:
+                raise QuestionCapReached(
+                    f"At most {self.max_questions_at_once} questions run at once in the shadow."
+                )
+            committed = self.counted_today + self.in_flight + self.held
+            if committed + self.question_cap > self.cap:
+                raise QuestionCapReached(
+                    f"The shadow's run budget has US${money_display(max(ZERO, self.cap - committed))} left, "
+                    f"under one question's US${money_display(self.question_cap)} cap."
+                )
+            token = current_question.set(tag)
+            running = self.question_running(
+                reservation=self.question_cap, worst_case=self.question_cap, whole=True
+            )
+            try:
+                running.__enter__()
+            except BaseException:
+                current_question.reset(token)
+                raise
+        try:
+            yield
+        finally:
+            try:
+                running.__exit__(None, None, None)
+            finally:
+                current_question.reset(token)
+
+    def question_room(self) -> Decimal:
+        """What the current question may still spend: its cap less what it has booked and has in flight."""
+        hold = self._own_hold()
+        if hold is None:
+            return ZERO
+        return max(ZERO, self.question_cap - hold.booked - hold.in_flight)
+
+    def held_worst_case(self) -> Decimal:
+        """What the running questions may still spend at most: each one's cap not yet booked or in flight."""
+        with self._lock:
+            return self.held
+
+    def settle(self, reservation: Reservation, usage: CallUsage) -> Decimal | None:
+        """
+        As the base meter books a call, except that a cost worked out from the
+        tokens (no reported cost came back) counts every uncached prompt token
+        as a cache write (CACHE_WRITE_SHARE), so the question cap stays a
+        bound whatever the cache did.
+        """
+        cost, source = cost_of_call(reservation.model, usage)
+        if source == "calculated_from_tokens" and cost is not None and usage.prompt_tokens is not None:
+            prompt_price, _ = price_for(reservation.model).per_token(usage.prompt_tokens)
+            uncached = max(usage.prompt_tokens - (usage.cached_prompt_tokens or 0), 0)
+            cost += Decimal(uncached) * prompt_price * (CACHE_WRITE_SHARE - 1)
+            source = "calculated_as_cache_writes"
+        self._finish(reservation, cost, source, outcome="ok", usage=usage)
+        return cost
+
+    def settle_fixed(self, reservation: Reservation, cost: Decimal, *, source: str = "fixed_price") -> None:
+        """Books a call at a set price (a search priced by the call, not by tokens)."""
+        if not isinstance(cost, Decimal) or not cost.is_finite() or cost < ZERO:
+            raise ValueError("A fixed price must be a Decimal amount, zero or more")
+        self._finish(reservation, cost, source, outcome="ok", usage=CallUsage(None, None, None, None))
