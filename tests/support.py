@@ -166,6 +166,8 @@ class SyntheticModels:
         # as a string, instead of the default of US$0.001 per 1,000 tokens.
         self.cost_by_model: dict[str, str] = {}
         self.fail_models: set[str] = set()
+        # What the research model answers; a test may replace it.
+        self.research_answer = "SYNTHETIC research: nothing decisive has happened yet."
 
     # Synthetic token counts: 1 token per 4 characters, at least 10.
     @staticmethod
@@ -235,7 +237,7 @@ class SyntheticModels:
         if model in self.fail_models:
             raise RuntimeError("SYNTHETIC model failure")
         if "You are an assistant to a superforecaster" in prompt:
-            answer = "SYNTHETIC research: nothing decisive has happened yet."
+            answer = self.research_answer
         elif "Please summarize the following research" in prompt:
             answer = "SYNTHETIC research summary."
         elif "You are a data analyst helping to convert text into structured data" in prompt:

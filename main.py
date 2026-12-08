@@ -3,6 +3,7 @@ import asyncio
 import logging
 import math
 import os
+import re
 import statistics
 import sys
 from collections import Counter
@@ -366,6 +367,82 @@ def _question_for_prompt(question: MetaculusQuestion) -> str:
     if dates:
         text += "\n\n" + ", and ".join(dates) + "."
     return text
+
+
+# Printed for a question field Metaculus left empty, such as a missing unit.
+NOT_STATED = "not stated"
+# A research line holding a Metaculus address is dropped before any model
+# reads the research (R1a): the forecast must not lean on Metaculus's own
+# forecast for the question.
+_METACULUS_ADDRESS = re.compile(r"metaculus\.com", re.IGNORECASE)
+
+
+def _stated(text: str | None) -> str:
+    """A question field as the prompts print it: its text, or "not stated"."""
+    return text.strip() if isinstance(text, str) and text.strip() else NOT_STATED
+
+
+def _criteria_for_prompt(question: MetaculusQuestion) -> str:
+    """
+    The resolution criteria and the fine print, as every prompt holds them
+    (R1a), with the reminder that the criteria are not yet satisfied: without
+    it a model may treat the question as decided.
+    """
+    return (
+        "This question's outcome will be determined by the specific criteria below. "
+        "These criteria have not yet been satisfied:\n"
+        f"{_stated(question.resolution_criteria)}\n\n"
+        f"Fine print:\n{_stated(question.fine_print)}"
+    )
+
+
+def _today_for_prompt(now: datetime) -> str:
+    """Today's date in UTC, for every prompt (R1a). The runner's own clock zone does not count."""
+    return f"Today is {now.astimezone(timezone.utc).strftime('%Y-%m-%d')} (UTC)."
+
+
+def _unit_for_prompt(question: MetaculusQuestion) -> str:
+    return _stated(getattr(question, "unit_of_measure", None))
+
+
+def _bound_messages(question: NumericQuestion | DateQuestion) -> tuple[str, str]:
+    """The upper and lower bound in words, with the unit; a missing unit says so."""
+    if isinstance(question, NumericQuestion):
+        upper_bound_number = (
+            question.nominal_upper_bound if question.nominal_upper_bound is not None else question.upper_bound
+        )
+        lower_bound_number = (
+            question.nominal_lower_bound if question.nominal_lower_bound is not None else question.lower_bound
+        )
+        unit = _unit_for_prompt(question)
+        unit_text = f" (unit {NOT_STATED})" if unit == NOT_STATED else f" {unit}"
+    elif isinstance(question, DateQuestion):
+        upper_bound_number = question.upper_bound.date().isoformat()
+        lower_bound_number = question.lower_bound.date().isoformat()
+        unit_text = ""
+    else:
+        raise ValueError(f"No bounds on a {type(question).__name__}")
+    if question.open_upper_bound:
+        upper = f"The question creator thinks the number is likely not higher than {upper_bound_number}{unit_text}."
+    else:
+        upper = f"The outcome can not be higher than {upper_bound_number}{unit_text}."
+    if question.open_lower_bound:
+        lower = f"The question creator thinks the number is likely not lower than {lower_bound_number}{unit_text}."
+    else:
+        lower = f"The outcome can not be lower than {lower_bound_number}{unit_text}."
+    return upper, lower
+
+
+def _without_metaculus_lines(research: str) -> tuple[str, int]:
+    """The research without its lines that hold a metaculus.com address, and how many went."""
+    kept: list[str] = []
+    dropped = 0
+    for line in research.split("\n"):
+        if _METACULUS_ADDRESS.search(line):
+            dropped += 1
+        else:
+            kept.append(line)
+    return "\n".join(kept), dropped
 
 
 def _question_tag(question: MetaculusQuestion) -> QuestionTag:
@@ -2255,16 +2332,30 @@ class GlassEarthBot(ForecastBot):
                 research = ""
             else:
                 research = await self.get_llm("researcher", "llm").invoke(prompt)
+            research, dropped = _without_metaculus_lines(research)
+            if dropped:
+                logger.info(f"Dropped {dropped} research line(s) holding a metaculus.com address for {question.page_url}")
             logger.info(f"Found Research for URL {question.page_url}:\n{research}")
             return research
 
     @staticmethod
     def _get_research_prompt(
-        question: MetaculusQuestion, researcher: str | GeneralLlm
+        question: MetaculusQuestion, researcher: str | GeneralLlm, now: datetime | None = None
     ) -> str:
+        """
+        The research prompt: the question with its dates, criteria and fine
+        print, today's date in UTC, and for a numeric or date question its
+        unit and bounds (R1a). It asks for the latest value with its date,
+        and for nothing from Metaculus on the question.
+        """
         if GeneralLlm.to_model_name(researcher) == "asknews/news-summaries":
             return question.question_text
 
+        quantity = ""
+        if isinstance(question, (NumericQuestion, DateQuestion)):
+            upper, lower = _bound_messages(question)
+            unit = "dates" if isinstance(question, DateQuestion) else _unit_for_prompt(question)
+            quantity = f"\n\nThe answer is given in: {unit}. {lower} {upper}"
         prompt = clean_indents(
             f"""
             You are an assistant to a superforecaster.
@@ -2273,12 +2364,14 @@ class GlassEarthBot(ForecastBot):
             You do not produce forecasts yourself.
 
             Question:
-            {_question_for_prompt(question)}
+            {_question_for_prompt(question)}{quantity}
 
-            This question's outcome will be determined by the specific criteria below:
-            {question.resolution_criteria}
+            {_criteria_for_prompt(question)}
 
-            {question.fine_print}
+            {_today_for_prompt(now if now is not None else _utc_now())}
+
+            If the question is about a number, a count, a price or a date, give its latest published value, with the date that value is for and its source.
+            Do not look up or report any forecast for this question from Metaculus or its community, and cite no Metaculus page.
             """
         )
         return prompt
@@ -2299,16 +2392,13 @@ class GlassEarthBot(ForecastBot):
             {question.background_info}
 
 
-            This question's outcome will be determined by the specific criteria below. These criteria have not yet been satisfied:
-            {question.resolution_criteria}
-
-            {question.fine_print}
+            {_criteria_for_prompt(question)}
 
 
             Your research assistant says:
             {research}
 
-            Today is {datetime.now().strftime("%Y-%m-%d")}.
+            {_today_for_prompt(self.clock())}
 
             Write your reasoning in these steps, in this order:
             1. Reference class and base rate. Choose a reference class of comparable past cases. Say what the class is, roughly how many cases it covers, and how often such cases ended in Yes. Write this as "Base rate: XX%" before you consider anything specific to this question. If no close class exists, use the nearest one and say how well it fits.
@@ -2374,15 +2464,13 @@ class GlassEarthBot(ForecastBot):
             Background:
             {question.background_info}
 
-            {question.resolution_criteria}
-
-            {question.fine_print}
+            {_criteria_for_prompt(question)}
 
 
             Your research assistant says:
             {research}
 
-            Today is {datetime.now().strftime("%Y-%m-%d")}.
+            {_today_for_prompt(self.clock())}
 
             Write your reasoning in these steps, in this order:
             1. Reference class and base rate. Choose a reference class of comparable past cases. Say what the class is, roughly how many cases it covers, and how often outcomes like each option happened. Give these base rates in a sentence, before you consider anything specific to this question.
@@ -2466,16 +2554,14 @@ class GlassEarthBot(ForecastBot):
             Background:
             {question.background_info}
 
-            {question.resolution_criteria}
+            {_criteria_for_prompt(question)}
 
-            {question.fine_print}
-
-            Units for answer: {question.unit_of_measure if question.unit_of_measure else "Not stated (please infer this)"}
+            Units for answer: {_unit_for_prompt(question)}
 
             Your research assistant says:
             {research}
 
-            Today is {datetime.now().strftime("%Y-%m-%d")}.
+            {_today_for_prompt(self.clock())}
 
             {lower_bound_message}
             {upper_bound_message}
@@ -2561,14 +2647,12 @@ class GlassEarthBot(ForecastBot):
             Background:
             {question.background_info}
 
-            {question.resolution_criteria}
-
-            {question.fine_print}
+            {_criteria_for_prompt(question)}
 
             Your research assistant says:
             {research}
 
-            Today is {datetime.now().strftime("%Y-%m-%d")}.
+            {_today_for_prompt(self.clock())}
 
             {lower_bound_message}
             {upper_bound_message}
@@ -2664,33 +2748,7 @@ class GlassEarthBot(ForecastBot):
     def _create_upper_and_lower_bound_messages(
         self, question: NumericQuestion | DateQuestion
     ) -> tuple[str, str]:
-        if isinstance(question, NumericQuestion):
-            if question.nominal_upper_bound is not None:
-                upper_bound_number = question.nominal_upper_bound
-            else:
-                upper_bound_number = question.upper_bound
-            if question.nominal_lower_bound is not None:
-                lower_bound_number = question.nominal_lower_bound
-            else:
-                lower_bound_number = question.lower_bound
-            unit_of_measure = question.unit_of_measure
-        elif isinstance(question, DateQuestion):
-            upper_bound_number = question.upper_bound.date().isoformat()
-            lower_bound_number = question.lower_bound.date().isoformat()
-            unit_of_measure = ""
-        else:
-            raise ValueError()
-
-        if question.open_upper_bound:
-            upper_bound_message = f"The question creator thinks the number is likely not higher than {upper_bound_number} {unit_of_measure}."
-        else:
-            upper_bound_message = f"The outcome can not be higher than {upper_bound_number} {unit_of_measure}."
-
-        if question.open_lower_bound:
-            lower_bound_message = f"The question creator thinks the number is likely not lower than {lower_bound_number} {unit_of_measure}."
-        else:
-            lower_bound_message = f"The outcome can not be lower than {lower_bound_number} {unit_of_measure}."
-        return upper_bound_message, lower_bound_message
+        return _bound_messages(question)
 
     ##################################### CONDITIONAL QUESTIONS #####################################
 
