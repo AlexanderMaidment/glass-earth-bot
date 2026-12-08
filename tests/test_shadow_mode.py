@@ -1775,6 +1775,7 @@ class Isolation(ShadowCase):
         files = [
             "python_tool.py", "pta_readout.py", "agent_loop.py", "web_tools.py", "shadow.py", "shadow_seal.py",
             "scripts/pta_readout.py", "scripts/shadow_keypair.py", "scripts/shadow_log.sh",
+            "scripts/shadow_smoke.py", "tests/fixtures/shadow/smoke_cards.json",
             ".github/workflows/shadow_loop.yaml", "third_party/nostreambot/NOTICE.md",
         ]
         key_shaped = re.compile(r"sk-or-v1-[0-9a-f]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|\bsk-[A-Za-z0-9_-]{20,}")

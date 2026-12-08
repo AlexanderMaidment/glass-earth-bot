@@ -1625,48 +1625,37 @@ def _news_search(settings: ShadowSettings, environ: Mapping[str, str], meter: Sh
     )
 
 
-def loop_command(
+def run_in_shadow(
     environ: Mapping[str, str],
+    settings: ShadowSettings,
     *,
-    plan_path: Path,
-    cards_path: Path,
+    cards: Sequence[dict[str, Any]],
+    budget: Decimal,
     out_dir: Path,
-    now_utc: Callable[[], datetime] | None = None,
+    run_id: str,
+    at_once: int,
+    now_utc: Callable[[], datetime],
     complete: Callable[..., Awaitable[Any]] = metered_completion,
     toolbox_factory: Callable[[ShadowSpendMeter], Callable[[], Any]] | None = None,
     credit_fetch: Callable[[str], dict[str, Any]] | None = None,
     python_status: python_tool.SandboxStatus | None = None,
     runner_loop: Callable[[Awaitable[Any]], Any] | None = None,
-) -> int:
+) -> tuple[list[Outcome], ShadowSpendMeter]:
     """
-    The loop job: open the cards, then run them in shadow (ShadowRunner),
-    writing each outcome to out/ as it ends. The fakes the tests give stand
-    in for the model, the tools and OpenRouter's key check.
+    Runs the cards in shadow (ShadowRunner), at most at_once at a time, under
+    the run budget, the question cap and the credit floor, each outcome sealed
+    and written to out_dir as it ends. The loop job and the smoke test
+    (scripts/shadow_smoke.py) both run their cards here.
     """
-    now_utc = now_utc if now_utc is not None else (lambda: datetime.now(timezone.utc))
-    settings = settings_from_env(environ)
-    missing = settings.missing_for_loop()
-    if missing:
-        _show("Shadow loop: nothing started: " + "; ".join(missing) + ".")
-        return 1
-    run_id = run_id_from_env(environ)
-    plan = json.loads(plan_path.read_text(encoding="utf-8"))
-    if str(plan.get("run_id")) != run_id:
-        _show("Shadow loop: the plan is for another run.")
-        return 1
-    assert settings.handoff_key is not None and settings.seal_public_key is not None
-    handoff = open_handoff(cards_path.read_bytes(), settings.handoff_key, run_id)
-    cards = [card for card in handoff.get("cards", []) if isinstance(card, dict)]
-    budget = to_decimal(plan.get("run_budget_usd"))
+    if settings.seal_public_key is None:
+        raise ShadowSettingError(f"{shadow_seal.PUBLIC_KEY_ENV} is unset")
     out_dir.mkdir(parents=True, exist_ok=True)
-    meter = ShadowSpendMeter(
-        run_budget=budget, log_path=out_dir / SPEND_FILE, at_once=settings.parallel, clock=now_utc
-    )
+    meter = ShadowSpendMeter(run_budget=budget, log_path=out_dir / SPEND_FILE, at_once=at_once, clock=now_utc)
     alerts = QuietAlertBook(
         path=out_dir / ALERTS_FILE, run_mode=SHADOW_RUN_MODE, dry_run=False, github_actions=False,
         enabled=True, out=lambda line: None, clock=now_utc,
     )
-    forecaster = ShadowForecaster(meter=meter, alerts=alerts, clock=now_utc, parallel=settings.parallel)
+    forecaster = ShadowForecaster(meter=meter, alerts=alerts, clock=now_utc, parallel=at_once)
     limits = LoopLimits(effort=settings.effort)
     writer = OutcomeWriter(
         out_dir,
@@ -1712,7 +1701,7 @@ def loop_command(
             toolbox_factory=factory,
             meter=meter,
             limits=limits,
-            at_once=settings.parallel,
+            at_once=at_once,
             clock=loop.time,
             sleep=asyncio.sleep,
             credit_ok=credit_ok,
@@ -1728,7 +1717,57 @@ def loop_command(
             if client is not None:
                 await client.aclose()
 
-    outcomes = (runner_loop or asyncio.run)(go())
+    return (runner_loop or asyncio.run)(go()), meter
+
+
+def loop_command(
+    environ: Mapping[str, str],
+    *,
+    plan_path: Path,
+    cards_path: Path,
+    out_dir: Path,
+    now_utc: Callable[[], datetime] | None = None,
+    complete: Callable[..., Awaitable[Any]] = metered_completion,
+    toolbox_factory: Callable[[ShadowSpendMeter], Callable[[], Any]] | None = None,
+    credit_fetch: Callable[[str], dict[str, Any]] | None = None,
+    python_status: python_tool.SandboxStatus | None = None,
+    runner_loop: Callable[[Awaitable[Any]], Any] | None = None,
+) -> int:
+    """
+    The loop job: open the cards, then run them in shadow (ShadowRunner),
+    writing each outcome to out/ as it ends. The fakes the tests give stand
+    in for the model, the tools and OpenRouter's key check.
+    """
+    now_utc = now_utc if now_utc is not None else (lambda: datetime.now(timezone.utc))
+    settings = settings_from_env(environ)
+    missing = settings.missing_for_loop()
+    if missing:
+        _show("Shadow loop: nothing started: " + "; ".join(missing) + ".")
+        return 1
+    run_id = run_id_from_env(environ)
+    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    if str(plan.get("run_id")) != run_id:
+        _show("Shadow loop: the plan is for another run.")
+        return 1
+    assert settings.handoff_key is not None and settings.seal_public_key is not None
+    handoff = open_handoff(cards_path.read_bytes(), settings.handoff_key, run_id)
+    cards = [card for card in handoff.get("cards", []) if isinstance(card, dict)]
+    budget = to_decimal(plan.get("run_budget_usd"))
+    outcomes, meter = run_in_shadow(
+        environ,
+        settings,
+        cards=cards,
+        budget=budget,
+        out_dir=out_dir,
+        run_id=run_id,
+        at_once=settings.parallel,
+        now_utc=now_utc,
+        complete=complete,
+        toolbox_factory=toolbox_factory,
+        credit_fetch=credit_fetch,
+        python_status=python_status,
+        runner_loop=runner_loop,
+    )
     counts: dict[str, int] = {}
     for outcome in outcomes:
         counts[outcome.status] = counts.get(outcome.status, 0) + 1

@@ -1,0 +1,49 @@
+{
+  "what": "Two public questions for the shadow's smoke test (scripts/shadow_smoke.py), written on 9 Dec 2026 from public FRED series. Neither is a question on a forecasting platform: no post id and no page address. Their ids, 990001 and 990002, are made up for the test.",
+  "cards": [
+    {
+      "class": "BinaryQuestion",
+      "question_text": "Will the 10-year US Treasury constant maturity yield (FRED DGS10) be above 4.00% on 29 January 2027?",
+      "id_of_post": null,
+      "page_url": null,
+      "id_of_question": 990001,
+      "resolution_criteria": "Yes if the DGS10 value FRED gives for 29 January 2027 is above 4.00. No if it is 4.00 or below. If FRED gives no value for that day, the last value before it counts.",
+      "fine_print": "Written for the shadow's smoke test from a public FRED series; not a question on any forecasting platform.",
+      "background_info": "FRED, the public data service of the Federal Reserve Bank of St. Louis, publishes the series DGS10: the market yield on US Treasury securities at 10-year constant maturity, in percent, for each business day.",
+      "unit_of_measure": null,
+      "close_time": "2027-01-28T23:00:00Z",
+      "scheduled_resolution_time": "2027-02-01T23:00:00Z",
+      "published_time": null,
+      "open_time": "2026-12-09T00:00:00Z",
+      "conditional_type": null,
+      "group_question_option": null,
+      "question_type": "binary"
+    },
+    {
+      "class": "NumericQuestion",
+      "question_text": "What will the US unemployment rate (FRED UNRATE) be for January 2027?",
+      "id_of_post": null,
+      "page_url": null,
+      "id_of_question": 990002,
+      "resolution_criteria": "The UNRATE value, in percent, that FRED gives for January 2027 when it is first published.",
+      "fine_print": "Written for the shadow's smoke test from a public FRED series; not a question on any forecasting platform.",
+      "background_info": "FRED publishes the series UNRATE: the US unemployment rate, seasonally adjusted, in percent, for each month, from the Bureau of Labor Statistics' monthly Employment Situation report.",
+      "unit_of_measure": "%",
+      "close_time": "2027-02-04T23:00:00Z",
+      "scheduled_resolution_time": "2027-02-05T23:00:00Z",
+      "published_time": null,
+      "open_time": "2026-12-09T00:00:00Z",
+      "conditional_type": null,
+      "group_question_option": null,
+      "question_type": "numeric",
+      "upper_bound": 6.0,
+      "lower_bound": 3.0,
+      "open_upper_bound": true,
+      "open_lower_bound": true,
+      "zero_point": null,
+      "cdf_size": 201,
+      "nominal_upper_bound": null,
+      "nominal_lower_bound": null
+    }
+  ]
+}

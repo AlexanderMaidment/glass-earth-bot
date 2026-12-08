@@ -5,14 +5,18 @@ its own group that never cancels, no live group and no live entry point,
 triggers that no push or pull request can start, every job off until the
 repository variable is true, each job holding only its own secrets, the
 least permissions, installs from the lock, quiet runs, uploads that are
-encrypted or content-free, and pushes only to shadow-log, never forced.
+encrypted or content-free, and pushes only to shadow-log, never forced. The
+smoke job (scripts/shadow_smoke.py) runs only when started by hand in mode
+smoke, with the OpenRouter key alone.
 """
 
 import support  # noqa: F401  isort: skip  (the repository on sys.path, every network connection refused)
 
+import importlib.util
 import os
 import re
 import shutil
+import sys
 import subprocess
 import tempfile
 import unittest
@@ -26,6 +30,7 @@ from support import REPO
 WORKFLOWS = REPO / ".github" / "workflows"
 WORKFLOW = WORKFLOWS / "shadow_loop.yaml"
 LOG_SCRIPT = REPO / "scripts" / "shadow_log.sh"
+SMOKE_SCRIPT = REPO / "scripts" / "shadow_smoke.py"
 LIVE_WORKFLOW = WORKFLOWS / "run_bot_on_tournament.yaml"
 NOW = datetime(2026, 12, 14, 9, 0, tzinfo=timezone.utc)
 
@@ -69,10 +74,35 @@ def secrets_in(block: str) -> set[str]:
     return set(re.findall(r"secrets\.([A-Z_]+)", block))
 
 
+def smoke_module():
+    """scripts/shadow_smoke.py, loaded once."""
+    if "shadow_smoke" not in sys.modules:
+        spec = importlib.util.spec_from_file_location("shadow_smoke", SMOKE_SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["shadow_smoke"] = module
+        spec.loader.exec_module(module)
+    return sys.modules["shadow_smoke"]
+
+
 class Workflow(unittest.TestCase):
     def setUp(self):
         self.body = text(WORKFLOW)
         self.jobs = jobs(self.body)
+
+    def test_parses_as_yaml(self):
+        # PyYAML comes with the locked dependencies. A plain value holding ": " fails here, as it does on GitHub.
+        import yaml
+
+        workflow = yaml.safe_load(self.body)
+        self.assertEqual(set(workflow["jobs"]), set(self.jobs))
+        self.assertEqual(set(workflow[True]), {"workflow_run", "schedule", "workflow_dispatch"})  # "on" reads as True
+        self.assertEqual(workflow["concurrency"], {"group": "glass-earth-shadow", "cancel-in-progress": False})
+        self.assertEqual(workflow["permissions"], {})
+        self.assertEqual(workflow["jobs"]["smoke"]["permissions"], {"contents": "read"})
+        for name, job in workflow["jobs"].items():
+            for step in job["steps"]:
+                if "run" in step:
+                    self.assertIsInstance(step["run"], str, name)
 
     def test_own_group_and_never_cancels(self):
         self.assertEqual(re.findall(r"^\s*group:\s*(\S+)\s*$", self.body, re.M), ["glass-earth-shadow"])
@@ -113,7 +143,7 @@ class Workflow(unittest.TestCase):
         self.assertIn("default: shadow", on)
 
     def test_every_job_is_gated_off(self):
-        self.assertEqual(set(self.jobs), {"cards", "loop", "record"})
+        self.assertEqual(set(self.jobs), {"cards", "loop", "record", "smoke"})
         cards, loop, record = self.jobs["cards"], self.jobs["loop"], self.jobs["record"]
         self.assertEqual(
             field(cards, "if"),
@@ -127,6 +157,12 @@ class Workflow(unittest.TestCase):
         # The switch is read again in Python: unset plans nothing and asks nothing.
         self.assertIn("GLASS_EARTH_SHADOW: ${{ vars.GLASS_EARTH_SHADOW }}", cards)
         self.assertIn("GLASS_EARTH_SHADOW: ${{ vars.GLASS_EARTH_SHADOW }}", loop)
+        # The smoke job runs only when started by hand in mode smoke: starting it is the yes to spend.
+        smoke = self.jobs["smoke"]
+        self.assertEqual(field(smoke, "if"), "github.event_name == 'workflow_dispatch' && inputs.mode == 'smoke'")
+        self.assertIsNone(field(smoke, "needs"))
+        self.assertNotIn("GLASS_EARTH_SHADOW:", smoke)
+        self.assertIn("--yes-spend-up-to 3.00", smoke)
 
         class Refuses:
             def __getattr__(self, name):
@@ -149,23 +185,27 @@ class Workflow(unittest.TestCase):
             {"OPENROUTER_API_KEY", "GLASS_EARTH_SHADOW_HANDOFF_KEY", "ASKNEWS_CLIENT_ID", "ASKNEWS_SECRET"},
         )
         self.assertEqual(secrets_in(self.jobs["record"]), set())
+        self.assertEqual(secrets_in(self.jobs["smoke"]), {"OPENROUTER_API_KEY"})
         # Nothing outside the jobs, and every env is a step's own.
         self.assertEqual(secrets_in(self.body[: self.body.index("\njobs:\n")]), set())
         for line in self.body.splitlines():
             if line.strip() == "env:":
                 self.assertEqual(len(line) - len(line.lstrip()), 8, line)
-        # The loop job, which reads the cards, has no Metaculus token at all.
+        # The loop job, which reads the cards, and the smoke job have no Metaculus token at all.
         self.assertNotIn("METACULUS", self.jobs["loop"])
+        self.assertNotIn("METACULUS", self.jobs["smoke"])
+        self.assertNotIn("ASKNEWS", self.jobs["smoke"])
         # AskNews's keys only while its switch is on.
         for name in ("ASKNEWS_CLIENT_ID", "ASKNEWS_SECRET"):
             self.assertIn(
                 f"{name}: ${{{{ vars.GLASS_EARTH_SHADOW_ASKNEWS == 'on' && secrets.{name} || '' }}}}", self.jobs["loop"]
             )
-        # Secrets reach only the step that runs shadow.py.
+        # Secrets reach only the step that runs shadow.py, or the smoke test.
         for job in self.jobs.values():
             for step in steps(job):
                 if secrets_in(step):
-                    self.assertIn("uv run python shadow.py", step)
+                    self.assertTrue("uv run python shadow.py" in step or "uv run python scripts/shadow_smoke.py" in step,
+                                    step)
 
     def test_permissions_and_credentials(self):
         self.assertIn("\npermissions: {}\n", self.body)
@@ -173,6 +213,7 @@ class Workflow(unittest.TestCase):
             "cards": ["contents: read", "actions: read"],
             "loop": ["contents: read"],
             "record": ["contents: write"],
+            "smoke": ["contents: read"],
         }
         for name, wanted in expected.items():
             job = self.jobs[name]
@@ -196,7 +237,7 @@ class Workflow(unittest.TestCase):
         live = text(LIVE_WORKFLOW)
         for pin in ("astral-sh/setup-uv@v10.3.0", 'version: "0.13.1"', 'python-version: "3.11"'):
             self.assertIn(pin, live)
-            self.assertEqual(self.body.count(pin), 3, pin)
+            self.assertEqual(self.body.count(pin), 4, pin)
         runs = [line.strip()[len("run: "):] for line in self.body.splitlines() if line.strip().startswith("run: ")]
         self.assertEqual(
             runs,
@@ -209,7 +250,10 @@ class Workflow(unittest.TestCase):
                 "bash code/scripts/shadow_log.sh open log",
                 'uv run python shadow.py record --plan ../handoff/plan.json --out ../out --log ../log/shadow '
                 '--loop-result "${{ needs.loop.result }}"',
-                'bash code/scripts/shadow_log.sh push log "Shadow log: run ${{ github.run_id }}"',
+                'bash code/scripts/shadow_log.sh push log "Shadow log, run ${{ github.run_id }}"',
+                "uv sync --locked",
+                "uv run python scripts/shadow_smoke.py --cards tests/fixtures/shadow/smoke_cards.json --out ../out "
+                '--public-key "$GLASS_EARTH_SHADOW_SEAL_PUBLIC_KEY" --yes-spend-up-to 3.00',
             ],
         )
         self.assertNotIn("run: |", self.body)
@@ -228,6 +272,14 @@ class Workflow(unittest.TestCase):
             shadow.main(["record", "--plan", str(Path(folder) / "missing.json"), "--out", folder, "--log", folder,
                          "--loop-result", "success"], {})
         quiet.assert_not_called()
+        # So is the smoke test; here it refuses at once, for want of its spend flag.
+        smoke = smoke_module()
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(smoke.run_log, "start_quiet") as quiet, \
+                mock.patch.object(smoke.run_log, "show"):
+            code = smoke.main(["--cards", str(Path(folder) / "missing.json"), "--out", folder, "--public-key", "x"],
+                              {"GITHUB_ACTIONS": "true"})
+        self.assertEqual(code, 2)
+        quiet.assert_called_once()
 
     def test_uploads_are_encrypted_or_content_free(self):
         uploads = []
@@ -241,12 +293,13 @@ class Workflow(unittest.TestCase):
                 ("cards", "Keep the encrypted cards", "handoff/cards.bin", "1"),
                 ("cards", "Keep the plan", "handoff/plan.json", "1"),
                 ("loop", "Keep the sealed results", "out/", "7"),
+                ("smoke", "Keep the smoke results", "out/", "7"),
             ],
         )
         artifacts = re.findall(r"^\s+name: (shadow-[a-z]+)$", self.body, re.M)
         self.assertEqual(
             artifacts, ["shadow-plan", "shadow-cards", "shadow-plan", "shadow-cards", "shadow-out", "shadow-plan",
-                        "shadow-out"]
+                        "shadow-out", "shadow-smoke"]
         )
         # The plan is ids, times, reason codes and money; the cards are encrypted
         # (tests/test_shadow_mode.py); out/ holds what the record gate checks.
@@ -267,7 +320,7 @@ class Workflow(unittest.TestCase):
         self.assertIn("for path in .gitattributes shadow/*.jsonl; do", script)
         # The workflow pushes only through the script, from the record job.
         self.assertNotIn("git push", self.body)
-        self.assertNotIn("shadow_log.sh", self.jobs["cards"] + self.jobs["loop"])
+        self.assertNotIn("shadow_log.sh", self.jobs["cards"] + self.jobs["loop"] + self.jobs["smoke"])
         self.assertEqual(self.jobs["record"].count("bash code/scripts/shadow_log.sh"), 2)
         push_step = [step for step in steps(self.jobs["record"]) if "shadow_log.sh push" in step][0]
         self.assertIn("if: always() && steps.open.outcome == 'success'", push_step)
