@@ -45,6 +45,7 @@ import re
 import shutil
 import unittest
 import urllib.error
+import urllib.parse
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -968,8 +969,8 @@ class Yielding(ShadowCase):
             "Shadow halted: earlier runs spent and were not recorded: 555. "
             "Record each with: python shadow.py recover --run-id N --log shadow.",
         )
-        # (e) 7 days back; a run that succeeded or is still running is not looked into.
-        self.assertIn(("runs", shadow.SHADOW_WORKFLOW, "2026-12-07"), github.calls)
+        # With no run recorded yet, every run is looked for; one that succeeded or is still running is not looked into.
+        self.assertIn(("runs", shadow.SHADOW_WORKFLOW, None), github.calls)
         self.assertEqual([call for call in github.calls if call[0] == "jobs"], [("jobs", 555), ("jobs", 556)])
 
         # Without its artifacts or an amount, recover records nothing.
@@ -1017,6 +1018,58 @@ class Yielding(ShadowCase):
         self.assertEqual((run["run_id"], run["outcome"], run["booked_usd"], run["run_lost_usd"]),
                          (559, "recovered", "0.40", "1.10"))
         self.assertEqual(shadow.recover_command(560, log_dir=self.log_dir, artifact_dir=artifacts, environ={}, now=NOW), 1)
+
+    def test_the_halt_lasts_however_old_the_lost_run_and_however_many_runs_follow(self):
+        lost_jobs = [{"name": "cards", "conclusion": "success"}, {"name": "loop", "conclusion": "failure"},
+                     {"name": "record", "conclusion": "failure"}]
+        halted_jobs = [{"name": "cards", "conclusion": "failure"}, {"name": "loop", "conclusion": "skipped"},
+                       {"name": "record", "conclusion": "skipped"}]
+        # (SYNTHETIC) newest first: 650 runs the lost run halted, the lost run 555 made 20 days ago, run 500,
+        # which the record job recorded on 2026-11-24, and 200 older failed runs. Run 400 was recovered by hand.
+        runs = [{"id": 10_000 - n, "status": "completed", "conclusion": "failure", "created_at": "2026-12-13T09:00:00Z"}
+                for n in range(650)]
+        runs += [{"id": 555, "status": "completed", "conclusion": "failure", "created_at": "2026-11-24T10:30:00Z"},
+                 {"id": 500, "status": "completed", "conclusion": "success", "created_at": "2026-11-24T08:00:00Z"}]
+        runs += [{"id": 499 - n, "status": "completed", "conclusion": "failure", "created_at": "2026-11-20T08:00:00Z"}
+                 for n in range(200)]
+        jobs = {run["id"]: halted_jobs for run in runs[:650]}
+        jobs[555] = lost_jobs
+        append_json_line(self.log_dir / shadow.RUNS_FILE,
+                         {"run_id": 500, "outcome": "recorded", "recorded_at_utc": "2026-11-24T10:05:00Z"})
+        append_json_line(self.log_dir / shadow.RUNS_FILE,
+                         {"run_id": 400, "outcome": "recovered", "recorded_at_utc": "2026-12-13T12:00:00Z"})
+        asked = []
+
+        def opener(request, timeout):
+            url = urllib.parse.urlparse(request.full_url)
+            query = urllib.parse.parse_qs(url.query)
+            asked.append((url.path, query))
+            if url.path.endswith("/runs"):
+                page, per_page = int(query["page"][0]), int(query["per_page"][0])
+                body = {"workflow_runs": runs[(page - 1) * per_page: page * per_page]}
+            else:
+                body = {"jobs": jobs.get(int(url.path.split("/")[-2]), [])}
+            return io.BytesIO(json.dumps(body).encode("utf-8"))
+
+        api = shadow.GitHubApi(token="SYNTHETIC-github-token", repository="synthetic/bot", opener=opener)
+        found = shadow.unrecorded_runs(api, self.log_dir / shadow.RUNS_FILE, now=NOW, current_run_id=777)
+        self.assertEqual(found, [555])
+        listings = [query for path, query in asked if path.endswith("/runs")]
+        looked_into = [int(path.split("/")[-2]) for path, _ in asked if path.endswith("/jobs")]
+        # (c) 852 runs at 100 a page: the seventh holds 555, 500 and the first runs made before the start, the
+        # day before run 500 was recorded (the recovered line does not move it). No later page is asked for,
+        # and no run made before the start is looked into.
+        self.assertEqual([query["page"] for query in listings], [[str(n)] for n in range(1, 8)])
+        self.assertTrue(all("created" not in query for query in listings))
+        self.assertEqual(sorted(looked_into), sorted([run["id"] for run in runs[:650]] + [555]))
+
+        # Through the cards job: it halts on 555 and reads no post.
+        self.post(*lines_for("binary"))
+        github = FakeGitHub(runs=runs, jobs=jobs)
+        code, fake, _ = self.cards([load_post("binary")], github=github)
+        self.assertEqual((code, fake.calls), (1, []))
+        self.assertIn(("runs", shadow.SHADOW_WORKFLOW, "2026-11-23"), github.calls)
+        self.assertIn(": 555. ", self.shown[-1])
 
 
 # ==================================================================== money

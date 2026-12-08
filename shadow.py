@@ -167,8 +167,9 @@ RATE_PAUSE_S = 600.0
 # (e) The loop job stops starting questions at 170 minutes; its step stops at
 # 195 and the job at 200 (the workflow).
 STOP_STARTING_S = 170 * 60.0
-# (e) An earlier run is checked for its record for 7 days.
-UNRECORDED_DAYS = 7
+# (e) An earlier run is looked for from the day before the newest run the record job recorded: a run
+# that waited in the group was made before that run's record, by at most its 225 minutes (the workflow).
+UNRECORDED_MARGIN = timedelta(days=1)
 # The workflows that post with the bot's Metaculus token. The cards job plans
 # nothing while a run of either is queued or running.
 LIVE_WORKFLOWS = ("run_bot_on_tournament.yaml", "run_bot_on_metaculus_cup.yaml")
@@ -766,17 +767,27 @@ class GitHubApi:
             return json.loads(response.read().decode("utf-8"))
 
     def workflow_runs(
-        self, workflow: str, *, created_since: str | None = None, per_page: int = 100, max_pages: int = 6
+        self, workflow: str, *, created_since: str | None = None, per_page: int = 100, max_pages: int | None = 6
     ) -> list[dict[str, Any]]:
+        """
+        The workflow's runs, newest first as GitHub lists them; max_pages None reads every page. A run made
+        before created_since (a UTC date) is left out, and the pages stop at the first one. The date is
+        checked here: GitHub lists at most 1,000 runs for a query that filters on it.
+        """
         runs: list[dict[str, Any]] = []
-        for page in range(1, max_pages + 1):
-            data = self._get(
-                f"actions/workflows/{workflow}/runs",
-                {"per_page": per_page, "page": page, "created": f">={created_since}" if created_since else None},
-            )
+        page = 0
+        while max_pages is None or page < max_pages:
+            page += 1
+            data = self._get(f"actions/workflows/{workflow}/runs", {"per_page": per_page, "page": page})
             batch = data.get("workflow_runs", []) if isinstance(data, dict) else []
-            runs += [run for run in batch if isinstance(run, dict)]
-            if len(batch) < per_page:
+            batch = [run for run in batch if isinstance(run, dict)]
+            older = [
+                created_since is not None and isinstance(run.get("created_at"), str)
+                and run["created_at"][:10] < created_since
+                for run in batch
+            ]
+            runs += [run for run, old in zip(batch, older) if not old]
+            if len(batch) < per_page or any(older):
                 break
         return runs
 
@@ -840,16 +851,24 @@ def unrecorded_runs(
     api: Any, runs_path: Path, *, now: datetime | None = None, current_run_id: int | None = None
 ) -> list[int]:
     """
-    The runs of this workflow in the last UNRECORDED_DAYS whose loop or record
-    job was not skipped, that did not succeed, and that runs.jsonl does not
-    hold. A run that succeeded recorded itself: its record job pushed. The
-    jobs come from the Actions API, so the check needs no artifact.
+    The runs of this workflow whose loop or record job was not skipped, that
+    did not succeed, and that runs.jsonl does not hold. A run that succeeded
+    recorded itself: its record job pushed. The jobs come from the Actions
+    API, so the check needs no artifact. Runs are looked for back to the day
+    before the newest run the record job recorded, with no limit on age or
+    count: no run after a lost one records until it is recovered, so the
+    halt lasts until then. (now is not used.)
     """
-    now = now if now is not None else datetime.now(timezone.utc)
-    recorded = recorded_run_ids(runs_path)
-    since = (now - timedelta(days=UNRECORDED_DAYS)).date().isoformat()
+    lines = read_json_lines(runs_path)
+    recorded = {run_id for line in lines if (run_id := _run_id_of(line.get("run_id"))) is not None}
+    # A recovered run's line is written by hand, so its time does not move the start.
+    times = [
+        when for line in lines
+        if line.get("outcome") != "recovered" and (when := _parse_utc(line.get("recorded_at_utc"))) is not None
+    ]
+    since = (max(times) - UNRECORDED_MARGIN).date().isoformat() if times else None
     found: list[int] = []
-    for run in api.workflow_runs(SHADOW_WORKFLOW, created_since=since):
+    for run in api.workflow_runs(SHADOW_WORKFLOW, created_since=since, max_pages=None):
         run_id = _run_id_of(run.get("id"))
         if run_id is None or run_id == current_run_id or run_id in recorded:
             continue
