@@ -151,3 +151,13 @@ class PromptsHoldTheQuestion(OfflineTestCase):
         kept, dropped = main._without_metaculus_lines("a\nsee www.Metaculus.com/x\nb\n\nmetaculus.com")
         self.assertEqual((kept, dropped), ("a\nb\n", 2))
         self.assertEqual(main._without_metaculus_lines("no address here"), ("no address here", 0))
+
+    def test_in_a_paragraph_only_the_sentence_with_the_address_goes(self):
+        # Review finding 4: the rest of the paragraph is kept.
+        research = (
+            "Intro.\nRates rose in May. The crowd is at 40% (metaculus.com/questions/1/). "
+            "Analysts expect a cut.\nEnd."
+        )
+        kept, dropped = main._without_metaculus_lines(research)
+        self.assertEqual(kept, "Intro.\nRates rose in May. Analysts expect a cut.\nEnd.")
+        self.assertEqual(dropped, 1)

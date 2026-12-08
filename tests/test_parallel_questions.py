@@ -1,7 +1,8 @@
 """
 L2: several questions at once (GLASS_EARTH_PARALLEL_QUESTIONS), soonest close
-first, each holding its reservation of the cap (spend.py); and a failing
-question given up after GLASS_EARTH_MAX_FAILED_RUNS runs. Question durations
+first, each holding its reservation of the cap (spend.py); and a question
+that failed in GLASS_EARTH_MAX_FAILED_RUNS runs in the last 24 hours, not
+for an outage, given up. Question durations
 are measured ones (tests/fixtures/question_durations_s.json: 140 live
 questions, median 62 s), on a virtual clock (tests/virtual_time.py), so no
 test waits on the real clock. Models and Metaculus are fakes; nothing spends.
@@ -19,14 +20,15 @@ import forecasting_tools.ai_models.general_llm as general_llm
 import requests
 from forecasting_tools import BinaryQuestion
 
+import main
 from run_budget import (
     RunBudget,
     RunBudgetSettingError,
     max_failed_runs_from_env,
     parallel_questions_from_env,
 )
-from support import OfflineTestCase
-from test_bot_batch import TYPICAL_COSTS
+from support import FAKE_LEDGER_KEY_TEXT, OfflineTestCase
+from test_bot_batch import TYPICAL_COSTS, binary_post
 from virtual_time import VirtualTimeLoop, run_virtual
 
 FUTUREEVAL = "fall-futureeval-2026"
@@ -211,41 +213,82 @@ class OnAVirtualClock(OfflineTestCase):
         self.assertTrue(all(b > a for a, b in zip(times, times[1:])))
 
 
+NOW = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
+
+
 class FailedRuns(OfflineTestCase):
-    def write_failures(self, question_id, runs):
+    """
+    GLASS_EARTH_MAX_FAILED_RUNS counts a question's failed runs of the last
+    24 hours, leaving out those that failed for an outage (review finding 2).
+    """
+
+    def write_failures(self, question_id, runs, *, hours_ago=1.0, detail="RuntimeError", stamped=True):
         from alerts import alerts_path
 
         path = alerts_path(github_actions=False, dry_run=False)
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as f:
-            for day in range(runs):
-                f.write(json.dumps({"kind": "question_failed", "question_id": question_id,
-                                    "utc_day": f"2026-12-0{day + 1}", "level": "error"}) + "\n")
+            for n in range(runs):
+                when = NOW - timedelta(hours=hours_ago, minutes=20 * n)
+                line = {"kind": "question_failed", "question_id": question_id, "utc_day": when.strftime("%Y-%m-%d"),
+                        "level": "error", "detail": detail}
+                if stamped:
+                    line["recorded_at_utc"] = when.strftime("%Y-%m-%dT%H:%M:%SZ")
+                f.write(json.dumps(line) + "\n")
 
     def batch(self, limit):
         self.set_env(GLASS_EARTH_MAX_FAILED_RUNS=limit)
         bot = self.make_bot(publish=True, meter=self.make_meter(cap="5.00"))
+        bot.clock = lambda: NOW
         with contextlib.redirect_stdout(io.StringIO()):
             asyncio.run(bot.forecast_questions([question(1), question(2)], return_exceptions=True))
         return bot
 
+    def posted(self):
+        return sorted(f["question"] for f in self.metaculus.forecasts())
+
     def test_a_question_that_failed_in_three_runs_is_given_up_with_an_alert(self):
         self.write_failures(90001, 3)
         bot = self.batch("3")
-        self.assertEqual([f["question"] for f in self.metaculus.forecasts()], [90002])
+        self.assertEqual(self.posted(), [90002])
         given_up = [a for a in bot.alerts.alerts if a.kind == "question_given_up"]
         self.assertEqual([a.question_id for a in given_up], [90001])
         self.assertEqual(given_up[0].level, "error")
+        self.assertIn("failed in 3 runs in the last 24 hours, not for an outage", given_up[0].detail)
 
-    def test_two_failed_runs_or_no_limit_and_it_is_tried_again(self):
+    def test_two_failed_runs_and_it_is_tried_again(self):
         self.write_failures(90001, 2)
         self.batch("3")
-        self.assertEqual(sorted(f["question"] for f in self.metaculus.forecasts()), [90001, 90002])
+        self.assertEqual(self.posted(), [90001, 90002])
 
     def test_no_limit_by_default(self):
         self.write_failures(90001, 9)
         self.batch("")
-        self.assertEqual(sorted(f["question"] for f in self.metaculus.forecasts()), [90001, 90002])
+        self.assertEqual(self.posted(), [90001, 90002])
+
+    def test_failures_older_than_24_hours_do_not_count(self):
+        self.write_failures(90001, 2, hours_ago=25)
+        self.write_failures(90001, 2)
+        self.batch("3")
+        self.assertEqual(self.posted(), [90001, 90002])
+
+    def test_failures_in_an_outage_do_not_count(self):
+        for detail in (
+            "APIConnectionError",
+            "ExceptionGroup (APIConnectionError, ModelRested)",
+            "ServiceUnavailableError",
+            "SpendCapReached",
+            "Timeout",
+        ):
+            self.write_failures(90001, 1, detail=detail)
+        self.write_failures(90001, 2)
+        self.batch("3")
+        self.assertEqual(self.posted(), [90001, 90002])
+
+    def test_a_line_with_no_time_does_not_count(self):
+        self.write_failures(90001, 3, stamped=False)
+        self.batch("3")
+        self.assertEqual(self.posted(), [90001, 90002])
 
 
 class MeterHolds(OfflineTestCase):
@@ -262,11 +305,14 @@ class MeterHolds(OfflineTestCase):
 
         meter = self.make_meter(cap="1.00", reserve="0.00")
         meter.max_questions_at_once = 3
+        # Both tags are kept, as a running question's own context keeps its
+        # tag: a hold is named by its tag's identity (review finding 12).
+        tag_a, tag_b = self.run_as(1), self.run_as(2)
         a = meter.question_running(reservation=Decimal("0.27"), worst_case=Decimal("0.40"), whole=True)
-        token_a = current_question.set(self.run_as(1))
+        token_a = current_question.set(tag_a)
         a.__enter__()
         current_question.reset(token_a)
-        token_b = current_question.set(self.run_as(2))
+        token_b = current_question.set(tag_b)
         with meter.question_running(reservation=Decimal("0.27"), worst_case=Decimal("0.40"), whole=True) as allowance:
             self.assertEqual(allowance, Decimal("0"))  # whole: no allowance past the cap
             self.assertEqual(meter.committed, Decimal("0.80"))
@@ -282,6 +328,30 @@ class MeterHolds(OfflineTestCase):
         self.assertEqual(meter.questions_running(), 0)
         self.assertEqual(meter.committed, meter.counted_today)
 
+    def test_a_hold_keeps_its_tag_while_it_lasts(self):
+        # Review finding 12: no other tag can take a held tag's identity,
+        # even once the question's context lets the tag go.
+        import gc
+        import weakref
+
+        from spend import current_question
+
+        meter = self.make_meter(cap="1.00", reserve="0.00")
+        meter.max_questions_at_once = 3
+        tag = self.run_as(1)
+        alive = weakref.ref(tag)
+        token = current_question.set(tag)
+        hold = meter.question_running(reservation=Decimal("0.27"), worst_case=Decimal("0.40"), whole=True)
+        hold.__enter__()
+        current_question.reset(token)
+        del tag, token
+        gc.collect()
+        self.assertIsNotNone(alive())
+        hold.__exit__(None, None, None)
+        gc.collect()
+        self.assertIsNone(alive())
+        self.assertEqual(meter.questions_running(), 0)
+
     def test_one_at_a_time_the_check_is_the_one_it_always_was(self):
         meter = self.make_meter(cap="1.00", reserve="0.00")
         self.assertEqual(meter.max_questions_at_once, 1)
@@ -291,3 +361,86 @@ class MeterHolds(OfflineTestCase):
             with self.assertRaises(RuntimeError):
                 with meter.question_running(reservation=Decimal("0.27"), worst_case=Decimal("0.60")):
                     pass
+
+
+class InTheRunLog(OfflineTestCase):
+    """main.py as the workflow runs it: both settings in one run-log line (review finding 5)."""
+
+    def setUp(self):
+        super().setUp()
+        self.set_env(
+            GITHUB_ACTIONS="true",
+            OPENROUTER_API_KEY="sk-or-synthetic-l2-key",
+            GLASS_EARTH_LEDGER_KEY=FAKE_LEDGER_KEY_TEXT,
+            GLASS_EARTH_ALERTS="false",
+            GLASS_EARTH_DAILY_CAP_USD="20.00",
+        )
+        self.metaculus.posts_page = {"next": None, "previous": None, "results": [binary_post(1)]}
+
+    def run_main(self):
+        with contextlib.redirect_stdout(io.StringIO()) as console:
+            try:
+                main.run([])
+                stop = None
+            except (SystemExit, RuntimeError) as error:
+                stop = error
+        return console.getvalue(), stop
+
+    def test_both_settings_are_in_one_line(self):
+        self.set_env(GLASS_EARTH_PARALLEL_QUESTIONS="8", GLASS_EARTH_MAX_FAILED_RUNS="3")
+        console, stop = self.run_main()
+        self.assertIsNone(stop)
+        self.assertIn(
+            "Questions at once: up to 8, soonest close first (GLASS_EARTH_PARALLEL_QUESTIONS). A question that "
+            "failed in 3 runs in the last 24 hours, not for an outage, is not tried again "
+            "(GLASS_EARTH_MAX_FAILED_RUNS).",
+            console,
+        )
+        self.assertEqual(len(self.metaculus.forecasts()), 1)
+
+    def test_unset_one_at_a_time_and_no_limit(self):
+        console, _ = self.run_main()
+        self.assertIn(
+            "Questions at once: 1, one at a time (GLASS_EARTH_PARALLEL_QUESTIONS). A question that fails is "
+            "tried again in every run (GLASS_EARTH_MAX_FAILED_RUNS).",
+            console,
+        )
+
+    def test_a_value_the_bot_cannot_use_stops_the_run_before_it_spends(self):
+        for name in ("GLASS_EARTH_PARALLEL_QUESTIONS", "GLASS_EARTH_MAX_FAILED_RUNS"):
+            with self.subTest(name):
+                self.set_env(**{"GLASS_EARTH_PARALLEL_QUESTIONS": "", "GLASS_EARTH_MAX_FAILED_RUNS": "", name: "eight"})
+                _, stop = self.run_main()
+                self.assertTrue(str(stop.code).startswith(f"Stopped before forecasting: {name} must be"))
+                self.assertEqual(self.models.calls, [])
+
+
+class FailureBeforeTheStart(OfflineTestCase):
+    """
+    Review finding 8: a question whose checks before it starts raise fails
+    on its own, with its alert; the questions beside it go on.
+    """
+
+    def batch(self, at_once):
+        self.set_env(GLASS_EARTH_PARALLEL_QUESTIONS=str(at_once))
+        bot = self.make_bot(publish=True, meter=self.make_meter(cap="5.00"))
+        real = bot._worst_case_question_cost
+
+        def worst_case(question, *args, **kwargs):
+            if question.id_of_question == 90002:
+                raise RuntimeError("SYNTHETIC: no worst case")
+            return real(question, *args, **kwargs)
+
+        bot._worst_case_question_cost = worst_case
+        with contextlib.redirect_stdout(io.StringIO()):
+            reports = asyncio.run(bot.forecast_questions([question(n) for n in range(1, 5)], return_exceptions=True))
+        self.assertEqual(sorted(f["question"] for f in self.metaculus.forecasts()), [90001, 90003, 90004])
+        failed = [(a.question_id, a.detail) for a in bot.alerts.alerts if a.kind == "question_failed"]
+        self.assertEqual(failed, [(90002, "RuntimeError")])
+        self.assertEqual(sum(isinstance(r, BaseException) for r in reports), 1)
+
+    def test_one_at_a_time(self):
+        self.batch(1)
+
+    def test_side_by_side(self):
+        self.batch(4)

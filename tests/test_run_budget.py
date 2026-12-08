@@ -142,9 +142,10 @@ class RunBudgetInARunTests(OfflineTestCase):
         self.assertNotIn("Questions left for the next run", console)
 
     def test_a_question_left_behind_that_closes_soon_is_an_error_alert_with_the_question(self):
-        # All five close in half an hour: the three the budget leaves may be
-        # closed before the next run reaches them, and each must say so.
-        soon = (datetime.now(timezone.utc) + timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        # All five close half an hour after the bot's clock (the batch reads
+        # it, review finding 10): the three the budget leaves may be closed
+        # before the next run reaches them, and each must say so.
+        soon = (datetime(2026, 10, 7, 21, 0, tzinfo=timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
         for post in self.metaculus.posts_page["results"]:
             post["question"]["scheduled_close_time"] = soon
         console, stop = self.run_main(checks_inside_budget=2)

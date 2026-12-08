@@ -13,14 +13,14 @@ the fingerprint, then add a line at the top of the list:
 A model chosen by a repository variable is a setting, not code: log a change
 of one here by hand. Earlier changes are in the git history and LESSONS.md.
 
-- 2026-12-08 (fingerprint 13f24ea34d9e): Phase 0 guards. Every forecast
+- 2026-12-08 (fingerprint 51353f0de46f): Phase 0 guards. Every forecast
   prompt (binary, multiple choice, numeric, date) and the research prompt
   now hold the resolution criteria, the fine print and today's date in UTC;
   the research prompt also holds a numeric or date question's unit and
   bounds, and a missing unit reads "not stated". The research prompt asks
   for the latest published value with its date and source, and for nothing
-  from Metaculus on the question; a research line citing metaculus.com is
-  dropped before the forecaster sees it. A second lab stands in when
+  from Metaculus on the question; a research sentence citing metaculus.com
+  is dropped before the forecaster sees it. A second lab stands in when
   research or parsing fails, behind GLASS_EARTH_SECOND_LAB (off by
   default): Claude Sonnet 5.5 with web search for research, Claude Haiku
   5.5 for parsing. Other models unchanged: Claude Opus 5.5 forecasts,

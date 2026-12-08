@@ -41,7 +41,11 @@ PROMPT_HELPERS = (
     "_bound_messages",
     "_create_upper_and_lower_bound_messages",
     "_get_conditional_disclaimer_if_necessary",
+    "_stated",
+    "_without_metaculus_lines",
 )
+# Module-level names whose values go into a prompt or decide what reaches one.
+PROMPT_CONSTANTS = ("NOT_STATED", "_METACULUS_ADDRESS", "_SENTENCE_END")
 MODEL_ID = re.compile(r"""["'](openrouter/[^"'\s]+)["']""")
 FINGERPRINT_CHARS = 12
 DATED_LINE = re.compile(r"^- (\d{4}-\d{2}-\d{2}) \(fingerprint ([0-9a-f]{%d})\):" % FINGERPRINT_CHARS)
@@ -106,11 +110,37 @@ def prompt_functions(source: str) -> list[tuple[str, str]]:
     return [(name, code) for _, name, code in sorted(found)]
 
 
+def prompt_constants(source: str) -> list[tuple[str, str]]:
+    """(name, code) of each module-level assignment to a name in PROMPT_CONSTANTS, comments left out."""
+    source = _lines(source)
+    lines = source.split("\n")
+    comments = _comment_columns(source)
+    found: list[tuple[str, str]] = []
+    for node in ast.parse(source).body:
+        if not isinstance(node, ast.Assign):
+            continue
+        names = [target.id for target in node.targets if isinstance(target, ast.Name)]
+        if not any(name in PROMPT_CONSTANTS for name in names):
+            continue
+        kept = []
+        for number in range(node.lineno, (node.end_lineno or node.lineno) + 1):
+            text = lines[number - 1]
+            if number in comments:
+                text = text[: comments[number]]
+            if text.strip():
+                kept.append(text.rstrip())
+        found.append((names[0], "\n".join(kept)))
+    return found
+
+
 def fingerprint(main_source: str, routing_source: str) -> str:
     """The prompts' and model ids' fingerprint: the first characters of a SHA-256."""
     parts = ["models", *model_ids(main_source, routing_source), "prompts"]
     for name, code in prompt_functions(main_source):
         parts += [f"def {name}", code]
+    parts.append("constants")
+    for name, code in prompt_constants(main_source):
+        parts += [name, code]
     return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:FINGERPRINT_CHARS]
 
 

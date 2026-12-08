@@ -143,6 +143,31 @@ class PathTable(unittest.TestCase):
         self.assertEqual(both, Decimal(50000) / Decimal(350))
 
 
+class FableBesideTheLift(unittest.TestCase):
+    """Review finding 3: the lift keeps a MiniBench question from a skip; it never sends one to Fable."""
+
+    def test_only_a_minibench_question_is_lifted(self):
+        self.assertTrue(routing.lifted_to_full_value(*KINDS["MiniBench round"], season(True)))
+        self.assertFalse(routing.lifted_to_full_value(*KINDS["MiniBench round"], season(False)))
+        self.assertFalse(routing.lifted_to_full_value(*KINDS["FutureEval, weight 1"], season(True)))
+
+    def test_with_fable_on_a_lifted_question_keeps_opus_and_no_prize_is_made_up(self):
+        chosen = choose_route(
+            value_usd=value("MiniBench round", True),
+            default_question_usd=RESERVATION,
+            high_value_question_usd=FABLE_WORST_CASE,
+            spent_today_usd=Decimal("0"),
+            cap_usd=CAP,
+            reserve_usd=RESERVE,
+            use_high_value_model=True,
+            full_value_minibench=True,
+        )
+        self.assertEqual(path(chosen), "Opus")
+        self.assertIn("MiniBench at full value (GLASS_EARTH_MINIBENCH_FULL_VALUE)", chosen.reason)
+        self.assertNotIn("US$100", chosen.reason)
+        self.assertEqual(path(route("FutureEval, weight 1", CAP, True, fable=True)), "Fable")
+
+
 class TheSwitch(OfflineTestCase):
     def test_off_unless_set_true(self):
         self.assertFalse(switch_setting(None, "X"))
@@ -204,3 +229,14 @@ class InTheBot(OfflineTestCase):
         [report] = asyncio.run(bot.forecast_questions([self.minibench_question()], return_exceptions=True))
         self.assertNotIsInstance(report, BaseException)
         self.assertNotIn("skipped_daily_cap", bot.alerts.counts())
+
+    def test_with_fable_on_too_it_is_still_opus_and_futureeval_goes_to_fable(self):
+        self.set_env(GLASS_EARTH_MINIBENCH_FULL_VALUE="true")
+        bot = self.make_bot(
+            publish=False, skip=False, high_value_model=True,
+            meter=self.make_meter(cap="20.00", reserve="1.00", dry_run=True),
+        )
+        chosen = bot._route_for(self.minibench_question())
+        self.assertEqual((chosen.action, chosen.model), ("forecast", OPUS))
+        self.assertNotIn("US$100", chosen.reason)
+        self.assertEqual(bot._route_for(binary_question(2)).model, FABLE)

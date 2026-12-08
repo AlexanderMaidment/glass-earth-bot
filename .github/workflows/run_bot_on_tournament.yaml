@@ -152,6 +152,9 @@ jobs:
           # L4: true sends research that fails to Claude Sonnet 5.5 and a
           # parse that fails to Claude Haiku 5.5. Unset or false: off.
           GLASS_EARTH_SECOND_LAB: ${{ vars.GLASS_EARTH_SECOND_LAB }}
+          # L4: true tries a dropped connection again after 5 and 20 seconds;
+          # each failed try is booked at its worst case. Unset or false: off.
+          GLASS_EARTH_CONNECTION_RETRY: ${{ vars.GLASS_EARTH_CONNECTION_RETRY }}
       - name: Commit the forecast ledger and spend record
         # Runs even if the bot step failed, so forecasts submitted and money
         # spent before the failure are still recorded, and so is the day a

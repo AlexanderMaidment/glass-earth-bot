@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import re
 import time
+from datetime import timedelta
 from typing import Callable
 
 RUN_BUDGET_ENV = "GLASS_EARTH_RUN_BUDGET_MINUTES"
@@ -52,6 +53,20 @@ DEFAULT_PARALLEL_QUESTIONS = 1
 MAX_PARALLEL_QUESTIONS = 8
 MAX_FAILED_RUNS_ENV = "GLASS_EARTH_MAX_FAILED_RUNS"
 MAX_FAILED_RUNS_LIMIT = 20
+# What the limit counts: a question's question_failed lines of the last
+# FAILED_RUNS_WINDOW, leaving out those whose error names an outage (the
+# network or the provider down, a model rested, the cap reached). An outage
+# fails every question, and must not give them all up.
+FAILED_RUNS_WINDOW = timedelta(hours=24)
+OUTAGE_ERRORS = frozenset(
+    {
+        "APIConnectionError", "APIError", "APIStatusError", "APITimeoutError", "BadGatewayError",
+        "CancelledError", "ClientConnectorError", "ConnectError", "ConnectTimeout", "ConnectionError",
+        "ConnectionResetError", "InternalServerError", "ModelRested", "PoolTimeout", "RateLimitError",
+        "ReadTimeout", "RemoteProtocolError", "ServerDisconnectedError", "ServiceUnavailableError",
+        "SpendCapReached", "Timeout", "TimeoutError", "WriteTimeout",
+    }
+)
 
 
 def parallel_questions_from_env(override: str | None = None) -> int:

@@ -95,7 +95,7 @@ from ledger import (
     ledger_entry,
     payload_for,
 )
-from metered_llm import AnswerWatch, MeteredLlm
+from metered_llm import CONNECTION_RETRY_WAITS, AnswerWatch, MeteredLlm
 from option_parsing import (
     RawPredictedOptionList,
     option_list_from_raw,
@@ -119,11 +119,15 @@ from routing import (
     ensemble_size_from_env,
     high_value_model_from_env,
     is_high_value,
+    lifted_to_full_value,
     prize_value_usd,
 )
 from run_budget import (
+    FAILED_RUNS_WINDOW,
     MAX_FAILED_RUNS_ENV,
     MAX_PARALLEL_QUESTIONS,
+    OUTAGE_ERRORS,
+    PARALLEL_ENV,
     RunBudget,
     max_failed_runs_from_env,
     parallel_questions_from_env,
@@ -271,6 +275,45 @@ def second_lab_text(on: bool) -> str:
             f"a parse that fails to {SECOND_PARSER_MODEL}."
         )
     return f"Second lab: off ({SECOND_LAB_ENV}). Research and parsing have no other lab to turn to."
+
+
+# L4: a dropped connection tried again after 5 and 20 s (metered_llm.py). Off
+# by default: each try books a failed call at its worst case, so in an outage
+# the retries rest a model sooner (spend.py, FAILED_CALL_SHARE).
+CONNECTION_RETRY_ENV = "GLASS_EARTH_CONNECTION_RETRY"
+
+
+def connection_retry_from_env(override: str | None = None) -> bool:
+    """GLASS_EARTH_CONNECTION_RETRY: true or false, unset is false (L4)."""
+    raw = override if override is not None else os.getenv(CONNECTION_RETRY_ENV)
+    return switch_setting(raw, CONNECTION_RETRY_ENV)
+
+
+def connection_retry_text(on: bool) -> str:
+    if on:
+        waits = " and ".join(f"{wait:.0f}" for wait in CONNECTION_RETRY_WAITS)
+        return (
+            f"Connection retry: on ({CONNECTION_RETRY_ENV}): a dropped connection is tried again after "
+            f"{waits} seconds; each try that fails is booked at its worst case."
+        )
+    return f"Connection retry: off ({CONNECTION_RETRY_ENV}). A dropped connection fails its try, as before."
+
+
+def parallel_text(at_once: int, max_failed_runs: int | None) -> str:
+    """The two L2 settings in one line, for the run log (no question content)."""
+    if at_once == 1:
+        line = f"Questions at once: 1, one at a time ({PARALLEL_ENV})."
+    else:
+        line = f"Questions at once: up to {at_once}, soonest close first ({PARALLEL_ENV})."
+    if max_failed_runs is None:
+        return f"{line} A question that fails is tried again in every run ({MAX_FAILED_RUNS_ENV})."
+    runs = "run" if max_failed_runs == 1 else "runs"
+    return (
+        f"{line} A question that failed in {max_failed_runs} {runs} in the last 24 hours, not for an "
+        f"outage, is not tried again ({MAX_FAILED_RUNS_ENV})."
+    )
+
+
 # The model making the current forecast when it is not the route's own.
 _forecaster_override: ContextVar[GeneralLlm | None] = ContextVar("forecaster_override", default=None)
 
@@ -397,10 +440,13 @@ def _question_for_prompt(question: MetaculusQuestion) -> str:
 
 # Printed for a question field Metaculus left empty, such as a missing unit.
 NOT_STATED = "not stated"
-# A research line holding a Metaculus address is dropped before any model
+# A research sentence holding a Metaculus address is dropped before any model
 # reads the research (R1a): the forecast must not lean on Metaculus's own
 # forecast for the question.
 _METACULUS_ADDRESS = re.compile(r"metaculus\.com", re.IGNORECASE)
+# Where a sentence ends inside a line: after . ! or ? and a space (an address
+# holds no space, so it is never split).
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
 
 
 def _stated(text: str | None) -> str:
@@ -460,14 +506,22 @@ def _bound_messages(question: NumericQuestion | DateQuestion) -> tuple[str, str]
 
 
 def _without_metaculus_lines(research: str) -> tuple[str, int]:
-    """The research without its lines that hold a metaculus.com address, and how many went."""
+    """
+    The research without its sentences that hold a metaculus.com address,
+    and how many went. A line keeps its other sentences; a line left with
+    none goes.
+    """
     kept: list[str] = []
     dropped = 0
     for line in research.split("\n"):
-        if _METACULUS_ADDRESS.search(line):
-            dropped += 1
-        else:
+        if not _METACULUS_ADDRESS.search(line):
             kept.append(line)
+            continue
+        sentences = _SENTENCE_END.split(line)
+        left = [sentence for sentence in sentences if not _METACULUS_ADDRESS.search(sentence)]
+        dropped += len(sentences) - len(left)
+        if any(sentence.strip() for sentence in left):
+            kept.append(" ".join(left))
     return "\n".join(kept), dropped
 
 
@@ -760,6 +814,7 @@ class GlassEarthBot(ForecastBot):
         degrade_before_skip: bool | None = None,
         read_back: bool | None = None,
         second_lab: bool | None = None,
+        connection_retry: bool | None = None,
         clock: Callable[[], datetime] | None = None,
         parallel_questions: int | None = None,
         max_failed_runs: int | None | str = "from the environment",
@@ -784,6 +839,13 @@ class GlassEarthBot(ForecastBot):
         if not isinstance(second_lab, bool):
             raise TypeError("second_lab must be True or False")
         self.second_lab = second_lab
+        # A dropped connection tried again (L4): off unless given or set.
+        if connection_retry is None:
+            connection_retry = connection_retry_from_env()
+        if not isinstance(connection_retry, bool):
+            raise TypeError("connection_retry must be True or False")
+        self.connection_retry = connection_retry
+        retry_waits = CONNECTION_RETRY_WAITS if connection_retry else ()
         self.pending_comments = PendingComments()
         self._waiting_comments_tried = False
         # (post id, comment text, why it is being tried again)
@@ -901,7 +963,7 @@ class GlassEarthBot(ForecastBot):
         self.max_failed_runs = max_failed_runs
         # Empty answers, counted per model across the run (metered_llm.py, L4).
         self.answer_watch = AnswerWatch(on_streak=self._empty_answers)
-        kwargs["llms"] = self._metered_llms(spend_meter, self.answer_watch)
+        kwargs["llms"] = self._metered_llms(spend_meter, self.answer_watch, retry_waits)
         self._second_researcher: MeteredLlm | None = None
         self._second_parser: MeteredLlm | None = None
         if self.second_lab:
@@ -915,6 +977,7 @@ class GlassEarthBot(ForecastBot):
                 timeout=300,
                 allowed_tries=2,
                 watch=self.answer_watch,
+                retry_waits=retry_waits,
             )
             self._second_parser = MeteredLlm(
                 SECOND_PARSER_MODEL,
@@ -924,6 +987,7 @@ class GlassEarthBot(ForecastBot):
                 timeout=120,
                 allowed_tries=2,
                 watch=self.answer_watch,
+                retry_waits=retry_waits,
             )
         # Metered like every other model, so its calls count against the cap.
         self._fallback_llm: MeteredLlm | None = (
@@ -935,6 +999,7 @@ class GlassEarthBot(ForecastBot):
                 timeout=300,
                 allowed_tries=2,
                 watch=self.answer_watch,
+                retry_waits=retry_waits,
             )
             if self.fallback_forecaster is not None
             else None
@@ -950,6 +1015,7 @@ class GlassEarthBot(ForecastBot):
             timeout=300,
             allowed_tries=2,
             watch=self.answer_watch,
+            retry_waits=retry_waits,
         )
         super().__init__(**kwargs)
         unmetered = [
@@ -991,7 +1057,9 @@ class GlassEarthBot(ForecastBot):
         return {purpose: None for purpose in cls._PURPOSES}
 
     @staticmethod
-    def _metered_llms(meter: SpendMeter, watch: AnswerWatch | None = None) -> dict[str, str | GeneralLlm | None]:
+    def _metered_llms(
+        meter: SpendMeter, watch: AnswerWatch | None = None, retry_waits: tuple[float, ...] = ()
+    ) -> dict[str, str | GeneralLlm | None]:
         def forecaster(model: str, purpose: str) -> MeteredLlm:
             return MeteredLlm(
                 model,
@@ -1001,6 +1069,7 @@ class GlassEarthBot(ForecastBot):
                 timeout=300,
                 allowed_tries=2,
                 watch=watch,
+                retry_waits=retry_waits,
             )
 
         default = forecaster(DEFAULT_FORECASTER, "forecaster")
@@ -1016,6 +1085,7 @@ class GlassEarthBot(ForecastBot):
                 timeout=120,
                 allowed_tries=2,
                 watch=watch,
+                retry_waits=retry_waits,
             ),
             "researcher": MeteredLlm(
                 RESEARCH_MODEL,
@@ -1027,6 +1097,7 @@ class GlassEarthBot(ForecastBot):
                 timeout=300,
                 allowed_tries=2,
                 watch=watch,
+                retry_waits=retry_waits,
             ),
             "parser": MeteredLlm(
                 HELPER_MODEL,
@@ -1036,6 +1107,7 @@ class GlassEarthBot(ForecastBot):
                 timeout=120,
                 allowed_tries=2,
                 watch=watch,
+                retry_waits=retry_waits,
             ),
         }
 
@@ -1345,13 +1417,14 @@ class GlassEarthBot(ForecastBot):
         from us (on Metaculus, in the ledger, or sent in this run) raises
         forecast_overdue, an error, once a day per question. It is for the
         misses nothing else names: a question that already has an error
-        alert in this run (skipped by the cap, failed, closing soon) gets no
+        alert in this run (skipped by the cap, failed, closing soon, or a
+        once-a-day one such as question_given_up raised again) gets no
         second one. It reads only what the run already holds: no request,
         no spending.
         """
         named = {
             alert.question_id
-            for alert in self.alerts.alerts
+            for alert in [*self.alerts.alerts, *self.alerts.raised_earlier_today]
             if alert.level == "error" and alert.question_id is not None
         }
         try:
@@ -1563,19 +1636,23 @@ class GlassEarthBot(ForecastBot):
     def _given_up(self, question: MetaculusQuestion) -> bool:
         """
         With GLASS_EARTH_MAX_FAILED_RUNS set: a question that failed in that
-        many runs (its question_failed lines in the alerts file) is not tried
-        again, and says so once a day (question_given_up). Unset: never.
+        many runs in the last 24 hours (its question_failed lines in the
+        alerts file), not for an outage (run_budget.OUTAGE_ERRORS), is not
+        tried again while that holds, and says so once a day
+        (question_given_up). Unset: never.
         """
         if self.max_failed_runs is None or not isinstance(question.id_of_question, int):
             return False
-        failed_runs = self.alerts.times_recorded("question_failed", question.id_of_question)
+        failed_runs = self.alerts.failures_counted(
+            question.id_of_question, since=self.clock() - FAILED_RUNS_WINDOW, ignore=OUTAGE_ERRORS
+        )
         if failed_runs < self.max_failed_runs:
             return False
         self._alert(
             "question_given_up",
             question,
-            f"it failed in {failed_runs} runs and {MAX_FAILED_RUNS_ENV} is {self.max_failed_runs}; "
-            "it is not tried again",
+            f"it failed in {failed_runs} runs in the last 24 hours, not for an outage, and "
+            f"{MAX_FAILED_RUNS_ENV} is {self.max_failed_runs}; it is not tried again while that holds",
         )
         return True
 
@@ -1689,12 +1766,15 @@ class GlassEarthBot(ForecastBot):
 
     def _route_for(self, question: MetaculusQuestion) -> Route:
         self.meter.refresh_day()
+        # A MiniBench question lifted to full value (H1) keeps Opus.
+        lifted = lifted_to_full_value(question.tournament_slugs, question.question_weight)
+        use_fable = self.high_value_model and not lifted
         return choose_route(
             value_usd=prize_value_usd(question.tournament_slugs, question.question_weight),
             default_question_usd=self._question_reservation(question),
             high_value_question_usd=(
                 self._worst_case_question_cost(question, HIGH_VALUE_FORECASTER)
-                if self.high_value_model
+                if use_fable
                 else None
             ),
             # What counts against the cap for this kind of run (the cap's two
@@ -1702,7 +1782,8 @@ class GlassEarthBot(ForecastBot):
             spent_today_usd=self.meter.committed,
             cap_usd=self.meter.cap,
             reserve_usd=self.meter.reserve,
-            use_high_value_model=self.high_value_model,
+            use_high_value_model=use_fable,
+            full_value_minibench=lifted,
         )
 
     async def forecast_questions(
@@ -1711,8 +1792,8 @@ class GlassEarthBot(ForecastBot):
         return_exceptions: bool = False,
     ) -> list[ForecastReport] | list[ForecastReport | BaseException]:
         """
-        Like ForecastBot's version, but one question at a time, each after a
-        cap check, so that no question starts unless what it needs to start
+        Like ForecastBot's version, but one question at a time (or several
+        side by side, below), each after a cap check, so that no question starts unless what it needs to start
         (its route's reservation) fits in what is left of today's cap. A
         question that does not fit is skipped and logged (in the run log and
         forecasts/spend.jsonl), not failed. A question that has started may
@@ -1723,7 +1804,10 @@ class GlassEarthBot(ForecastBot):
         ForecastBot's own version starts every question at once (its
         _max_concurrent_questions limits only research calls). Here the
         ensemble members of one question run at the same time, which the cap
-        check counts, but questions never do: a second batch started while
+        check counts. Questions run one at a time unless
+        GLASS_EARTH_PARALLEL_QUESTIONS is above 1; side by side, each running
+        question holds its worst case of the cap (SpendMeter.question_running),
+        which the checks of the others count. A second batch started while
         this one runs against the same meter is refused before it spends.
         """
         if self.publish_reports_to_metaculus and self._ledger_key is None:
@@ -1742,7 +1826,7 @@ class GlassEarthBot(ForecastBot):
             for question, reason in skips:
                 note(self._outcome_line(question, skipped(reason)))
             batch = _Batch(
-                started=datetime.now(timezone.utc),
+                started=self.clock(),
                 return_exceptions=return_exceptions,
                 reports=reports,
                 skip_counts=skip_counts,
@@ -1759,7 +1843,10 @@ class GlassEarthBot(ForecastBot):
             # the next run (comments.py).
             self._retry_failed_comments()
             if publishing:
-                self._watch_forecasts(questions, sent)
+                try:
+                    self._watch_forecasts(questions, sent)
+                except Exception as error:  # the watchdog must never stop a run
+                    logger.warning(f"Watchdog: this batch was not checked ({type(error).__name__})")
             # A model that keeps failing is rested once failed calls have
             # booked their share of the day's cap (spend.py,
             # FAILED_CALL_SHARE). Said once a run for each such model. The
@@ -1808,16 +1895,15 @@ class GlassEarthBot(ForecastBot):
             )
         return reports
 
-    async def _forecast_one(self, question: MetaculusQuestion, reason: str, batch: "_Batch") -> None:
+    async def _start_or_skip(
+        self, question: MetaculusQuestion, reason: str, batch: "_Batch"
+    ) -> tuple[Route, Decimal, bool] | None:
         """
-        One question of a batch: the checks before it may start (run budget,
-        closed, the cap's route), then the question. Run one after another by
-        forecast_questions, or side by side by _forecast_side_by_side. A
-        question the cap has no room for while others run waits for one of
-        them to end and is decided again: what they hold may free up. With
-        none running, it is degraded or skipped as before.
+        The checks before a question may start (run budget, closed, the
+        cap's route, degrade or skip): its route, worst case and whether it
+        is degraded, or None when it is left, closed or skipped (each said
+        and counted here).
         """
-        publishing = self.publish_reports_to_metaculus
         while True:
             if self.run_budget is not None and self.run_budget.used_up():
                 # The run stops itself before the workflow's time limit
@@ -1827,7 +1913,7 @@ class GlassEarthBot(ForecastBot):
                 batch.skip_counts["run time"] += 1
                 note(self._outcome_line(question, skipped("run time")))
                 closes = _close_time_utc(question)
-                if closes is not None and batch.started < closes <= datetime.now(timezone.utc) + NEXT_RUN_REACH:
+                if closes is not None and batch.started < closes <= self.clock() + NEXT_RUN_REACH:
                     # The next run may come too late for this one, so it
                     # gets an error alert of its own, with the question,
                     # on top of the run's one warning.
@@ -1838,7 +1924,7 @@ class GlassEarthBot(ForecastBot):
                         f"{int(NEXT_RUN_REACH.total_seconds() // 60)} minutes",
                     )
                 return
-            if _closed_since(question, batch.started, datetime.now(timezone.utc)):
+            if _closed_since(question, batch.started, self.clock()):
                 # Nothing can be published on it now, so nothing is spent.
                 logger.warning(f"Not forecasting {question.page_url}: it closed during this run")
                 batch.skip_counts["not open"] += 1
@@ -1869,7 +1955,7 @@ class GlassEarthBot(ForecastBot):
             # take it. One that stays open waits for the reset.
             cheaper = (
                 self._degraded_route(question)
-                if _closes_before_the_cap_resets(question, datetime.now(timezone.utc))
+                if _closes_before_the_cap_resets(question, self.clock())
                 else None
             )
             if cheaper is not None:
@@ -1904,6 +1990,37 @@ class GlassEarthBot(ForecastBot):
             f"{route.reason}; {reason}. It needed US${money_display(route.reserved_usd)} "
             f"left of the cap to start (calculated worst case US${money_display(worst_case)})."
         )
+        return route, worst_case, degraded
+
+    async def _forecast_one(self, question: MetaculusQuestion, reason: str, batch: "_Batch") -> None:
+        """
+        One question of a batch: the checks before it may start (run budget,
+        closed, the cap's route), then the question. Run one after another by
+        forecast_questions, or side by side by _forecast_side_by_side. A
+        question the cap has no room for while others run waits for one of
+        them to end and is decided again: what they hold may free up. With
+        none running, it is degraded or skipped as before.
+        """
+        publishing = self.publish_reports_to_metaculus
+        try:
+            start = await self._start_or_skip(question, reason, batch)
+        except Exception as e:
+            # A check before the question starts that raises (its route, its
+            # worst case, a skip's record) fails this question as a failure
+            # while it runs would: nothing of it is running, and side by side
+            # the other questions go on.
+            batch.failures += 1
+            note(self._outcome_line(question, failed(e), self._cost_text(question)))
+            self._alert("question_failed", question, error_kind(e))
+            if not batch.return_exceptions:
+                self._retry_failed_comments()
+                raise
+            batch.reports.append(e)
+            return
+        if start is None:
+            return
+        route, worst_case, degraded = start
+        tag = _question_tag(question)
         tokens = (
             _current_route.set(route),
             _forecast_reason.set(reason),
@@ -2391,7 +2508,7 @@ class GlassEarthBot(ForecastBot):
             self._alert(
                 "second_lab",
                 question,
-                f"research by {researcher.model} failed ({type(error).__name__}); {second.model} did it",
+                f"research by {researcher.model} failed ({type(error).__name__}); {second.model} stands in",
             )
             return await second.invoke(prompt)
 
@@ -2413,7 +2530,7 @@ class GlassEarthBot(ForecastBot):
                 question_id=tag.question_id if tag is not None else None,
                 post_id=tag.post_id if tag is not None else None,
                 url=tag.url if tag is not None else None,
-                detail=f"parsing failed ({type(error).__name__}); {second.model} did it",
+                detail=f"parsing failed ({type(error).__name__}); {second.model} stands in",
             )
             return await structure_output(*args, model=second, **kwargs)
 
@@ -2453,7 +2570,9 @@ class GlassEarthBot(ForecastBot):
                 research = await self.get_llm("researcher", "llm").invoke(prompt)
             research, dropped = _without_metaculus_lines(research)
             if dropped:
-                logger.info(f"Dropped {dropped} research line(s) holding a metaculus.com address for {question.page_url}")
+                logger.info(
+                    f"Dropped {dropped} research sentence(s) holding a metaculus.com address for {question.page_url}"
+                )
             logger.info(f"Found Research for URL {question.page_url}:\n{research}")
             return research
 
@@ -3180,10 +3299,13 @@ def run(
         ledger_key = ledger_key_from_env() if publish_to_metaculus else None
         alerts_on = alerts_enabled_from_env()
         run_budget_minutes = run_budget_minutes_from_env()
+        parallel_questions = parallel_questions_from_env()
+        max_failed_runs = max_failed_runs_from_env()
         fallback_forecaster = fallback_forecaster_from_env()
         degrade = degrade_from_env()
         read_back = read_back_from_env()
         second_lab = second_lab_from_env()
+        connection_retry = connection_retry_from_env()
     except ValueError as error:
         raise SystemExit(f"Stopped before forecasting: {error}") from error
 
@@ -3199,10 +3321,12 @@ def run(
     show(degrade_text(degrade, fallback_forecaster, question_reservation))
     show(describe_read_back(read_back))
     show(second_lab_text(second_lab))
+    show(connection_retry_text(connection_retry))
     show(describe_season(season, pulse_on))
     # The run's clock starts here, so the budget covers every target.
     run_budget = RunBudget(run_budget_minutes)
     show(run_budget.describe())
+    show(parallel_text(parallel_questions, max_failed_runs))
 
     # What is left on the OpenRouter key, from OpenRouter's free key check. A
     # check that fails gives Unknown and the run carries on; the key's own
@@ -3280,10 +3404,13 @@ def run(
         ledger_key=ledger_key,
         alerts=alert_book,
         run_budget=run_budget,
+        parallel_questions=parallel_questions,
+        max_failed_runs=max_failed_runs,
         fallback_forecaster=fallback_forecaster,
         degrade_before_skip=degrade,
         read_back=read_back,
         second_lab=second_lab,
+        connection_retry=connection_retry,
         research_reports_per_question=1,
         use_research_summary_to_forecast=False,
         publish_reports_to_metaculus=publish_to_metaculus,

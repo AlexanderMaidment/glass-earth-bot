@@ -6,10 +6,13 @@ for room under the daily cap; the meter refuses (SpendCapReached) if there is
 none. After the call it records the cost against the current question.
 
 Two guards on every call (L4):
-- A dropped connection, with no answer and no status from the provider, is
-  tried again after 5 and then 20 seconds (CONNECTION_RETRY_WAITS) before the
-  call counts as failed. Each try is metered on its own. A timeout is not
-  tried again here: it has already waited its full time.
+- With the bot's GLASS_EARTH_CONNECTION_RETRY on (off by default), a dropped
+  connection, with no answer and no status from the provider, is tried again
+  after 5 and then 20 seconds (CONNECTION_RETRY_WAITS) before the call counts
+  as failed. Each try is metered on its own, and a failed one is booked at its
+  worst case, so in an outage the retries reach the meter's failed-call share
+  (spend.py) sooner. A timeout is not tried again here: it has already waited
+  its full time.
 - An empty answer is logged and counted for its model (AnswerWatch). Three in
   a row from one model (EMPTY_ANSWER_ALERT_AFTER) raise the bot's alert; an
   answer with text starts the count again.
@@ -69,10 +72,15 @@ def is_dropped_connection(error: BaseException) -> bool:
 def is_empty_answer(response: Any) -> bool:
     """Whether a model's reply holds no answer text."""
     try:
-        content = response.choices[0].message.content
+        message = response.choices[0].message
+        content = message.content
     except (AttributeError, IndexError, TypeError):
         return False
-    return content is None or (isinstance(content, str) and not content.strip())
+    if content is None:
+        # The library answers from the reasoning text when there is no content.
+        reasoning = getattr(message, "reasoning_content", None)
+        return not (isinstance(reasoning, str) and reasoning.strip())
+    return isinstance(content, str) and not content.strip()
 
 
 class AnswerWatch:
@@ -115,6 +123,7 @@ class MeteredLlm(GeneralLlm):
         max_searches: int = 0,
         search_context_tokens: int = 0,
         watch: AnswerWatch | None = None,
+        retry_waits: tuple[float, ...] = (),
         **kwargs: Any,
     ) -> None:
         if max_tokens <= 0:
@@ -127,6 +136,8 @@ class MeteredLlm(GeneralLlm):
         self.max_searches = max_searches
         self.search_context_tokens = search_context_tokens
         self.watch = watch
+        # Waits before each new try after a dropped connection; none: no new try.
+        self.retry_waits = tuple(retry_waits)
 
     def worst_case_for_prompt(self, prompt: Any) -> Decimal:
         prompt_tokens = estimate_tokens(_prompt_text(prompt)) + self.search_context_tokens
@@ -144,7 +155,7 @@ class MeteredLlm(GeneralLlm):
         return await super().invoke(prompt, system_prompt)
 
     async def _call_litellm(self, prompt: Any) -> Any:
-        waits = list(CONNECTION_RETRY_WAITS)
+        waits = list(self.retry_waits)
         while True:
             reservation = self.meter.reserve_call(
                 self.worst_case_for_prompt(prompt), self.model, self.purpose

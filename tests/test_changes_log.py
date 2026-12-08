@@ -60,6 +60,17 @@ class ChangeLogTests(unittest.TestCase):
                 changed(MAIN, "            # RESEARCH\n", "            # RESEARCH NOTES\n"),
                 ROUTING,
             ),
+            # Review finding 19: the text and filters the prompts are built from.
+            "the not-stated text": (changed(MAIN, 'NOT_STATED = "not stated"', 'NOT_STATED = "unknown"'), ROUTING),
+            "the field helper": (
+                changed(MAIN, "return text.strip() if isinstance(text, str)", "return text if isinstance(text, str)"),
+                ROUTING,
+            ),
+            "the research filter": (changed(MAIN, 'kept.append(" ".join(left))', "kept.append(line)"), ROUTING),
+            "the address it filters": (
+                changed(MAIN, 're.compile(r"metaculus\\.com", re.IGNORECASE)', 're.compile(r"metaculus\\.com")'),
+                ROUTING,
+            ),
             "model id in main.py": (
                 changed(MAIN, '"openrouter/openai/gpt-6-luna"', '"openrouter/openai/gpt-6.1-luna"'),
                 ROUTING,

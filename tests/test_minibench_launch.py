@@ -10,8 +10,10 @@ due while another is going starts as it ends.
 The settings are the ones planned for the launch: 8 questions at once
 (GLASS_EARTH_PARALLEL_QUESTIONS), MiniBench at full value
 (GLASS_EARTH_MINIBENCH_FULL_VALUE), the US$1.00 high-value reserve and the
-US$0.30 side allowance, on an otherwise empty UTC day. Models and Metaculus
-are fakes; nothing spends.
+US$0.30 side allowance, on an otherwise empty UTC day; degrade before skip
+and the fallback forecaster at their defaults (on), as in production. The
+questions open at the launch and close the same UTC day, before the cap
+resets. Models and Metaculus are fakes; nothing spends.
 """
 
 import asyncio
@@ -45,7 +47,7 @@ TYPICAL_QUESTION = Decimal(TYPICAL_COSTS["openrouter/openai/gpt-6.1-terra:online
     TYPICAL_COSTS["openrouter/anthropic/claude-opus-5.5"]
 )
 # The least daily cap (GLASS_EARTH_DAILY_CAP_USD, the side allowance
-# included) that starts all 60 here, with MiniBench at full value on an
+# included) that starts all 60 on the usual path, with MiniBench at full value on an
 # otherwise empty UTC day: measured on this dry run, 8 Dec 2026. With
 # MiniBench at low value the reserve is kept back too: US$8.54 (measured).
 LEAST_CAP = Decimal("7.54")
@@ -60,8 +62,22 @@ def measured_cost(n: int) -> Decimal:
     return COSTS[(n * 53) % len(COSTS)]
 
 
+# The round's questions open together at the launch and stay open three
+# hours (estimate; the 14 Dec run log shows the real close times), soonest
+# close first. With open and close times on the launch's clock, the
+# watchdog and the closing checks are reached (review finding 10).
+OPEN_HOURS = 3
+
+
 def minibench_questions() -> list:
-    return [question(n, slug="minibench") for n in range(1, QUESTIONS + 1)]
+    questions = []
+    for n in range(1, QUESTIONS + 1):
+        q = question(n, slug="minibench").model_copy(
+            update={"open_time": LAUNCH, "close_time": LAUNCH + timedelta(hours=OPEN_HOURS, minutes=n)}
+        )
+        q.already_forecasted = False
+        questions.append(q)
+    return questions
 
 
 class LaunchDryRun(OfflineTestCase):
@@ -100,10 +116,11 @@ class LaunchDryRun(OfflineTestCase):
 
         requests.post = post
 
-    def bot(self, *, cap, at_once=8, full_value=True):
+    def bot(self, *, cap, at_once=8, full_value=True, degrade=True):
         self.set_env(
             GLASS_EARTH_PARALLEL_QUESTIONS=str(at_once),
             GLASS_EARTH_MINIBENCH_FULL_VALUE="true" if full_value else "false",
+            GLASS_EARTH_DEGRADE_BEFORE_SKIP="true" if degrade else "false",
         )
         meter = self.make_meter(
             cap=cap,
@@ -193,26 +210,50 @@ class LaunchDryRun(OfflineTestCase):
                     self.assertEqual(self.most_running, 8)
                     self.assertLess(self.last_minutes(), 60)
                     self.assertLessEqual(bot.meter.spent_today, Decimal(LAUNCH_CAP) - SIDE_ALLOWANCE)
+                    # None an hour open without a forecast, none closed first.
+                    counts = bot.alerts.counts()
+                    for kind in ("forecast_overdue", "closed_before_forecast", "left_closing_soon", "degraded"):
+                        self.assertNotIn(kind, counts)
 
-    def test_the_least_cap_starts_all_sixty_and_a_cent_less_does_not(self):
+    def test_the_least_cap_starts_all_sixty_on_the_usual_path(self):
         bot = self.bot(cap=str(LEAST_CAP))
         self.launch(bot, minibench_questions(), limit_minutes=30)
         self.assertEqual(len(self.posted_at), QUESTIONS)
+        self.assertNotIn("degraded", bot.alerts.counts())
         with self.subTest_folder("cent less"):
+            # A cent less: the last ones close before the cap resets, so
+            # degrade before skip forecasts them on the cheaper path.
             self.posted_at.clear()
             bot = self.bot(cap=str(LEAST_CAP - Decimal("0.01")))
+            self.launch(bot, minibench_questions(), limit_minutes=30)
+            self.assertEqual(len(self.posted_at), QUESTIONS)
+            self.assertGreater(bot.alerts.counts().get("degraded", 0), 0)
+            self.assertEqual(bot.meter.skips, [])
+        with self.subTest_folder("cent less, degrade off"):
+            self.posted_at.clear()
+            bot = self.bot(cap=str(LEAST_CAP - Decimal("0.01")), degrade=False)
             self.launch(bot, minibench_questions(), limit_minutes=30)
             self.assertLess(len(self.posted_at), QUESTIONS)
             self.assertEqual(self.skips_with_room, [])
 
-    def test_at_todays_cap_none_is_skipped_while_the_cap_has_room(self):
-        # US$4.30, the cap since 7 Dec: side by side, a question is skipped
-        # only when nothing runs and less than its reservation is left, and
-        # at least as many get a forecast as one at a time from the same cap
-        # (measured: 32 and 31 of 60). Runs come for four hours, so the cap is
-        # the only limit (a question forecast in one run is in the ledger and
-        # not taken again).
+    def test_at_todays_cap_every_question_is_forecast_some_on_the_cheaper_path(self):
+        # US$4.30, the cap since 7 Dec. The questions close before the cap
+        # resets, so those the cap has no room for go on the cheaper path
+        # (degrade before skip, on by default) and none is skipped.
         bot = self.bot(cap="4.30")
+        self.launch(bot, minibench_questions())
+        self.assertEqual(len(self.posted_at), QUESTIONS)
+        self.assertGreater(bot.alerts.counts().get("degraded", 0), 0)
+        self.assertEqual(bot.meter.skips, [])
+        self.assertLessEqual(bot.meter.spent_today, Decimal("4.30") - SIDE_ALLOWANCE)
+
+    def test_at_todays_cap_with_degrade_off_none_is_skipped_while_the_cap_has_room(self):
+        # Side by side, a question is skipped only when nothing runs and less
+        # than its reservation is left, and at least as many get a forecast
+        # as one at a time from the same cap. Runs come for four hours, so the
+        # cap is the only limit (a question forecast in one run is in the
+        # ledger and not taken again).
+        bot = self.bot(cap="4.30", degrade=False)
         self.launch(bot, minibench_questions())
         side_by_side = len(self.posted_at)
         self.assertGreater(side_by_side, 0)
@@ -222,7 +263,7 @@ class LaunchDryRun(OfflineTestCase):
         self.assertLessEqual(bot.meter.spent_today, Decimal("4.30") - SIDE_ALLOWANCE)
         with self.subTest_folder("one at a time"):
             self.posted_at.clear()
-            one = self.bot(cap="4.30", at_once=1)
+            one = self.bot(cap="4.30", at_once=1, degrade=False)
             self.launch(one, minibench_questions())
             self.assertGreaterEqual(side_by_side, len(self.posted_at))
             self.assertGreater(len(self.posted_at), 0)
@@ -236,6 +277,8 @@ class LaunchDryRun(OfflineTestCase):
         self.assertEqual(len(self.posted_at), QUESTIONS)
         self.assertGreater(len(starts), 1)
         self.assertGreater(self.last_minutes(), 60)
+        # The watchdog says so: the ones still waiting at the hour get an error alert each.
+        self.assertIn("forecast_overdue", bot.alerts.counts())
 
     @contextlib.contextmanager
     def subTest_folder(self, name):

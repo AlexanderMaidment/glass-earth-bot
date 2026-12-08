@@ -166,6 +166,43 @@ class TheBotsOwnRun(OfflineTestCase):
         self.run_batch(third, [question(1, 61 + 24 * 60)])
         self.assertTrue(self.overdue_alerts(third)[0].new_today)
 
+    def test_a_question_given_up_earlier_today_is_not_overdue_in_a_later_run(self):
+        # Review finding 14: the later run's question_given_up repeats the
+        # day's (raised_earlier_today) and still names the question.
+        self.set_env(GLASS_EARTH_MAX_FAILED_RUNS="3")
+        with Path("alerts.jsonl").open("a", encoding="utf-8") as f:
+            for n in range(3):
+                when = NOW - timedelta(hours=2, minutes=20 * n)
+                f.write(json.dumps({"kind": "question_failed", "question_id": 80001, "level": "error",
+                                    "recorded_at_utc": when.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                    "utc_day": when.strftime("%Y-%m-%d"), "detail": "RuntimeError"}) + "\n")
+        first = self.bot(cap="5.00")
+        self.run_batch(first, [question(1, 61)])
+        self.assertIn("question_given_up", [a.kind for a in first.alerts.alerts])
+        self.assertEqual(self.overdue_alerts(first), [])
+        self.clock_now = NOW + timedelta(minutes=20)
+        second = self.bot(cap="5.00")
+        self.run_batch(second, [question(1, 81)])
+        self.assertIn(
+            ("question_given_up", 80001), [(a.kind, a.question_id) for a in second.alerts.raised_earlier_today]
+        )
+        self.assertEqual(self.overdue_alerts(second), [])
+        self.assertEqual(self.metaculus.forecasts(), [])
+
+    def test_a_watchdog_that_fails_never_stops_the_run(self):
+        # Review finding 7: the check raising is logged and the run goes on.
+        bot = self.bot(cap="5.00")
+
+        def broken(questions, sent):
+            raise RuntimeError("SYNTHETIC: the watchdog broke")
+
+        bot._watch_forecasts = broken
+        with self.assertLogs("main", "WARNING") as logs:
+            reports = self.run_batch(bot, [question(1, 90)])
+        self.assertFalse([r for r in reports if isinstance(r, BaseException)])
+        self.assertEqual(len(self.metaculus.forecasts()), 1)
+        self.assertIn("Watchdog: this batch was not checked (RuntimeError)", "\n".join(logs.output))
+
 
 def post(pid, qid, minutes_ago, *, mine=False):
     return {

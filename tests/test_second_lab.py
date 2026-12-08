@@ -8,6 +8,7 @@ library's retry wait and the connection retry's wait are both replaced.
 
 import contextlib
 import io
+import types
 from pathlib import Path
 from unittest import mock
 
@@ -127,7 +128,11 @@ class SecondLabTests(RunCase):
         self.assertEqual(self.called().count(main.SECOND_RESEARCH_MODEL), 1)
         [alert] = self.alerts("second_lab")
         self.assertEqual(alert["level"], "warning")
-        self.assertIn(f"research by {main.RESEARCH_MODEL} failed (RuntimeError)", alert["detail"])
+        # Review finding 18: the alert says who stands in, not that it answered.
+        self.assertEqual(
+            alert["detail"],
+            f"research by {main.RESEARCH_MODEL} failed (RuntimeError); {main.SECOND_RESEARCH_MODEL} stands in",
+        )
         self.assertEqual(self.alerts("question_failed"), [])
 
     def test_a_failing_parser_switches_lab_without_asking_the_forecaster_again(self):
@@ -139,7 +144,12 @@ class SecondLabTests(RunCase):
         self.assertAlmostEqual(forecast["probability_yes"], 0.30)
         self.assertEqual(len(self.models.forecast_calls), 1)
         self.assertIn(main.SECOND_PARSER_MODEL, self.called())
-        self.assertTrue(any("parsing failed" in a["detail"] for a in self.alerts("second_lab")))
+        self.assertTrue(
+            any(
+                "parsing failed" in a["detail"] and a["detail"].endswith(f"{main.SECOND_PARSER_MODEL} stands in")
+                for a in self.alerts("second_lab")
+            )
+        )
 
     def test_when_both_labs_fail_the_question_fails_and_nothing_is_posted(self):
         self.set_env(GLASS_EARTH_SECOND_LAB="true")
@@ -160,11 +170,43 @@ class SecondLabTests(RunCase):
         self.assertIn("GLASS_EARTH_SECOND_LAB: ${{ vars.GLASS_EARTH_SECOND_LAB }}", text)
 
 
+class ConnectionRetrySwitchTests(RunCase):
+    """Review finding 1: the retry books each failed try at its worst case, so it is off by default."""
+
+    def test_off_by_default_a_dropped_connection_fails_its_try_as_before(self):
+        self.models.raise_next = [dropped()]
+        console, stop = self.run_main()
+        self.assertIsNone(stop)
+        self.assertIn("Connection retry: off (GLASS_EARTH_CONNECTION_RETRY)", console)
+        self.assertEqual(self.naps, [])
+        # The library's own second try answers, as before L4.
+        self.assertEqual(self.called()[:2], [main.RESEARCH_MODEL, main.RESEARCH_MODEL])
+        self.assertEqual(len(self.metaculus.forecasts()), 1)
+
+    def test_a_setting_the_bot_cannot_use_stops_the_run(self):
+        self.set_env(GLASS_EARTH_CONNECTION_RETRY="yes")
+        _, stop = self.run_main()
+        self.assertTrue(str(stop.code).startswith("Stopped before forecasting: GLASS_EARTH_CONNECTION_RETRY"))
+        self.assertEqual(self.models.calls, [])
+
+    def test_the_workflow_passes_the_switch(self):
+        workflow = Path(main.__file__).resolve().parent / ".github" / "workflows" / "run_bot_on_tournament.yaml"
+        text = workflow.read_text(encoding="utf-8")
+        self.assertIn("GLASS_EARTH_CONNECTION_RETRY: ${{ vars.GLASS_EARTH_CONNECTION_RETRY }}", text)
+
+
 class DroppedConnectionTests(RunCase):
+    """L4's retry, with its switch on."""
+
+    def setUp(self):
+        super().setUp()
+        self.set_env(GLASS_EARTH_CONNECTION_RETRY="true")
+
     def test_a_connection_error_with_no_status_is_tried_again(self):
         self.models.raise_next = [dropped()]
-        _, stop = self.run_main()
+        console, stop = self.run_main()
         self.assertIsNone(stop)
+        self.assertIn("Connection retry: on (GLASS_EARTH_CONNECTION_RETRY)", console)
         self.assertEqual(self.naps, [5.0])
         self.assertEqual(self.called()[:2], [main.RESEARCH_MODEL, main.RESEARCH_MODEL])
         self.assertEqual(len(self.metaculus.forecasts()), 1)
@@ -209,3 +251,20 @@ class EmptyAnswerTests(RunCase):
         self.assertIsNone(stop)
         self.assertEqual(self.alerts("empty_answers"), [])
         self.assertEqual(len(self.metaculus.forecasts()), 1)
+
+
+class EmptyReplyTests(OfflineTestCase):
+    """Review finding 17: a reply with only reasoning text is an answer (the library reads it)."""
+
+    @staticmethod
+    def reply(content, reasoning=None):
+        message = types.SimpleNamespace(content=content, reasoning_content=reasoning)
+        return types.SimpleNamespace(choices=[types.SimpleNamespace(message=message)])
+
+    def test_only_a_reply_with_no_text_anywhere_is_empty(self):
+        self.assertFalse(metered_llm.is_empty_answer(self.reply(None, "Probability: 30%")))
+        self.assertFalse(metered_llm.is_empty_answer(self.reply("Probability: 30%")))
+        self.assertTrue(metered_llm.is_empty_answer(self.reply(None, "  ")))
+        self.assertTrue(metered_llm.is_empty_answer(self.reply(None)))
+        self.assertTrue(metered_llm.is_empty_answer(self.reply("  \n")))
+        self.assertFalse(metered_llm.is_empty_answer(object()))  # not a reply: not counted

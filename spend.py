@@ -1031,11 +1031,11 @@ class SpendMeter:
         """
         Held while a batch of questions is forecast against this meter.
 
-        The cap check before a question counts what is spent and in flight,
-        not the rest of a question still running, so questions must run one
-        at a time. This refuses a second batch that would run alongside one
-        already running (from the same bot or another bot sharing this meter)
-        before it spends anything.
+        The cap check before a question counts what is spent, in flight and
+        held by the questions of this batch (one at a time, or side by side
+        with each holding its worst case: question_running). This refuses a
+        second batch that would run alongside one already running (from the
+        same bot or another bot sharing this meter) before it spends anything.
         """
         if self._batch_running:
             raise OverlappingBatchRefused(

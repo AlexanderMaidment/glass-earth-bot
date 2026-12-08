@@ -205,6 +205,7 @@ class AlertBook:
         self._seen_today: set[tuple[str, int | None, str | None]] | None = None
         # Lines on file by (kind, question id), read once, for times_recorded.
         self._all_counts: dict[tuple[str, Any], int] | None = None
+        self._failures: list[tuple[Any, datetime | None, str]] | None = None
 
     # ------------------------------------------------------------ reading
 
@@ -305,6 +306,38 @@ class AlertBook:
                 counts[key] = counts.get(key, 0) + 1
             self._all_counts = counts
         return self._all_counts.get((kind, question_id), 0)
+
+    def failures_counted(self, question_id: int, *, since: datetime, ignore: frozenset[str]) -> int:
+        """
+        The question's question_failed lines recorded at or after since,
+        leaving out those whose detail (the error's type names) names one of
+        ignore, and those with no time that can be read. Read once a run.
+        """
+        if self._failures is None:
+            failures: list[tuple[Any, datetime | None, str]] = []
+            try:
+                lines = read_json_lines(self.path)
+            except (OSError, UnicodeDecodeError):  # an unreadable file must never stop a run
+                lines = []
+            for line in lines:
+                if line.get("kind") != "question_failed":
+                    continue
+                try:
+                    when: datetime | None = datetime.strptime(
+                        str(line.get("recorded_at_utc")), "%Y-%m-%dT%H:%M:%SZ"
+                    ).replace(tzinfo=timezone.utc)
+                except ValueError:
+                    when = None
+                failures.append((line.get("question_id"), when, str(line.get("detail") or "")))
+            self._failures = failures
+        count = 0
+        for failed_id, when, detail in self._failures:
+            if failed_id != question_id or when is None or when < since:
+                continue
+            if ignore & set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", detail)):
+                continue
+            count += 1
+        return count
 
     def _say(self, text: str) -> None:
         if self._out is not None:
