@@ -1071,6 +1071,49 @@ class Yielding(ShadowCase):
         self.assertIn(("runs", shadow.SHADOW_WORKFLOW, "2026-11-23"), github.calls)
         self.assertIn(": 555. ", self.shown[-1])
 
+    def test_a_re_run_plans_nothing_and_starts_nothing(self):
+        # GitHub keeps the run id when a run is re-run; only GITHUB_RUN_ATTEMPT changes.
+        names = ("binary", "numeric", "date")
+        self.post(*lines_for(*names))
+        env = self.env(**{spend.SHADOW_DAILY_CAP_ENV: "4.50"})
+        for attempt in ("2", "x"):
+            with self.subTest(attempt=attempt):
+                github = FakeGitHub()
+                code, fake, _ = self.cards([load_post(name) for name in names], github=github,
+                                           env=self.env(GITHUB_RUN_ATTEMPT=attempt))
+                self.assertEqual((code, fake.calls, github.calls), (1, [], []))
+                self.assertEqual(self.outputs(), {"loop": "no", "record": "no"})
+                self.assertEqual(self.shown[-1], f"Shadow halted: run 777 is a re-run (attempt {attempt}), which "
+                                                 "would spend again under a run id already planned. Nothing is "
+                                                 "planned; a new run plans afresh.")
+                self.output_file.unlink()
+        code, _, _ = self.cards([load_post(name) for name in names], env=self.env(GITHUB_RUN_ATTEMPT="1"))
+        self.assertEqual((code, self.plan()["run_budget_usd"]), (0, "4.50"))
+        # Attempt 1 lost its loop: the record job books the whole budget as lost.
+        self.assertEqual(self.record("failure", env=env), 0)
+        self.assertEqual(spend.shadow_spent(self.log(shadow.SPEND_FILE), day=DAY), Decimal("4.50"))
+        # Attempt 2 ("Re-run failed jobs") runs the loop job again on the same plan and cards: it starts nothing.
+        model = ScriptedModel()
+        rerun = self.env(GITHUB_RUN_ATTEMPT="2", **{spend.SHADOW_DAILY_CAP_ENV: "4.50"})
+        self.assertEqual(self.loop(model, env=rerun), 0)
+        self.assertEqual((model.requests, self.credit_checks), ([], []))
+        self.assertFalse(self.out.exists())
+        self.assertEqual(self.shown[-1], "Shadow loop: nothing started: run 777 is a re-run (attempt 2), which would "
+                                         "spend again under a run id already planned.")
+        self.assertEqual(self.record("success", env=rerun), 0)
+        self.assertEqual(spend.shadow_spent(self.log(shadow.SPEND_FILE), day=DAY), Decimal("4.50"))
+
+        # The halt check reads the jobs of every attempt, so a re-run's skipped jobs do not hide a lost loop.
+        asked = []
+
+        def opener(request, timeout):
+            asked.append(request.full_url)
+            return io.BytesIO(json.dumps({"jobs": []}).encode("utf-8"))
+
+        shadow.GitHubApi(token="SYNTHETIC-github-token", repository="synthetic/bot", opener=opener).jobs(555)
+        self.assertEqual(asked,
+                         ["https://api.github.com/repos/synthetic/bot/actions/runs/555/jobs?per_page=100&filter=all"])
+
 
 # ==================================================================== money
 

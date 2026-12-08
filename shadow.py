@@ -792,7 +792,8 @@ class GitHubApi:
         return runs
 
     def jobs(self, run_id: int) -> list[dict[str, Any]]:
-        data = self._get(f"actions/runs/{int(run_id)}/jobs", {"per_page": 100})
+        """The run's jobs in every attempt: a re-run's jobs do not hide an earlier attempt's loop."""
+        data = self._get(f"actions/runs/{int(run_id)}/jobs", {"per_page": 100, "filter": "all"})
         jobs = data.get("jobs", []) if isinstance(data, dict) else []
         return [job for job in jobs if isinstance(job, dict)]
 
@@ -929,6 +930,23 @@ def run_id_from_env(environ: Mapping[str, str]) -> str:
     return run_id if run_id.isdigit() else "0"
 
 
+def run_attempt_from_env(environ: Mapping[str, str]) -> int:
+    """
+    The run's attempt: 1, or more for a re-run, which keeps the run id. Unset
+    outside Actions (1); a value that is not a whole number counts as a re-run.
+    """
+    attempt = (environ.get("GITHUB_RUN_ATTEMPT") or "").strip()
+    if not attempt:
+        return 1
+    return int(attempt) if attempt.isdigit() and int(attempt) >= 1 else 2
+
+
+def _re_run_text(environ: Mapping[str, str]) -> str:
+    attempt = (environ.get("GITHUB_RUN_ATTEMPT") or "").strip()
+    return (f"run {run_id_from_env(environ)} is a re-run (attempt {attempt}), "
+            "which would spend again under a run id already planned")
+
+
 def run_url_from_env(environ: Mapping[str, str]) -> str | None:
     server, repository, run_id = (
         environ.get("GITHUB_SERVER_URL"),
@@ -995,6 +1013,10 @@ def cards_command(
         _show("Shadow: nothing planned: " + "; ".join(missing) + ".")
         write_outputs(environ, outputs)
         return 0
+    if run_attempt_from_env(environ) > 1:
+        _show(f"Shadow halted: {_re_run_text(environ)}. Nothing is planned; a new run plans afresh.")
+        write_outputs(environ, outputs)
+        return 1
     run_id = run_id_from_env(environ)
     api = api if api is not None else GitHubApi.from_env(environ)
     unreadable = log_unreadable(api, paths.log_dir, (environ.get(LOG_CHECKOUT_ENV) or "").strip())
@@ -1831,6 +1853,9 @@ def loop_command(
     if missing:
         _show("Shadow loop: nothing started: " + "; ".join(missing) + ".")
         return 1
+    if run_attempt_from_env(environ) > 1:
+        _show(f"Shadow loop: nothing started: {_re_run_text(environ)}.")
+        return 0
     run_id = run_id_from_env(environ)
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
     if str(plan.get("run_id")) != run_id:
