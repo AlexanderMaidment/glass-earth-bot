@@ -311,6 +311,13 @@
     46239
    ],
    "worst": []
+  },
+  "2026-12-09": {
+   "notes": [],
+   "questions": [
+    47071
+   ],
+   "worst": []
   }
  },
  "questions": {
@@ -2335,6 +2342,28 @@
    "question_id": 47027,
    "reported_on": "2026-12-03",
    "resolved_at_utc": "2026-12-01T16:26:00Z",
+   "score_note": null,
+   "type": "multiple_choice"
+  },
+  "47071": {
+   "above_uniform": 0.924258901523332,
+   "brier": null,
+   "cause": null,
+   "closed_at_utc": "2026-12-02T21:00:00Z",
+   "forecast_recorded_at_utc": "2026-12-02T18:11:46Z",
+   "forecast_source": "ledger",
+   "forecast_text": "36% on the outcome",
+   "log_score": -1.0216512475319814,
+   "metaculus_baseline_score": 44.38855129545652,
+   "metaculus_peer_score": 23.268125887256996,
+   "outcome": null,
+   "outcome_text": "option 4 of 7",
+   "post_id": 46813,
+   "probability_on_outcome": 0.36,
+   "probability_yes": null,
+   "question_id": 47071,
+   "reported_on": "2026-12-09",
+   "resolved_at_utc": "2026-12-08T19:31:00Z",
    "score_note": null,
    "type": "multiple_choice"
   }
