@@ -1400,6 +1400,11 @@ def spend_log_paths(github_actions: bool | None = None) -> tuple[Path, list[Path
 # against forecasts/spend.jsonl or the live daily cap. Everything here is new
 # and nothing above calls it.
 
+# The shadow section's own imports, here so nothing above changes.
+import functools  # noqa: E402
+import unicodedata  # noqa: E402
+from collections.abc import Sequence  # noqa: E402
+
 # The run mode on every shadow spend line. It is not a forecast run mode, so
 # a shadow line can never count as a live run's spending.
 SHADOW_RUN_MODE = "shadow"
@@ -1446,6 +1451,93 @@ def safe_token_estimate(text: str) -> int:
     """
     ascii_characters = sum(1 for character in text if ord(character) < 128)
     return math.ceil(ascii_characters / 3) + (len(text) - ascii_characters) + 50
+
+
+# ------------------------------------------------------------------ the shadow's input bound
+#
+# A true bound of the input tokens a shadow model call sends, for its
+# reservation (only the results search_web reads stay an estimate, in
+# web_tools.py). A text counts the UTF-8 bytes of its largest form, raw or in
+# a Unicode normal form: a tokenizer that works on those bytes makes at most
+# one token a byte (proven for byte-level BPE and SentencePiece; an estimate
+# for the loop model's own tokenizer, which is not public). Each message adds
+# a framing, and a tool list adds the provider's tool-use prompt.
+
+# (e) The most input tokens one message's framing adds (its role and block markers), over its JSON.
+MESSAGE_FRAMING_TOKENS = 20
+# (e) The provider's tool-use system prompt: twice the largest figure Anthropic gives, 530 tokens (rule: its
+# documentation).
+TOOL_PROMPT_TOKENS = 1000
+# (c) The most UTF-8 bytes one character takes, raw or in a normal form: U+FDFA in NFKD.
+MAX_CHAR_BYTES = 33
+# The Unicode normal forms a text may reach a tokenizer in, besides its raw form.
+FORMS = ("NFC", "NFD", "NFKC", "NFKD")
+
+
+@functools.lru_cache(maxsize=65536)
+def char_bound(character: str) -> int:
+    """(c) The most UTF-8 bytes one character takes raw or in a normal form (33 at most, U+FDFA)."""
+    sizes = [len(character.encode("utf-8", "surrogatepass"))]
+    sizes += [len(unicodedata.normalize(form, character).encode("utf-8", "surrogatepass")) for form in FORMS]
+    return max(sizes)
+
+
+def max_form_bytes(text: str) -> int:
+    """
+    M(text): len(text) when text.isascii(), else the sum of char_bound over
+    its characters. Composing characters never adds bytes (c: every
+    canonical pair), so M is at least the UTF-8 bytes of the whole text raw
+    and in each normal form, and so at least its tokens on a tokenizer that
+    makes at most one token a byte.
+    """
+    if text.isascii():
+        return len(text)
+    return sum(char_bound(character) for character in text)
+
+
+def message_bound(message: Mapping[str, Any]) -> int:
+    """
+    The most input tokens one message adds: M of its JSON
+    (ensure_ascii=False, default=str), each tool call's function.arguments
+    again as json.dumps(arguments, ensure_ascii=True), and
+    MESSAGE_FRAMING_TOKENS. A provider may render the arguments escaped (c:
+    6 bytes a CJK character against 3), so both renderings count.
+    """
+    escaped = 0
+    for call in message.get("tool_calls") or ():
+        function = call.get("function") if isinstance(call, Mapping) else getattr(call, "function", None)
+        arguments = function.get("arguments") if isinstance(function, Mapping) else getattr(function, "arguments", None)
+        if arguments is not None:
+            # A JSON string in every call the loop sends; anything else counts too, which only adds.
+            escaped += len(json.dumps(arguments, ensure_ascii=True, default=str))
+    return max_form_bytes(json.dumps(message, ensure_ascii=False, default=str)) + escaped + MESSAGE_FRAMING_TOKENS
+
+
+def tools_bound(schemas: Sequence[Mapping[str, Any]]) -> int:
+    """
+    The most input tokens a tool list adds: 0 with no schemas; else the
+    larger of M(their JSON) and the length of their ASCII-escaped JSON,
+    MESSAGE_FRAMING_TOKENS a tool and TOOL_PROMPT_TOKENS.
+    """
+    if not schemas:
+        return 0
+    raw = json.dumps(list(schemas), ensure_ascii=False, default=str)
+    escaped = json.dumps(list(schemas), ensure_ascii=True, default=str)
+    return max(max_form_bytes(raw), len(escaped)) + MESSAGE_FRAMING_TOKENS * len(schemas) + TOOL_PROMPT_TOKENS
+
+
+def prompt_bound(prompt: Any) -> int:
+    """
+    The most input tokens a SendOnceLlm prompt (a string or a list of
+    messages) holds: M of its JSON (ensure_ascii=False, default=str) and
+    MESSAGE_FRAMING_TOKENS times max(2, n + 1), n the number of messages (1
+    for a string, which goes out as one user message). Never through
+    metered_llm._prompt_text: ASCII escapes shrink M (c: U+FDFA becomes 6
+    bytes, not 33).
+    """
+    messages = len(prompt) if isinstance(prompt, (list, tuple)) else 1
+    text = json.dumps(prompt, ensure_ascii=False, default=str)
+    return max_form_bytes(text) + MESSAGE_FRAMING_TOKENS * max(2, messages + 1)
 
 
 class ShadowSpendMeter(SpendMeter):
