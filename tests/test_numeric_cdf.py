@@ -226,12 +226,20 @@ class FloorsAndLimitsTests(unittest.TestCase):
         self.assertAlmostEqual(fat[-1], 0.70)
 
     def test_there_is_no_blanket_widening(self):
-        # A narrow forecast keeps its width: only 1% is spread evenly (the
-        # site's smallest step), against the live guardrail's 5%.
+        # A narrow forecast keeps its width: the only even share is the
+        # floor, here the site's smallest step with its spare (1.01%), against
+        # the live guardrail's 5%. Every step but the forecaster's own holds
+        # exactly that share / outcomes.
         bounds = Bounds(0, 100, False, False)
         narrow = [0.0] * 100 + [1.0] * 101
-        floored = floor_cdf(narrow, bounds)
+        floored = floor_cdf(narrow, bounds, even_floor=0.01)
         self.assertGreater(floored[100] - floored[99], 0.98)
+        share = numeric.even_share(0.01)
+        self.assertAlmostEqual(share, 0.0101, places=12)
+        for i, step in enumerate(steps_of(floored)):
+            if i != 99:
+                self.assertAlmostEqual(step, share / 200, delta=2e-10)
+        self.assertAlmostEqual(floored[100] - floored[99], 1 - share + share / 200, delta=2e-10)
         widened = widen(narrow, bounds)
         self.assertLess(widened[100] - widened[99], 0.96)
 
@@ -277,6 +285,13 @@ class FloorsAndLimitsTests(unittest.TestCase):
                 floor_cdf(cdf, Bounds(0, 100, True, True))
         with self.assertRaises(DistributionError):
             floor_cdf([0.5, 0.4, 0.6], Bounds(0, 100, True, True))
+        # The threshold is the even share (finding 12): 94% below and the 2%
+        # tail floor above leave 4% inside, enough for an even floor of 1%
+        # and not for one of 5%.
+        mostly_below = [0.94 + 0.04 * i / 200 for i in range(201)]
+        floor_cdf(mostly_below, Bounds(0, 100, True, True), even_floor=0.01)
+        with self.assertRaisesRegex(DistributionError, "Almost all of the forecast lies beyond"):
+            floor_cdf(mostly_below, Bounds(0, 100, True, True), even_floor=0.05)
 
 
 class ChecksBeforeAReAskTests(unittest.TestCase):
@@ -390,9 +405,10 @@ class OneMemberTests(unittest.TestCase):
         self.assertEqual(moved.cdf, cdf_from_percentiles(FINE, grid))
         not_asked = numeric.settle_member(MOSTLY_ABOVE, None, grid)
         self.assertEqual((not_asked.dropped, not_asked.asked_again, not_asked.kind), (False, False, "range"))
-        # A range problem answered with a units slip is dropped.
+        # A range problem answered with a units slip keeps the first answer (finding 4): it was valid.
         worse = numeric.settle_member(MOSTLY_ABOVE, WRONG_UNITS, grid)
-        self.assertEqual((worse.dropped, worse.kind), (True, "units"))
+        self.assertEqual((worse.dropped, worse.asked_again, worse.kind), (False, True, "range"))
+        self.assertEqual(worse.cdf, cdf_from_percentiles(MOSTLY_ABOVE, grid))
 
     def test_the_kind_is_all_that_a_log_may_show(self):
         for first, second in ((WRONG_UNITS, WRONG_UNITS), (MOSTLY_ABOVE, MOSTLY_ABOVE), (WRONG_UNITS, None)):
@@ -410,6 +426,13 @@ class OneMemberTests(unittest.TestCase):
         # 3% above the upper bound cannot go with a 99th percentile inside the range.
         clash = numeric.with_tails(FINE, grid.bounds, above=0.03)
         self.assertEqual(numeric.member_problem(clash, grid)[0], "invalid")
+        # A tail at a level already stated must agree with that percentile (finding 5): 5% below 0 against a 5th
+        # percentile of 20 is refused, not dropped without a word; a 5th percentile within a hundredth of the
+        # scale of the bound is replaced by the bound.
+        with self.assertRaisesRegex(DistributionError, "contradicts the stated 5th percentile"):
+            numeric.with_tails(FINE, grid.bounds, below=0.05)
+        near = {**FINE, 1: -3, 5: 0.5}
+        self.assertEqual(numeric.with_tails(near, grid.bounds, below=0.05)[5.0], 0.0)
         # A tail on a closed bound, or of nothing, adds no point.
         self.assertEqual(len(numeric.with_tails(FINE, GRIDS["closed"].bounds, below=0.1, above=0.1)), 11)
         self.assertEqual(len(numeric.with_tails(FINE, grid.bounds, below=0.0, above=None)), 11)
@@ -473,6 +496,10 @@ class DiscreteMemberTests(unittest.TestCase):
         self.assertEqual((unanswered.dropped, unanswered.kind), (True, "invalid"))
         held = numeric.settle_discrete_member(self.MOSTLY_ABOVE, self.MOSTLY_ABOVE, grid)
         self.assertEqual((held.dropped, held.asked_again, held.kind), (False, True, "range"))
+        # A valid first answer survives a bad re-ask (finding 4).
+        kept = numeric.settle_discrete_member(self.MOSTLY_ABOVE, self.TOO_FEW, grid)
+        self.assertEqual((kept.dropped, kept.asked_again, kept.kind), (False, True, "range"))
+        self.assertEqual(kept.cdf, cdf_from_pmf(self.MOSTLY_ABOVE[0], grid, above=self.MOSTLY_ABOVE[2]))
         cdf = numeric.pooled_submission([fine, fixed, gone], grid)
         check_site_limits(cdf, grid.bounds)
         self.assertEqual(len(cdf), 12)

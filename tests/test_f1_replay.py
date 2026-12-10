@@ -4,10 +4,10 @@ F1, the gate 2 replay (scripts/f1_replay.py), on made-up numbers only.
 Every ledger line, resolution and forecast here is built in this file and is
 SYNTHETIC: the question ids (990001 on) and posts (991001 on) are invented,
 and the links point at example.invalid. No test reads a file under forecasts/,
-asks Metaculus anything or calls a model. Part 1 of P2 gives
-numeric.to_submission_p2 its even_floor and tail_floor settings; until then
-the rows that rebuild forecasts run on a made-up stand-in for it (StandIn),
-and the tests of the real one are skipped.
+asks Metaculus anything or calls a model. Most rows that rebuild forecasts
+run on a made-up stand-in for numeric.to_submission_p2 (StandIn), whose
+numbers can be checked by hand; RealFloorTests run on the real one, which
+takes the even_floor and tail_floor settings since part 1 of P2.
 """
 
 from __future__ import annotations
@@ -15,7 +15,6 @@ from __future__ import annotations
 import contextlib
 import faulthandler
 import importlib.util
-import inspect
 import io
 import json
 import math
@@ -43,9 +42,6 @@ SPEC.loader.exec_module(f1)
 FIXTURES = REPO / "tests" / "fixtures" / "f1"
 LEDGER_FIXTURE = FIXTURES / "ledger_made_up.jsonl"
 RESOLUTIONS_FIXTURE = FIXTURES / "resolutions_made_up.jsonl"
-
-# Part 1 adds the floors to numeric.to_submission_p2; the tests of the real one wait for it.
-PART_ONE = all(name in inspect.signature(numeric.to_submission_p2).parameters for name in ("even_floor", "tail_floor"))
 
 
 def setUpModule() -> None:
@@ -300,9 +296,10 @@ def write_lines(path: Path, lines: list[dict[str, Any]]) -> Path:
 
 class StandIn:
     """
-    Made up for these tests, as part 1's numeric.to_submission_p2(cdf, grid,
-    *, even_floor, tail_floor) is not built yet: at least the tail floor
-    beyond each open bound, and an even share of the rest spread over the range.
+    Made up for these tests, so that a row's numbers can be checked by hand:
+    at least the tail floor beyond each open bound, and an even share of the
+    rest spread over the range. The real numeric.to_submission_p2 takes the
+    same keywords (RealFloorTests).
     """
 
     def __init__(self) -> None:
@@ -729,7 +726,6 @@ class RowTests(OfflineTestCase):
         self.assertNotIn("example.invalid", text)
 
 
-@unittest.skipUnless(PART_ONE, "part 1 gives numeric.to_submission_p2 its even_floor and tail_floor")
 class RealFloorTests(OfflineTestCase):
     """The rebuilt rows on the real numeric.to_submission_p2, once part 1 has given it the floors."""
 
@@ -948,7 +944,8 @@ class CommandTests(OfflineTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("LOADED []", result.stdout)
         self.assertIn("F1 replay (gate 2).", result.stdout)
-        self.assertIn("NOT AVAILABLE" if not PART_ONE else "R1, the even floor", result.stdout)
+        self.assertIn("R1, the even floor", result.stdout)
+        self.assertNotIn("NOT AVAILABLE", result.stdout)
 
     def test_score_opens_only_the_files_it_is_given(self) -> None:
         details = Path(os.getcwd()) / "details.jsonl"

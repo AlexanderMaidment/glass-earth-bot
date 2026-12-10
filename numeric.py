@@ -6,10 +6,12 @@ copied here whole. Added for the Spring plan's section 1.7 (the P2 changes, each
 
 - PCHIP, a monotone cubic, through the percentile points on the question's own scale (linear or log), in place of
   straight lines. Ties (a point mass) still use straight lines.
-- to_submission_p2: at least 2% beyond each open bound, closed bounds pinned at 0 and 1, the least uniform share that
-  meets the site's smallest step, and no other widening; no step above 38 / outcomes; then the site's own limits,
-  computed from the question's own grid, are checked (check_site_limits).
-- units_check and range_check: the two checks that should lead to one re-ask of the model.
+- to_submission_p2: at least 2% beyond each open bound, closed bounds pinned at 0 and 1, an even share of all the
+  probability spread over the range (the even floor, never under 1.01 times the site's smallest step), and no other
+  widening; no step above 38 / outcomes; then the site's own limits, computed from the question's own grid, are
+  checked (check_site_limits).
+- member_problem and answer_problem (check_stated, units_slip, with_tails and range_check): the checks that lead to
+  one re-ask of the model; settle_kinds: which answer a member keeps after it.
 
 NOT wired into main.py: nothing the live bot does has changed. The re-ask itself, the eleven-percentile prompt, the
 latest value in the prompt and the pooled forecast are still to build. Tested on synthetic numbers only.
@@ -24,8 +26,9 @@ adapter takes a fuller answer:
 - larger discrete questions: percentiles read as whole outcomes, so a tie puts its mass in that outcome's own cell.
 
 Everything becomes a CDF on the question's own grid. Combining forecasts is always the mean of CDFs (a mixture), never the
-mean of percentiles, which throws the spread between forecasts away. The same widening as guardrails.py is applied last,
-then Metaculus's own limits are met and checked. No numpy: the numbers are few and the module must import anywhere.
+mean of percentiles, which throws the spread between forecasts away. spring-bot's to_submission then applies the same
+widening as guardrails.py; P2's to_submission_p2 applies only the floors (floor_cdf) and the step cap. Either way
+Metaculus's own limits are met and checked last. No numpy: the numbers are few and the module must import anywhere.
 """
 
 from __future__ import annotations
@@ -50,21 +53,37 @@ TOLERANCE = 1e-9
 TAIL_FLOOR = 0.02
 # P2: our own step cap, 38 / outcomes (0.19 on 201 points), under the site's 40 / outcomes.
 OUR_MAX_STEP = 0.95 * MAX_STEP
-# P2: a median this many times the latest value, or that fraction of it, is taken for a units slip.
+# P2: a median this many times the largest value of the range, or that fraction of the lower bound, is taken for a
+# units slip.
 UNITS_FACTOR = 1000.0
 # On a linear scale, a median this many range-widths beyond a bound is taken for a slip of units too.
 UNITS_WIDTHS = 10.0
+# P2 (finding 7): a median this many times the latest value, or that fraction of it, is taken for a units slip.
+UNITS_LATEST_FACTOR = 50.0
+# P2 (finding 7): on a question in percent whose range runs to at least this, stated values all between 0 and 1 are
+# taken for fractions written for percents.
+PERCENT_RANGE_LEAST = 5.0
 # P2: this much of the mass beyond one bound gets a re-ask.
 RANGE_SHARE = 0.5
+# P2 (finding 12): the even share is never under this many times the site's smallest step, so that every step clears
+# the site's least by 1% of it whatever the rounding.
+EVEN_SPARE = 1.01
+# P2: the even floor when none is given, a share of all the probability: the site's smallest step, which runs as
+# EVEN_SPARE times it (1.01%).
+EVEN_FLOOR_DEFAULT = MIN_STEP
 
 
 class DistributionError(ValueError):
     """The forecast is not a valid distribution, or cannot be made one without a guess."""
 
 
+def _finite(value: object) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+
+
 @dataclass(frozen=True)
 class Bounds:
-    """A numeric question's range (from spring/contract.py)."""
+    """A numeric question's range (from spring/contract.py). It is checked when it is made (finding 10)."""
 
     lower: float
     upper: float
@@ -73,13 +92,22 @@ class Bounds:
     zero_point: float | None = None
     inbound_outcome_count: int | None = None
 
+    def __post_init__(self) -> None:
+        self.check()
+
     def check(self) -> None:
+        if not _finite(self.lower) or not _finite(self.upper):
+            raise DistributionError("Both bounds must be finite numbers")
         if not self.lower < self.upper:
             raise DistributionError(f"The lower bound {self.lower} is not below the upper bound {self.upper}")
-        if self.zero_point is not None and self.zero_point >= self.lower:
-            raise DistributionError("The zero point of a log scale must be below the lower bound")
-        if self.inbound_outcome_count is not None and self.inbound_outcome_count < 1:
-            raise DistributionError("A discrete question needs at least one outcome")
+        if self.zero_point is not None:
+            if not _finite(self.zero_point):
+                raise DistributionError("The zero point of a log scale must be a finite number")
+            if self.zero_point >= self.lower:
+                raise DistributionError("The zero point of a log scale must be below the lower bound")
+        count = self.inbound_outcome_count
+        if count is not None and (isinstance(count, bool) or not isinstance(count, int) or count < 1):
+            raise DistributionError("A discrete question needs a whole number of outcomes, at least one")
 
 
 @dataclass(frozen=True)
@@ -274,33 +302,43 @@ def cdf_from_percentiles(stated: Mapping[int, float], grid: Grid) -> list[float]
         cdf = [min(1.0, max(0.0, pchip(xs, ys, slopes, i / (n - 1)))) for i in range(n)]
     else:
         cdf = [min(1.0, max(0.0, _interpolate(xs, ys, i / (n - 1)))) for i in range(n)]
-    return _rising(cdf)
+    out = _rising(cdf)
+    if not b.open_lower:
+        # Finding 1: mass stated at a closed lower bound belongs to the first step. The CDF must be 0 there, and
+        # read as the CDF's first height it would be cut away by the floors and taken for mass below the range.
+        out[0] = 0.0
+    return out
 
 
 def _whole_outcome_knots(pairs: Sequence[tuple[float, float]], grid: Grid) -> list[tuple[float, float]]:
     """
     Percentiles of a whole-number quantity as knots: a value alone sits at the middle of its cell, and a value repeated
-    from the pa-th to the pb-th percentile puts at least pb - pa inside its own cell.
+    from the pa-th to the pb-th percentile puts at least pb - pa inside its own cell. A value at or beyond a bound (a
+    stated tail, or a value held at a closed bound) keeps its own place and is never grouped (finding 6), so that the
+    share stated beyond a bound stays that size.
     """
     width = 1.0 / grid.outcomes
-    grouped: list[tuple[float, list[float]]] = []
+    grouped: list[tuple[float, list[float], bool]] = []
     for p, v in pairs:
-        # The nearest outcome, so that "3" and "3.0" and a slip of rounding are one outcome.
         loc = grid.location(v)
+        if loc <= 0.0 or loc >= 1.0:
+            grouped.append((loc, [p], False))
+            continue
+        # The nearest outcome, so that "3" and "3.0" and a slip of rounding are one outcome.
         cell = math.floor(loc / width)
         middle = (cell + 0.5) * width
-        if grouped and abs(grouped[-1][0] - middle) < width / 4:
+        if grouped and grouped[-1][2] and abs(grouped[-1][0] - middle) < width / 4:
             grouped[-1][1].append(p)
         else:
-            grouped.append((middle, [p]))
+            grouped.append((middle, [p], True))
     knots: list[tuple[float, float]] = []
-    for middle, ps in grouped:
+    for place, ps, _inside in grouped:
         if len(ps) == 1:
-            knots.append((middle, ps[0]))
+            knots.append((place, ps[0]))
         else:
             # Just inside the cell's lower edge, so that the cell's whole share stays in it.
-            knots.append((middle - width / 2 + width * 1e-6, ps[0]))
-            knots.append((middle + width / 2 - width * 1e-6, ps[-1]))
+            knots.append((place - width / 2 + width * 1e-6, ps[0]))
+            knots.append((place + width / 2 - width * 1e-6, ps[-1]))
     for a, b in zip(knots, knots[1:]):
         if b[0] < a[0]:
             raise DistributionError("The stated outcomes overlap")
@@ -445,30 +483,46 @@ def to_submission(cdf: Sequence[float], grid: Grid) -> list[float]:
     return widened
 
 
-def floor_cdf(cdf: Sequence[float], bounds: Bounds) -> list[float]:
+def _share(value: object, what: str) -> float:
+    if not _finite(value) or not 0.0 <= float(value) < 1.0:  # type: ignore[arg-type]
+        raise DistributionError(f"The {what} must be a share of at least 0 and under 1")
+    return float(value)  # type: ignore[arg-type]
+
+
+def even_share(even_floor: float = EVEN_FLOOR_DEFAULT) -> float:
+    """P2 (finding 12). The share of all the probability that floor_cdf spreads evenly: the floor, never under 1.01%."""
+    return max(_share(even_floor, "even floor"), EVEN_SPARE * MIN_STEP)
+
+
+def floor_cdf(
+    cdf: Sequence[float], bounds: Bounds, *, even_floor: float = EVEN_FLOOR_DEFAULT, tail_floor: float = TAIL_FLOOR
+) -> list[float]:
     """
-    P2 (plan 1.7). The floors and nothing more: at least TAIL_FLOOR beyond each open bound (a larger stated tail is
-    kept), closed bounds pinned at 0 and 1, and the least even share that gives every step the site's smallest step.
-    There is no blanket widening: the width is the forecaster's own.
+    P2 (plan 1.7). The floors and nothing more: at least tail_floor beyond each open bound (a larger stated tail is
+    kept), closed bounds pinned at 0 and 1, and an even share of all the probability (even_share) spread over the
+    range, so that every step holds at least that share / outcomes. Mass at a closed bound stays in the step next to
+    it (finding 1). There is no other widening: the width is the forecaster's own.
     """
     heights = check_probabilities(cdf, "CDF")
     if len(heights) < 2 or max(heights) > 1:
         raise DistributionError("A CDF needs at least two points, none above 1")
     if any(b < a for a, b in zip(heights, heights[1:])):
         raise DistributionError("A CDF must never fall")
-    start, end = heights[0], heights[-1]
+    tail = _share(tail_floor, "tail floor")
+    even = even_share(even_floor)
+    start = heights[0] if bounds.open_lower else 0.0
+    end = heights[-1] if bounds.open_upper else 1.0
     if end <= start:
         raise DistributionError("The CDF puts no probability inside the range")
-    below = max(start, TAIL_FLOOR) if bounds.open_lower else 0.0
-    above = max(1.0 - end, TAIL_FLOOR) if bounds.open_upper else 0.0
+    below = max(start, tail) if bounds.open_lower else 0.0
+    above = max(1.0 - end, tail) if bounds.open_upper else 0.0
     inside = 1.0 - below - above
-    if inside <= MIN_STEP:
+    if inside <= even:
         raise DistributionError("Almost all of the forecast lies beyond the question's bounds")
-    # Each of the grid's steps then holds at least MIN_STEP / outcomes, the site's limit, with a hair to spare.
-    even = min(1.0, MIN_STEP * (1 + 1e-6) / inside)
     last = len(heights) - 1
+    spread = end - start
     out = [
-        below + inside * ((1.0 - even) * (h - start) / (end - start) + even * i / last)
+        below + (inside - even) * min(1.0, max(0.0, (h - start) / spread)) + even * i / last
         for i, h in enumerate(heights)
     ]
     if not bounds.open_lower:
@@ -506,15 +560,17 @@ def check_site_limits(cdf: Sequence[float], bounds: Bounds) -> None:
         raise DistributionError("The CDF must be 1 at a closed upper bound")
 
 
-def to_submission_p2(cdf: Sequence[float], grid: Grid) -> list[float]:
+def to_submission_p2(
+    cdf: Sequence[float], grid: Grid, *, even_floor: float = EVEN_FLOOR_DEFAULT, tail_floor: float = TAIL_FLOOR
+) -> list[float]:
     """
-    P2. The CDF as plan 1.7 would send it: the floors (floor_cdf), no step above 38 / outcomes, then the site's own
-    limits and our tail floor checked. Not used by the live bot yet.
+    P2. The CDF as plan 1.7 would send it: the floors (floor_cdf, at this even floor and tail floor), no step above
+    38 / outcomes, then the site's own limits and the tail floor checked. Not used by the live bot yet.
     """
     if len(cdf) != grid.points:
         raise DistributionError(f"{len(cdf)} points on a grid of {grid.points}")
     bounds = grid.bounds
-    floored = floor_cdf(cdf, bounds)
+    floored = floor_cdf(cdf, bounds, even_floor=even_floor, tail_floor=tail_floor)
     steps = [b - a for a, b in zip(floored, floored[1:])]
     if max(steps) > OUR_MAX_STEP / grid.outcomes:
         floored = [round(v, 10) for v in cap_steps(floored)]
@@ -523,9 +579,9 @@ def to_submission_p2(cdf: Sequence[float], grid: Grid) -> list[float]:
         if not bounds.open_upper:
             floored[-1] = 1.0
     check_site_limits(floored, bounds)
-    if bounds.open_lower and floored[0] < TAIL_FLOOR - TOLERANCE:
+    if bounds.open_lower and floored[0] < tail_floor - TOLERANCE:
         raise DistributionError("Less than the tail floor lies below the open lower bound")
-    if bounds.open_upper and 1.0 - floored[-1] < TAIL_FLOOR - TOLERANCE:
+    if bounds.open_upper and 1.0 - floored[-1] < tail_floor - TOLERANCE:
         raise DistributionError("Less than the tail floor lies above the open upper bound")
     return floored
 
@@ -584,33 +640,66 @@ def answer_format(bounds: Bounds) -> str:
     return "\n".join(lines)
 
 
+# A tail's level matches a stated percentile within this many percentage points (100 x (1 - 0.05) is not 95 exactly).
+LEVEL_TOLERANCE = 1e-9
+
+
 def with_tails(
     stated: Mapping[float, float], bounds: Bounds, *, below: float | None = None, above: float | None = None
 ) -> dict[float, float]:
     """
     The stated percentiles plus the stated probability beyond each open bound, as two more points: "3% below the
-    lower bound" is the 3rd percentile at the lower bound. A percentile already stated at that level is kept. A tail
-    that contradicts the percentiles makes the answer invalid (check_stated), which is one re-ask.
+    lower bound" is the 3rd percentile at the lower bound (finding 5). A tail of 0 adds nothing, and a tail at a
+    closed bound is ignored. A tail below 0, or of 1 or more, is refused (finding 8). When the tail's level is already
+    a stated percentile, that percentile must lie within a hundredth of the scale of the bound, and the bound's point
+    then replaces it; otherwise the two contradict each other and the answer is invalid, which is one re-ask. A tail
+    that contradicts the other percentiles makes them fall, which check_stated refuses: invalid too.
     """
     out = {float(p): float(v) for p, v in stated.items()}
-    if below is not None and bounds.open_lower and 0.0 < below < 1.0:
-        out.setdefault(100.0 * below, float(bounds.lower))
-    if above is not None and bounds.open_upper and 0.0 < above < 1.0:
-        out.setdefault(100.0 * (1.0 - above), float(bounds.upper))
+    grid = Grid(bounds)
+    sides = (
+        ("below", below, bounds.open_lower, float(bounds.lower), False),
+        ("above", above, bounds.open_upper, float(bounds.upper), True),
+    )
+    for side, tail, is_open, bound, upper in sides:
+        if tail is None:
+            continue
+        if not _finite(tail) or not 0.0 <= float(tail) < 1.0:
+            raise DistributionError(f"A probability {side} a bound must be at least 0% and under 100%")
+        if float(tail) == 0.0 or not is_open:
+            continue
+        level = round(100.0 * (1.0 - float(tail)) if upper else 100.0 * float(tail), 9)
+        same = [p for p in out if abs(p - level) <= LEVEL_TOLERANCE]
+        if not same:
+            out[level] = bound
+            continue
+        p = same[0]
+        if not abs(grid.location(out[p]) - grid.location(bound)) <= 0.01:
+            raise DistributionError(f"The stated probability {side} {bound:g} contradicts the stated {p:g}th percentile")
+        out[p] = bound
     return out
 
 
-def units_slip(median: float, bounds: Bounds, latest: float | None = None) -> str | None:
+def units_slip(
+    median: float,
+    bounds: Bounds,
+    latest: float | None = None,
+    *,
+    percent: bool = False,
+    values: Sequence[float] | None = None,
+) -> str | None:
     """
-    The part of units_check that is a slip of units and nothing else: the median is 1,000 times the latest value or
-    more (or a thousandth of it or less), or it lies beyond the question's range by that factor. A median a little
+    The part of units_check that is a slip of units and nothing else (finding 7): the median is 50 times the latest
+    value or more (or a fiftieth of it or less); it lies beyond the question's range by a factor of 1,000, or ten
+    range-widths beyond it on a linear scale; or, on a question in percent (percent) whose range runs from 0 or more to
+    5 or more, every stated value (values) lies between 0 and 1, fractions written for percents. A median a little
     beyond an open bound is not a slip: the answer can lie there, and range_check asks about it once.
     """
     if isinstance(median, bool) or not isinstance(median, (int, float)) or not math.isfinite(median):
         return "the median is not a number"
     if latest is not None and math.isfinite(latest) and latest != 0 and median != 0:
         ratio = abs(median / latest)
-        if ratio >= UNITS_FACTOR or ratio <= 1 / UNITS_FACTOR:
+        if ratio >= UNITS_LATEST_FACTOR or ratio <= 1 / UNITS_LATEST_FACTOR:
             return f"the median {median:g} is {ratio:g} times the latest value, {latest:g}"
     largest = max(abs(bounds.lower), abs(bounds.upper))
     if abs(median) >= UNITS_FACTOR * largest:
@@ -627,6 +716,13 @@ def units_slip(median: float, bounds: Bounds, latest: float | None = None) -> st
                 f"the median {median:g} lies {beyond / width:g} times the width of the question's range "
                 f"beyond it ({bounds.lower:g} to {bounds.upper:g})"
             )
+    if percent and values is not None and bounds.lower >= 0 and bounds.upper >= PERCENT_RANGE_LEAST:
+        numbers = [float(v) for v in values]
+        if numbers and all(0.0 <= v <= 1.0 for v in numbers):
+            return (
+                "every value is between 0 and 1, but the question's unit is percent and its range runs to "
+                f"{bounds.upper:g}"
+            )
     return None
 
 
@@ -635,10 +731,13 @@ def _median_of(stated: Mapping[float, float]) -> float:
     return _interpolate([p for p, _ in pairs], [v for _, v in pairs], 50.0)
 
 
-def member_problem(stated: Mapping[float, float], grid: Grid, latest: float | None = None) -> tuple[str, str] | None:
+def member_problem(
+    stated: Mapping[float, float], grid: Grid, latest: float | None = None, *, percent: bool = False
+) -> tuple[str, str] | None:
     """
     None when a member's stated percentiles pass the checks; otherwise (kind, message). invalid: they cannot be made
-    a distribution. units: a slip of units. range: half or more of the forecast lies beyond one bound.
+    a distribution. units: a slip of units (percent: the question's unit is percent). range: half or more of the
+    forecast lies beyond one bound.
     """
     try:
         check_stated(stated)
@@ -646,7 +745,7 @@ def member_problem(stated: Mapping[float, float], grid: Grid, latest: float | No
         return ("invalid", str(error))
     # Units before the distribution: numbers a million times too large also fail to make one, and the re-ask should
     # name the real mismatch.
-    slip = units_slip(_median_of(stated), grid.bounds, latest)
+    slip = units_slip(_median_of(stated), grid.bounds, latest, percent=percent, values=list(stated.values()))
     if slip:
         return ("units", slip)
     try:
@@ -657,6 +756,39 @@ def member_problem(stated: Mapping[float, float], grid: Grid, latest: float | No
     if beyond:
         return ("range", beyond)
     return None
+
+
+def answer_problem(
+    stated: Mapping[float, float],
+    grid: Grid,
+    *,
+    below: float | None = None,
+    above: float | None = None,
+    latest: float | None = None,
+    percent: bool = False,
+) -> tuple[dict[float, float] | None, tuple[str, str] | None]:
+    """
+    A member's whole answer, its stated percentiles and its stated tails, through the checks: the percentiles as
+    written first (invalid, or a slip of units, read on the model's own numbers), then with the tails (with_tails: a
+    tail that contradicts a stated percentile is invalid), then as a distribution (member_problem). Returns the points
+    to build the member's CDF from, None when the answer cannot be used, and the problem, if any. Only an answer with
+    no problem or a range problem has points.
+    """
+    try:
+        check_stated(stated)
+    except DistributionError as error:
+        return None, ("invalid", str(error))
+    slip = units_slip(_median_of(stated), grid.bounds, latest, percent=percent, values=list(stated.values()))
+    if slip:
+        return None, ("units", slip)
+    try:
+        points = with_tails(stated, grid.bounds, below=below, above=above)
+    except DistributionError as error:
+        return None, ("invalid", str(error))
+    problem = member_problem(points, grid, latest, percent=percent)
+    if problem is not None and problem[0] != "range":
+        return None, problem
+    return points, problem
 
 
 def reask_text(problem: tuple[str, str], bounds: Bounds, latest: float | None = None, unit: str | None = None) -> str:
@@ -691,37 +823,64 @@ class Member:
         return self.cdf is None
 
 
+# What settle_kinds returns: keep the first answer, keep the answer to the re-ask, or drop the member.
+SETTLED = ("first", "second", "drop")
+
+
+def settle_kinds(first: str | None, second: str | None, asked_again: bool) -> str:
+    """
+    P2 (finding 4). Which answer a member keeps, from the problem kinds (PROBLEM_KINDS, None for no problem) of its
+    first answer and of its answer to the one re-ask. A re-ask whose call failed, or that could not be read, counts as
+    "invalid". With no first problem the first stands. Not asked again: the first stands if its problem was range,
+    else the member is dropped. Asked again: the second stands if it has no problem or only range; else the first
+    stands if its problem was range; else the member is dropped. A valid first answer is never thrown away for a bad
+    re-ask.
+    """
+    for kind in (first, second):
+        if kind is not None and kind not in PROBLEM_KINDS:
+            raise ValueError(f"Unknown problem kind {kind!r}")
+    if first is None:
+        return "first"
+    if asked_again and (second is None or second == "range"):
+        return "second"
+    return "first" if first == "range" else "drop"
+
+
 def settle_member(
     first: Mapping[float, float],
     second: Mapping[float, float] | None,
     grid: Grid,
     latest: float | None = None,
+    *,
+    percent: bool = False,
 ) -> Member:
     """
-    Keep or drop a member. first: its percentiles. second: its percentiles after the one re-ask, or None if it was
-    not asked again or gave nothing. A member with no problem stands. After a re-ask, percentiles that still cannot
-    be made a distribution, or still show a slip of units, drop the member. A forecast that is still mostly beyond
-    an open bound stands: it was asked once, and it can be right.
+    Keep or drop a member (settle_kinds). first: its percentiles. second: its percentiles after the one re-ask, or
+    None if it was not asked again or gave nothing. A member with no problem stands. A forecast that is still mostly
+    beyond an open bound after the re-ask stands: it was asked once, and it can be right. A dropped member's kind is
+    the re-ask's problem when there was one.
     """
-    problem = member_problem(first, grid, latest)
+    problem = member_problem(first, grid, latest, percent=percent)
     if problem is None:
         return Member(cdf_from_percentiles(first, grid), False, None)
-    if second is None:
-        if problem[0] == "range":
-            return Member(cdf_from_percentiles(first, grid), False, "range")
-        return Member(None, False, problem[0])
-    again = member_problem(second, grid, latest)
-    if again is None or again[0] == "range":
+    asked_again = second is not None
+    again = member_problem(second, grid, latest, percent=percent) if second is not None else None
+    choice = settle_kinds(problem[0], again[0] if again else None, asked_again)
+    if choice == "second" and second is not None:
         return Member(cdf_from_percentiles(second, grid), True, problem[0])
-    return Member(None, True, again[0])
+    if choice == "first":
+        return Member(cdf_from_percentiles(first, grid), asked_again, problem[0])
+    return Member(None, asked_again, again[0] if again else problem[0])
 
 
-def pooled_submission(members: Sequence[Member], grid: Grid) -> list[float]:
+def pooled_submission(
+    members: Sequence[Member], grid: Grid, *, even_floor: float = EVEN_FLOOR_DEFAULT, tail_floor: float = TAIL_FLOOR
+) -> list[float]:
     """The members that stand, mixed point by point, then the floors and the site's limits (to_submission_p2)."""
     standing = [m.cdf for m in members if m.cdf is not None]
     if not standing:
         raise DistributionError("Every member was dropped")
-    return to_submission_p2(mixture(standing), grid)
+    return to_submission_p2(mixture(standing), grid, even_floor=even_floor, tail_floor=tail_floor)
 
 
 # A discrete question of up to PMF_MAX_OUTCOMES outcomes: a probability for each outcome (plan 1.7), and for
@@ -759,7 +918,7 @@ def settle_discrete_member(
     second: tuple[Sequence[float], float, float] | None,
     grid: Grid,
 ) -> Member:
-    """settle_member for a discrete answer: one re-ask; a second invalid answer drops the member."""
+    """settle_member for a discrete answer (settle_kinds): one re-ask, and a valid first answer survives a bad one."""
 
     def problem(answer: tuple[Sequence[float], float, float]) -> tuple[str, str] | None:
         return discrete_problem(answer[0], grid, below=answer[1], above=answer[2])
@@ -770,14 +929,14 @@ def settle_discrete_member(
     found = problem(first)
     if found is None:
         return Member(build(first), False, None)
-    if second is None:
-        if found[0] == "range":
-            return Member(build(first), False, "range")
-        return Member(None, False, found[0])
-    again = problem(second)
-    if again is None or again[0] == "range":
+    asked_again = second is not None
+    again = problem(second) if second is not None else None
+    choice = settle_kinds(found[0], again[0] if again else None, asked_again)
+    if choice == "second" and second is not None:
         return Member(build(second), True, found[0])
-    return Member(None, True, again[0])
+    if choice == "first":
+        return Member(build(first), asked_again, found[0])
+    return Member(None, asked_again, again[0] if again else found[0])
 
 
 def outcome_cell(location: float, points: int) -> int:
