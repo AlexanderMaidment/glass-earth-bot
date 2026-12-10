@@ -30,7 +30,11 @@ Metaculus is refused in layers (rule: the job's point 4):
     dropped. Only tags break a page's lines, not the new lines of its source, and a table row, or a
     term with its description, is read as one line and goes whole. A block inside a cell starts a
     new line after a full sentence (_settled), so a page laid out in a table loses only that sentence,
-    unless the line names the crowd before that sentence's block, so a crowd label keeps its number;
+    unless the line names the crowd before that sentence's block, so a crowd label keeps its number.
+    A known limit (W-4): where a page puts a crowd label and its number on different lines, the label
+    goes and the number stays, and reaches the model without its label, inside the data block: a
+    nested table, a rowspan label, a label in a header row or a caption, label and number blocks
+    alone in a cell, or a label block that ends a sentence;
 10. a search hit whose address fails a layer, whose title names either, or whose summary holds a
     refused address, is dropped; each result keeps its own fields, whatever their order, and an
     answer with no fields loses each paragraph that names either or holds a refused address.
@@ -968,7 +972,8 @@ def _names_crowd(text: str) -> bool:
 def without_crowd_sentences(text: str) -> tuple[str, int]:
     """
     Layer 9: the text without the sentences that name the crowd (_names_crowd), and how many went.
-    A table row (cells joined by CELL_SEPARATOR) that names it goes whole.
+    A table row (cells joined by CELL_SEPARATOR) that names it goes whole. A crowd label and its number
+    on different lines part (W-4, a known limit): the module's layer list names the layouts.
     """
     dropped = 0
     lines = []
