@@ -668,9 +668,10 @@ class Readings(OfflineTestCase):
                     if counted is not None and counted < true and not stated:
                         low.append((convention, fields, true, counted, reading))
                 self.assertIsNone(read(openrouter_response(exact["P"], cached, written, completion, None))[0])
-        self.assertGreater(cases, 5_000)
-        # (m) 1,805 cases give a count: a P of 0 gives none (M4), as under "exclusive" with nothing uncached.
-        self.assertGreater(counted_cases, 1_800)
+        # (m) 5,497 of the 18,822 cases give a count: a P of 0 gives none (M4), as under "exclusive" with nothing
+        # uncached.
+        self.assertGreater(cases, 18_000)
+        self.assertGreater(counted_cases, 5_400)
         self.assertEqual(low, [])
 
 
