@@ -93,6 +93,7 @@ from spend import (
     estimate_tokens,
     g3_bytes,
     max_form_bytes,
+    measured_input,
     message_bound,
     price_for,
     prompt_bound,
@@ -1879,6 +1880,35 @@ class Failures(LoopCase):
                 self.assertEqual((line["cost_usd"], line["cost_source"], Decimal(line["cap_basis_usd"])),
                                  ("Unknown", "unknown", reserved))
                 self.assertEqual(rooms, [Decimal("1.50") - reserved, Decimal("1.50")])
+
+    def test_a_missing_prompt_count_is_no_count(self):
+        """
+        M4: litellm's Usage makes a missing prompt_tokens 0. Through the real litellm.acompletion, offline, a body
+        with 500 output tokens, a cost of US$0.0484 (SYNTHETIC: 9,600 input tokens at list, c) and a cached count
+        of 0 but no prompt count gives no count, where reading "iv" would count 7,680 (c), 20% low.
+        """
+        self.set_env(OPENROUTER_API_KEY="SYNTHETIC-openrouter-key-for-the-tests")
+        body = {
+            "id": "gen-SYNTHETIC", "object": "chat.completion", "created": 1765702800, "model": LOOP_MODEL,
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": "SYNTHETIC notes."}}],
+            "usage": {"completion_tokens": 500, "total_tokens": 500, "cost": 0.0484,
+                      "prompt_tokens_details": {"cached_tokens": 0}},
+        }
+        meter = shadow_meter("12.00", log_path="out/no-prompt-count.jsonl")
+
+        async def go():
+            with meter.shadow_question(main._question_tag(binary_question())):
+                return await metered_completion(
+                    meter, messages=[{"role": "user", "content": "SYNTHETIC brief"}], tools=[], max_tokens=1000,
+                    limits=LoopLimits(), purpose="shadow_research", timeout_s=600.0)
+
+        # A real event loop, as litellm runs part of each call in a worker thread; nothing waits on it.
+        with litellm_offline(body):
+            response = asyncio.run(go())
+        self.assertEqual(response.usage.prompt_tokens, 0)
+        self.assertEqual(measured_input(response, model=LOOP_MODEL, max_tokens=1000, request_bytes=2000),
+                         (None, 1000, "none", None))
 
     def test_the_shadow_forecasters_models_send_each_request_once_with_every_live_setting(self):
         """

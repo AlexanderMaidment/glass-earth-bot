@@ -1576,7 +1576,7 @@ def measured_input(
       least the count however P holds the reads and writes, at any read
       price;
     - "none": no reading fits, or a count or the cost is missing or not a
-      finite number;
+      finite number, or P is 0 (what litellm makes of a missing P);
     - "g3": the count is under one token for BYTES_PER_TOKEN_FLOOR bytes of
       the request (G3).
     Each reading takes P to count every uncached token, and needs P to hold
@@ -1598,6 +1598,9 @@ def measured_input(
         return None, fallback, "none", None
     if not reported.is_finite():
         return None, fallback, "none", None  # a NaN or infinite cost: the sums below would raise on it
+    if prompt < 1:
+        # Every request has input tokens; litellm's Usage makes a missing prompt count 0, which "iv" would read.
+        return None, fallback, "none", None
     price = price_for(model)
     i, o = price.per_token(prompt + cached + written)
     half = i / 2  # (rule) the tolerance

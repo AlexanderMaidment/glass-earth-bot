@@ -618,9 +618,9 @@ class Readings(OfflineTestCase):
         # Every message but the assistant's, as sent, in UTF-8.
         sent = json.dumps([request[0], request[1], request[3]], ensure_ascii=False)
         self.assertEqual(g3_bytes(request), len(sent.encode("utf-8")))
-        # A prompt count of 0, what litellm's Usage makes of a missing one, stands for no real request.
+        # A prompt count of 0, what litellm's Usage makes of a missing one, is no count before G3 is asked (M4).
         empty = openrouter_response(0, 0, 0, 1_000, list_cost(0, 0, 0, 1_000))
-        self.assertEqual(read(empty, request_bytes=g3_bytes(request)), (None, 6_000, "g3"))
+        self.assertEqual(read(empty, request_bytes=g3_bytes(request)), (None, 6_000, "none"))
 
     def test_measured_input_never_counts_under_the_true_input(self):
         # The true input is the uncached, read and written tokens, billed at list (OpenRouter bills list, m). P
@@ -657,7 +657,9 @@ class Readings(OfflineTestCase):
                     counted_cases += counted is not None
                     if fields["P"] is None or fields["C"] is None:
                         self.assertIsNone(counted)
-                    if fields == exact and written > 0 and convention in ("inclusive", "exclusive"):
+                    # P 0 is no count (M4): under "exclusive" with nothing uncached, P is 0.
+                    if fields == exact and written > 0 and exact["P"] > 0 and convention in ("inclusive",
+                                                                                         "exclusive"):
                         self.assertEqual((counted, reading), (true, "i" if convention == "inclusive" else "ii"))
                     p_short = fields["P"] is not None and fields["P"] < exact["P"]
                     c_short = (fields["c"] or 0) < cached
@@ -666,7 +668,8 @@ class Readings(OfflineTestCase):
                         low.append((convention, fields, true, counted, reading))
                 self.assertIsNone(read(openrouter_response(exact["P"], cached, written, completion, None))[0])
         self.assertGreater(cases, 5_000)
-        self.assertGreater(counted_cases, 2_000)
+        # (m) 1,805 cases give a count: a P of 0 gives none (M4), as under "exclusive" with nothing uncached.
+        self.assertGreater(counted_cases, 1_800)
         self.assertEqual(low, [])
 
 
