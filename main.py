@@ -181,6 +181,7 @@ from spend import (
     QUESTION_RESERVATION_ENV,
     REST_MINUTES,
     RESTED_FOR_THE_DAY,
+    SHADOW_CALL_EVENT,
     ZERO,
     ModelRested,
     QuestionTag,
@@ -3887,7 +3888,14 @@ def run(
     # (credit.py), raised once a UTC day. An Unknown credit or no spending on
     # record raises nothing, and a check that fails never stops the run.
     try:
-        runway = credit.runway_warning(key_credit, credit.daily_burn(read_paths, utc_day(_utc_now())))
+        burn_day = utc_day(_utc_now())
+        # Every line counts, P2's shadow included (the same key pays it); the
+        # warning names the shadow's part when it had one.
+        runway = credit.runway_warning(
+            key_credit,
+            credit.daily_burn(read_paths, burn_day),
+            credit.daily_burn(read_paths, burn_day, only_event=SHADOW_CALL_EVENT),
+        )
     except Exception as error:
         runway = None
         logger.warning(f"The credit runway check was skipped: {type(error).__name__}")
