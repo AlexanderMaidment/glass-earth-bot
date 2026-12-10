@@ -475,21 +475,29 @@ def openrouter_body(model: str, content: str) -> dict[str, Any]:
 
 
 @contextlib.contextmanager
-def litellm_offline(body: dict[str, Any], drops: int = 0) -> Iterator[list[str]]:
+def litellm_offline(
+    body: dict[str, Any] | Callable[[dict[str, Any]], dict[str, Any]],
+    drops: int = 0,
+    bodies: list[dict[str, Any]] | None = None,
+) -> Iterator[list[str]]:
     """
     The real litellm.acompletion, for forecasting-tools' models too, with nothing leaving the process:
-    httpx's send is replaced (the first `drops` requests lose their connection, the rest get `body`), no
-    host is looked up and no tokenizer is downloaded. Yields the address of each request sent. Run the
-    call on a real event loop (asyncio.run), as litellm starts part of each call in a worker thread;
-    nothing in it waits on the clock. The caller sets a SYNTHETIC OPENROUTER_API_KEY.
+    httpx's send is replaced (the first `drops` requests lose their connection, the rest get `body`, or
+    what `body` gives for the request's JSON), no host is looked up and no tokenizer is downloaded.
+    Yields the address of each request sent; `bodies`, when given, gets each request's JSON as sent.
+    Run the call on a real event loop (asyncio.run), as litellm starts part of each call in a worker
+    thread; nothing in it waits on the clock. The caller sets a SYNTHETIC OPENROUTER_API_KEY.
     """
     sent: list[str] = []
 
     async def send(client: Any, request: httpx.Request, **kwargs: Any) -> httpx.Response:
         sent.append(str(request.url))
+        request_json = json.loads(request.content) if bodies is not None or callable(body) else None
+        if bodies is not None:
+            bodies.append(request_json)
         if len(sent) <= drops:
             raise httpx.RemoteProtocolError("SYNTHETIC: peer closed connection", request=request)
-        return httpx.Response(200, json=body, request=request)
+        return httpx.Response(200, json=body(request_json) if callable(body) else body, request=request)
 
     with mock.patch.object(general_llm, "acompletion", litellm.acompletion), \
             mock.patch.object(socket, "getaddrinfo", side_effect=AssertionError("SYNTHETIC: no host lookup")), \
