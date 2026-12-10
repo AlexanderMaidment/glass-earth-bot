@@ -168,4 +168,4 @@ jobs:
         if: always()
         timeout-minutes: 10
         run: |
-          bash scripts/commit_and_push.sh "Ledger: forecasts submitted in run ${{ github.run_id }}" forecasts/ledger.jsonl forecasts/sealed_boxes.jsonl forecasts/spend.jsonl forecasts/credit_warnings.jsonl forecasts/alerts.jsonl forecasts/pending_comments.jsonl
+          bash scripts/commit_and_push.sh "Ledger: forecasts submitted in run ${{ github.run_id }}" forecasts/ledger.jsonl forecasts/sealed_boxes.jsonl forecasts/spend.jsonl forecasts/credit_warnings.jsonl forecasts/alerts.jsonl forecasts/pending_comments.jsonl forecasts/p2_shadow.jsonl forecasts/p2_shadow_boxes.jsonl

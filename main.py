@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from contextvars import Context, ContextVar, copy_context
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal, Sequence
 
 import dotenv
@@ -175,8 +176,10 @@ from sealed_ledger import (
     SealError,
     append_json_line,
     check_ledger_key,
+    is_reveal_line,
     ledger_key_from_env,
     metaculus_post_statuses,
+    read_json_lines,
     reveal_closed_questions,
     seal_entry,
     utc_text,
@@ -3944,6 +3947,71 @@ def _reveal_closed_questions(
         credit._add_to_summary(step_summary, f"**Sealed ledger.** {problem}")
 
 
+def _revealed_in_ledger(ledger_path: Path | str) -> PostStatuses:
+    """
+    A status check that asks no one: every question whose forecast the ledger
+    has revealed, read as closed, whatever the post. The ledger reveals a
+    forecast only once Metaculus reported its question closed or resolved
+    (sealed_ledger.reveal_closed_questions).
+    """
+    closed: dict[int, str] = {}
+    for line in read_json_lines(ledger_path):
+        record = line.get("record") if is_reveal_line(line) else None
+        question_id = record.get("question_id") if isinstance(record, dict) else None
+        if isinstance(question_id, int) and not isinstance(question_id, bool):
+            closed[question_id] = "closed"
+    return lambda post_id: closed
+
+
+def _reveal_shadow_notes(key: bytes, *, github_actions: bool, step_summary: str | None) -> None:
+    """
+    Reveal P2's shadow notes (ledger.SHADOW_LEDGER_PATH) whose questions the
+    ledger has revealed, with no request, by the ledger's own reveal step: a
+    note is never revealed twice, and a lost box is counted. Whatever happens
+    here, forecasting goes ahead.
+    """
+    try:
+        report = reveal_closed_questions(
+            key,
+            _revealed_in_ledger(LEDGER_PATH),
+            ledger_path=SHADOW_LEDGER_PATH,
+            boxes_path=SHADOW_BOXES_PATH,
+            # Nothing is asked, so every post with a sealed note is looked at.
+            max_checks=sys.maxsize,
+            now=_utc_now,
+        )
+    except Exception as error:  # revealing must never stop forecasting
+        logger.exception("P2 shadow reveals failed")
+        show(
+            f"P2 shadow reveals failed ({error_kind(error)}); nothing more is revealed "
+            "this run, and forecasting carries on."
+        )
+        return
+    show(
+        f"P2 shadow reveals: {report.revealed} note(s) revealed, {report.still_sealed} still sealed "
+        f"({SHADOW_LEDGER_PATH.as_posix()}): a note is revealed once the ledger reveals its "
+        "question, with no request."
+    )
+    problems = []
+    if report.lost_boxes:
+        problems.append(
+            f"P2 shadow: {report.lost_boxes} sealed note(s) have no box in "
+            f"{SHADOW_BOXES_PATH.as_posix()}, so they can never be revealed."
+        )
+    if report.unopened:
+        problems.append(
+            f"P2 shadow: {report.unopened} sealed note(s) have a box that does not open with "
+            "this key or does not match, so they stay sealed."
+        )
+    if report.not_checked:
+        problems.append(f"P2 shadow: {report.not_checked} sealed note(s) name no post, so they stay sealed.")
+    for problem in problems:
+        logger.warning(f"Ledger reveals: {problem}")
+        if github_actions:
+            show(f"::warning title=Sealed ledger::{credit._workflow_command_text(problem)}")
+        credit._add_to_summary(step_summary, f"**Sealed ledger.** {problem}")
+
+
 def _run_listing_test(season: Season, pulse_on: bool) -> None:
     """
     The day-1 listing test (--list-only). It lists each tournament of the
@@ -4239,6 +4307,10 @@ def run(
             github_actions=github_actions,
             step_summary=step_summary,
         )
+        # Then P2's shadow notes whose questions the ledger has revealed, with
+        # no request. Only the tournament workflow commits their file.
+        if run_mode == "tournament" and SHADOW_LEDGER_PATH.exists():
+            _reveal_shadow_notes(ledger_key, github_actions=github_actions, step_summary=step_summary)
 
     # Dispatch on mode. Each branch produces a list of ForecastReport (or
     # exceptions, since return_exceptions=True) which then flows into the

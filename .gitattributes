@@ -17,3 +17,6 @@ forecasts/proofs/index.jsonl merge=union
 *.sh text eol=lf
 forecasts/alerts.jsonl merge=union
 forecasts/pending_comments.jsonl merge=union
+# P2's shadow notes and their boxes are only ever appended too.
+forecasts/p2_shadow.jsonl merge=union
+forecasts/p2_shadow_boxes.jsonl merge=union
