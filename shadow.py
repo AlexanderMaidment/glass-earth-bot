@@ -192,6 +192,9 @@ CARDS_FILE = "cards.bin"
 
 # The record (e): its parts and its size.
 TOOL_LOG_ENTRIES = 120
+# (rule) The loop calls kept in a record (agent_loop.call_record): about 9,400 bytes for 60 (c: 156 each, with
+# six-digit counts).
+LOOP_CALL_ENTRIES = 60
 ARGUMENT_CHARS = 200
 REASONING_CHARS = 40_000
 NOTES_CHARS = 20_000
@@ -240,7 +243,7 @@ ALERT_FIELDS = frozenset(
 FORECAST_KEYS = frozenset(
     {
         "probability", "probability_yes", "probability_yes_per_category", "continuous_cdf", "forecast",
-        "final_forecast", "prediction", "reasoning", "research_notes", "tool_log", "answer",
+        "final_forecast", "prediction", "reasoning", "research_notes", "tool_log", "answer", "loop_calls",
     }
 )
 RUNS_VERSION = 1
@@ -1529,13 +1532,14 @@ def _record_size(record: Mapping[str, Any]) -> int:
 
 
 def _fit(record: dict[str, Any]) -> dict[str, Any]:
-    """At most RECORD_BYTES (e): the notes are cut first, then the reasoning, then the tool log."""
+    """At most RECORD_BYTES (e): the notes are cut first, then the reasoning, the tool log and the loop calls."""
     for name in ("research_notes", "reasoning"):
         while _record_size(record) > RECORD_BYTES and record.get(name):
             text = record[name]
             record[name] = text[: len(text) // 2] if len(text) > 200 else ""
-    while _record_size(record) > RECORD_BYTES and record.get("tool_log"):
-        record["tool_log"] = record["tool_log"][: len(record["tool_log"]) // 2]
+    for name in ("tool_log", "loop_calls"):
+        while _record_size(record) > RECORD_BYTES and record.get(name):
+            record[name] = record[name][: len(record[name]) // 2]
     return record
 
 
@@ -1551,7 +1555,9 @@ def build_records(
     One record per question id the forecast would be posted to (ledger
     version "shadow-1"), for a question that completed. Text is scrubbed of
     the card's own words; multiple choice options are indices. For a
-    conditional, the notes and the tool log are in the parent's record only.
+    conditional, the notes, the tool log and the loop calls (each call's
+    input bound and reported counts, agent_loop.call_record) are in the
+    parent's record only.
     """
     run = outcome.run
     if outcome.status != "completed" or run is None or run.answer is None:
@@ -1567,6 +1573,7 @@ def build_records(
                 "arguments": _scrubbed(str(entry.get("arguments") or ""), card, ARGUMENT_CHARS),
             }
         )
+    loop_calls = [dict(entry) for entry in (state.calls if state is not None else [])[:LOOP_CALL_ENTRIES]]
     notes = _scrubbed("\n\n".join(state.notes) if state is not None else "", card, NOTES_CHARS)
     reasoning = _scrubbed(answer.reasoning, card, REASONING_CHARS)
     records: list[dict[str, Any]] = []
@@ -1595,6 +1602,8 @@ def build_records(
             "tool_calls": state.tool_calls if state is not None else 0,
             "tool_counts": dict(state.tool_counts) if state is not None else {},
             "tool_log": tool_log if first else None,
+            "loop_calls": loop_calls if first else None,
+            "rolled_back": state.rolled_back if state is not None else 0,
             "cost_usd": money_text(outcome.cost_usd),
             "cost_by_purpose_usd": {key: money_text(value) for key, value in sorted(outcome.cost_by_purpose.items())},
             "model": agent_loop.LOOP_MODEL,

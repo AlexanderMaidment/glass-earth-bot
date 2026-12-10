@@ -117,8 +117,10 @@ RECORD_FIELDS = {
     "option_count", "loop_status", "stop_reason", "started_at_utc", "finished_at_utc", "seconds", "close_time_utc",
     "turns", "tool_calls", "tool_counts", "tool_log", "cost_usd", "cost_by_purpose_usd", "model", "effort",
     "search_route", "python_on", "python_why", "prompt_fingerprint", "code_commit", "run_url", "reasoning",
-    "research_notes", "salt",
+    "research_notes", "salt", "loop_calls", "rolled_back",
 }
+# The fields of one loop call in a record (agent_loop.call_record).
+LOOP_CALL_FIELDS = {"purpose", "bound", "reading", "prompt_tokens", "cached", "cache_write", "completion", "max_tokens"}
 EM_DASH = chr(0x2014)
 
 
@@ -1815,6 +1817,21 @@ class Records(ShadowCase):
         for entry in records[6011]["tool_log"]:
             self.assertEqual(set(entry), {"name", "ok", "kind", "characters", "seconds", "cost_usd", "arguments"})
             self.assertLessEqual(len(entry["arguments"]), shadow.ARGUMENT_CHARS)
+        # The loop calls: in the first id's record only. ResearchingModel makes two research calls a question,
+        # then each part's final turn answers at once: 3 for a binary or multiple choice question, 6 for a
+        # conditional's 4 parts (c).
+        for question_id in (6012, 6013, 6014):
+            self.assertIsNone(records[question_id]["loop_calls"])
+        purposes = {question_id: [call["purpose"] for call in records[question_id]["loop_calls"]]
+                    for question_id in (6001, 6002, 6011)}
+        self.assertEqual(purposes, {6001: ["shadow_research"] * 2 + ["shadow_final"],
+                                    6002: ["shadow_research"] * 2 + ["shadow_final"],
+                                    6011: ["shadow_research"] * 2 + ["shadow_final"] * 4})
+        for question_id in (6001, 6002, 6011):
+            for call in records[question_id]["loop_calls"]:
+                self.assertEqual(set(call), LOOP_CALL_FIELDS)
+                self.assertEqual((call["reading"], type(call["bound"])), ("none", int))
+        self.assertEqual({record["rolled_back"] for record in records.values()}, {0})
 
         # The size limit (e): long text is cut to its limit, and a record over 200 kB loses its notes first.
         question = shadow.question_from_card(card_of("binary"))
@@ -1826,13 +1843,30 @@ class Records(ShadowCase):
         [record] = shadow.build_records(outcome, outcome.card, run_url=None, code_commit=None)
         self.assertEqual(len(record["reasoning"]), shadow.REASONING_CHARS)
         self.assertEqual(len(record["research_notes"]), shadow.NOTES_CHARS)
+        call = {"purpose": "shadow_research", "bound": 123_456, "reading": "none", "prompt_tokens": 123_456,
+                "cached": 123_456, "cache_write": 12_345, "completion": 5_900, "max_tokens": 6_000}
         big = {"reasoning": "R" * 150_000, "research_notes": "N" * 150_000,
-               "tool_log": [{"name": "search_web", "arguments": "A" * 200}] * 120}
+               "tool_log": [{"name": "search_web", "arguments": "A" * 200}] * 120,
+               "loop_calls": [call] * shadow.LOOP_CALL_ENTRIES}
         fitted = shadow._fit(copy.deepcopy(big))
         self.assertLessEqual(shadow._record_size(fitted), shadow.RECORD_BYTES)
         self.assertEqual(fitted["reasoning"], big["reasoning"])
         self.assertLess(len(fitted["research_notes"]), 150_000)
         self.assertEqual(len(fitted["tool_log"]), 120)
+        self.assertEqual(len(fitted["loop_calls"]), 60)
+        # (c) 60 loop calls with six-digit counts take 9,436 bytes as a record's JSON (156 each).
+        self.assertEqual(shadow._record_size({"loop_calls": [call] * 60}), 9436)
+        # The loop calls go last: halved once the notes, the reasoning and the tool log are cut.
+        huge = {"tool_log": [{"name": "search_web", "arguments": "A" * 4000}] * 120,
+                "loop_calls": [{**call, "purpose": "P" * 4000}] * 60}
+        fitted = shadow._fit(copy.deepcopy(huge))
+        self.assertLessEqual(shadow._record_size(fitted), shadow.RECORD_BYTES)
+        self.assertEqual((fitted["tool_log"], len(fitted["loop_calls"])), ([], 30))
+        # At most LOOP_CALL_ENTRIES calls go into a record: the first 60.
+        calls = [{**call, "bound": n} for n in range(75)]
+        run.state.calls = calls
+        [record] = shadow.build_records(outcome, outcome.card, run_url=None, code_commit=None)
+        self.assertEqual(record["loop_calls"], calls[:60])
         # Nothing to record for a question that did not complete.
         self.assertEqual(shadow.build_records(shadow.Outcome(card=card_of("binary"), question_ids=[6001]),
                                               card_of("binary"), run_url=None, code_commit=None), [])
@@ -1919,6 +1953,8 @@ class Records(ShadowCase):
             "a forecast key": (first(shadow.STATUS_FILE, probability=0.35), "a forecast key outside a box"),
             "a nested forecast key": (lambda lines: lines[shadow.ALERTS_FILE].append(
                 {"kind": "SYNTHETIC", "detail": {"forecast": 0.35}}), "a forecast key outside a box"),
+            # The loop calls hold the counts and bounds: in a box only.
+            "the loop calls": (first(shadow.STATUS_FILE, loop_calls=[{"bound": 1}]), "a forecast key outside a box"),
             "an alert detail": (lambda lines: lines[shadow.ALERTS_FILE].append(
                 {"kind": "SYNTHETIC", "detail": "SYNTHETIC detail"}), "an alert with a detail"),
             "an id not planned": (first(shadow.SEALED_FILE, question_id=9999), "is not in the plan"),
