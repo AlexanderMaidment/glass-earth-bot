@@ -80,8 +80,12 @@ class DiscreteParserTests(P2Case):
                 self.assertEqual(answer.pmf[3], 0.10)
         answer = numeric.parse_discrete_answer(ELEVEN + "\n3.5: 1%", GRID_11)
         self.assertEqual(answer.problem, ("invalid", "3.5 is not one of the outcomes"))
+        answer = numeric.parse_discrete_answer(ELEVEN + "\n11: 1%", GRID_11)
+        self.assertEqual(answer.problem, ("invalid", "11 is not one of the outcomes"))
+        # More than one cell beyond the last outcome: a number in the reasoning, not read.
         answer = numeric.parse_discrete_answer(ELEVEN + "\n12: 1%", GRID_11)
-        self.assertEqual(answer.problem, ("invalid", "12 is not one of the outcomes"))
+        self.assertIsNone(answer.problem)
+        self.assertAlmostEqual(sum(answer.pmf), 1.0, places=9)
         # Only the last line for an outcome is read, and a line of words on a number that is no outcome is skipped.
         noisy = "3: the third reason holds 40% of cases\n2025: growth was 5%\n" + ELEVEN
         answer = numeric.parse_discrete_answer(noisy, GRID_11)

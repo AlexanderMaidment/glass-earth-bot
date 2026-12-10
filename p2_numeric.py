@@ -183,11 +183,12 @@ class MemberResult:
 
 
 def read_answer(
-    text: str, grid: numeric.Grid, *, percent: bool
+    text: str, grid: numeric.Grid, *, percent: bool, unit: str | None = None
 ) -> tuple[numeric.Answer, Any, tuple[str, str] | None]:
     """
     The answer as read, what its CDF is built from (None when it cannot be used) and its problem: for percentiles,
-    the points with the stated tails; for one probability an outcome (numeric.answer_kind), the answer itself.
+    the points with the stated tails; for one probability an outcome (numeric.answer_kind), the answer itself. unit is
+    the question's unit ("" for none, None when not known), which the answer's Unit line is checked against.
     """
     if numeric.answer_kind(grid.bounds) == "pmf":
         answer = numeric.parse_discrete_answer(text, grid)
@@ -197,7 +198,7 @@ def read_answer(
         if problem is not None and problem[0] != "range":
             return answer, None, problem
         return answer, answer, problem
-    answer = numeric.parse_numeric_answer(text, grid.bounds)
+    answer = numeric.parse_numeric_answer(text, grid.bounds, unit)
     if answer.problem is not None or answer.stated is None:
         return answer, None, answer.problem
     points, problem = numeric.answer_problem(
@@ -221,11 +222,22 @@ async def ask_member(
     """
     One member's P2 forecast. The first call's exception propagates (the caller notes it). An answer with a problem
     is asked about once, when may_reask() allows: the prompt, the first answer and the re-ask, as three messages. An
-    exception from the re-ask counts as an invalid second answer, and stands P2 down when stands_down(error).
-    settle_kinds picks the answer; its CDF gets P2's floors (to_submission_p2), and a refusal there is "floors".
+    exception from the re-ask counts as an invalid second answer, and stands P2 down when stands_down(error). An answer
+    that raises while it is read is invalid too (never a failed call). settle_kinds picks the answer; its CDF gets P2's
+    floors (to_submission_p2). When the floors refuse the re-ask's answer, a first answer whose only problem was range
+    is used instead; a refusal of every usable answer is "floors". When the re-ask's answer is used, the reasoning
+    published is the first answer followed by the second.
     """
+    question_unit = unit_text or ""
+
+    def read(text: str) -> tuple[numeric.Answer, Any, tuple[str, str] | None]:
+        try:
+            return read_answer(text, grid, percent=percent, unit=question_unit)
+        except Exception:
+            return numeric.Answer(None, None, None, None, None), None, ("invalid", "the answer could not be read")
+
     first = await ask(prompt)
-    answer, points, problem = read_answer(first, grid, percent=percent)
+    answer, points, problem = read(first)
     first_kind = problem[0] if problem is not None else None
     asked_again = False
     second_answer: numeric.Answer | None = None
@@ -250,7 +262,7 @@ async def ask_member(
             if stands_down(error):
                 stand_down = type(error).__name__
         else:
-            second_answer, second_points, second_problem = read_answer(second_text, grid, percent=percent)
+            second_answer, second_points, second_problem = read(second_text)
     second_kind = second_problem[0] if second_problem is not None else None
     choice = numeric.settle_kinds(first_kind, second_kind, asked_again)
     if choice == "drop":
@@ -264,23 +276,32 @@ async def ask_member(
             first_problem=first_kind,
         )
         return MemberResult(False, None, None, None, note, stand_down)
+    # The answers to try, in order: the one settle_kinds picked, then a first answer whose only problem was range.
+    tries: list[tuple[numeric.Answer, Any, str]] = []
     if choice == "second":
-        answer, points, text = second_answer, second_points, second_text
+        assert second_answer is not None and second_text is not None
+        tries.append((second_answer, second_points, f"{first.rstrip()}\n\n{second_text.lstrip()}"))
+        if first_kind == "range" and points is not None:
+            tries.append((answer, points, first))
     else:
-        text = first
-    try:
-        if isinstance(points, numeric.Answer):
-            heights = numeric.cdf_from_pmf(points.pmf, grid, below=points.below or 0.0, above=points.above or 0.0)
-        else:
-            heights = numeric.cdf_from_percentiles(points, grid)
-        submission = numeric.to_submission_p2(heights, grid, even_floor=even_floor)
-    except numeric.DistributionError:
-        note = member_note(
-            member, result="fell_back", reason="floors", answer=answer, asked_again=asked_again, first_problem=first_kind
-        )
-        return MemberResult(False, None, None, None, note, stand_down)
-    note = member_note(member, result="used", answer=answer, asked_again=asked_again, first_problem=first_kind)
-    return MemberResult(True, heights, submission, text, note, stand_down)
+        tries.append((answer, points, first))
+    for tried, tried_points, text in tries:
+        try:
+            if isinstance(tried_points, numeric.Answer):
+                heights = numeric.cdf_from_pmf(
+                    tried_points.pmf, grid, below=tried_points.below or 0.0, above=tried_points.above or 0.0
+                )
+            else:
+                heights = numeric.cdf_from_percentiles(tried_points, grid)
+            submission = numeric.to_submission_p2(heights, grid, even_floor=even_floor)
+        except numeric.DistributionError:
+            continue
+        note = member_note(member, result="used", answer=tried, asked_again=asked_again, first_problem=first_kind)
+        return MemberResult(True, heights, submission, text, note, stand_down)
+    note = member_note(
+        member, result="fell_back", reason="floors", answer=tries[0][0], asked_again=asked_again, first_problem=first_kind
+    )
+    return MemberResult(False, None, None, None, note, stand_down)
 
 
 def p2_distribution(

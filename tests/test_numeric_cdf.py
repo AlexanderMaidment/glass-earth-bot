@@ -352,8 +352,12 @@ class OneMemberTests(unittest.TestCase):
         self.assertIn("times the width of the question's range", numeric.units_slip(250_000.0, wide))
         self.assertIsNone(numeric.units_slip(4_000.0, wide))
         self.assertIn("times the width", numeric.units_slip(-6_000.0, Bounds(0, 500, True, True)))
-        # A log scale spans factors, so only the factor of 1,000 counts there.
-        self.assertIsNone(numeric.units_slip(20_000.0, Bounds(1, 1000, True, True, zero_point=0.0)))
+        # On a log scale a factor of 10 beyond a bound, from the zero point, counts too (its counterpart of ten
+        # widths): 20,000 on 1 to 1,000 is a slip, 5,000 is range_check's matter, and 0.05 is under a tenth of 1.
+        log = Bounds(1, 1000, True, True, zero_point=0.0)
+        self.assertIn("20 times the question's upper bound", numeric.units_slip(20_000.0, log))
+        self.assertIsNone(numeric.units_slip(5_000.0, log))
+        self.assertIn("under a tenth of the question's lower bound", numeric.units_slip(0.05, log))
         self.assertEqual(numeric.units_slip(float("inf"), bounds), "the median is not a number")
 
     def test_member_problem_names_the_kind(self):

@@ -1457,6 +1457,9 @@ class GlassEarthBot(ForecastBot):
             self._p2_fell_back(question, dict(result.note, result="fell_back", reason="check"), shadow, stood_down)
             return None
         self._p2_keep_note(question, result.note)
+        if stood_down is not None and not shadow:
+            # This member is used, but its re-ask's failed call stands P2 down for the rest of the run: said here.
+            self._alert("p2_fell_back", question, f"P2 stood down for the run after a failed call ({stood_down})")
         label = _member_label(self._forecaster_llm().model, member, self.ensemble_size)
         return ReasonedPrediction(
             prediction_value=prediction, reasoning=f"{_MODEL_MARKER}{label}\n\n{result.reasoning}"
