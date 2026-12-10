@@ -79,7 +79,13 @@ from agent_loop import (
     worst_turn_usd,
 )
 from python_tool import SandboxStatus
-from spend import QuestionCapReached, worst_case_cached_call_cost
+from spend import (
+    QuestionCapReached,
+    estimate_tokens,
+    prompt_bound,
+    worst_case_cached_call_cost,
+    worst_case_call_cost,
+)
 from support import OfflineTestCase
 from virtual_time import VirtualTimeLoop, run_virtual
 
@@ -248,6 +254,80 @@ class RequestShape(LoopCase):
         for request in model.requests:
             self.assertEqual(request["tool_choice"], "auto")
             self.assertIs(request["parallel_tool_calls"], True)
+
+    def test_every_call_sends_max_tokens(self):
+        """
+        Every request the shadow sends caps its output, so no reply runs past the output its reservation counts:
+        research 6,000, final 10,000, parse 4,000 and search 1,000 tokens (rule). Read from the bodies the real
+        litellm.acompletion builds (shadow_fakes.litellm_offline), on a real event loop that nothing waits on:
+        the research asks for one search (the real WebSearch) and then writes its notes, the final turn answers,
+        and the shadow's parser reads the answer.
+        """
+        self.set_env(OPENROUTER_API_KEY="SYNTHETIC-openrouter-key-for-the-tests")
+        meter = shadow_meter(log_path="out/max-tokens.jsonl")
+        names = {
+            LOOP_MODEL.removeprefix("openrouter/"): "loop",
+            main.HELPER_MODEL.removeprefix("openrouter/"): "parse",
+            web_tools.SEARCH_MODEL_ONLINE.removeprefix("openrouter/"): "search",
+        }
+
+        def kind(request):
+            name = names.get(request.get("model"), "unknown")
+            if name != "loop":
+                return name
+            return "final" if LIVE_PROMPT_MARK in json.dumps(request["messages"]) else "research"
+
+        def answer(request):
+            sort = kind(request)
+            if sort == "research" and not any(m.get("role") == "tool" for m in request["messages"]):
+                arguments = json.dumps({"query": "SYNTHETIC harvest 2026"})
+                body = openrouter_body(request["model"], "")
+                body["choices"][0]["finish_reason"] = "tool_calls"
+                body["choices"][0]["message"]["tool_calls"] = [
+                    {"id": "call_1", "type": "function", "function": {"name": "search_web", "arguments": arguments}}]
+                return body
+            texts = {"search": "SYNTHETIC search answer.", "research": "SYNTHETIC notes.",
+                     "final": "SYNTHETIC reasons.\nProbability: 35%", "parse": "Probability: 35%"}
+            return openrouter_body(request["model"], texts.get(sort, "SYNTHETIC"))
+
+        async def resolve(host):
+            raise AssertionError("SYNTHETIC: no page is fetched")
+
+        async def go():
+            clock = asyncio.get_running_loop().time
+            limits = LoopLimits()
+            question = binary_question()
+            brief = build_brief(question, now=NOW)
+            conv = Conversation(system="SYNTHETIC system prompt", messages=[{"role": "user", "content": brief}])
+            async with httpx.AsyncClient(follow_redirects=False) as client:
+                box = web_tools.WebToolBox(
+                    search=web_tools.WebSearch(meter=meter),
+                    news=None,
+                    fetcher=web_tools.Fetcher(resolve=resolve, client=client, clock=lambda: 0.0),
+                    python_status=SandboxStatus(on=False, why="SYNTHETIC off"),
+                    python_gate=asyncio.Semaphore(1),
+                    secrets=(),
+                    boundary=BOUNDARY,
+                )
+                deadline = clock() + limits.wall_s
+                with meter.shadow_question(main._question_tag(question)):
+                    state = await run_research(conv, box, meter, limits, clock=clock, deadline=deadline,
+                                               live_prompt_tokens=live_prompt_tokens_for(brief), n_finals=1)
+                    text = await final_turn(conv, LIVE_PROMPT, box, meter, limits, clock=clock, deadline=deadline)
+                    parser = ShadowForecaster._metered_llms(meter, None, ())["parser"]
+                    parsed = await parser.invoke(f"SYNTHETIC: read the probability.\n{text}")
+            return state, text, parsed
+
+        bodies = []
+        with litellm_offline(answer, bodies=bodies):
+            state, text, parsed = asyncio.run(go())
+        self.assertEqual((state.tool_calls, state.stop_reason, text, parsed),
+                         (1, "done", "SYNTHETIC reasons.\nProbability: 35%", "Probability: 35%"))
+        self.assertEqual([(kind(body), body.get("max_tokens")) for body in bodies],
+                         [("research", 6000), ("search", 1000), ("research", 6000), ("final", 10000),
+                          ("parse", 4000)])
+        self.assertEqual((LoopLimits().research_max_tokens, LoopLimits().final_max_tokens, main.HELPER_MAX_TOKENS,
+                          web_tools.SEARCH_MAX_TOKENS), (6000, 10000, 4000, 1000))
 
 
 class Limits(LoopCase):
@@ -500,6 +580,73 @@ class Money(LoopCase):
         state = run_virtual(go(), VirtualTimeLoop(start=START))
         self.assertEqual(state.stop_reason, "money")
         self.assertEqual(model.requests, [])
+
+    def test_send_once_llm_reserves_the_byte_bound_at_the_write_price(self):
+        """
+        The shadow's parser (a SendOnceLlm) checks and reserves each try on the bytes of its prompt in their
+        largest form (spend.prompt_bound), every prompt token at the cache-write price. Through the real
+        litellm.acompletion (shadow_fakes.litellm_offline) with the first try dropped: invoke's check and both
+        tries' reservations, each the same, and the prompt sent as one user message. The live parser
+        (MeteredLlm) checks and reserves for the same prompt what it did at b4cb94c: spend.estimate_tokens at
+        the list price.
+        """
+        from unittest import mock
+
+        import metered_llm
+
+        self.set_env(OPENROUTER_API_KEY="SYNTHETIC-openrouter-key-for-the-tests")
+        body = openrouter_body(main.HELPER_MODEL, "Probability: 35%")
+        prefix = "SYNTHETIC: read the probability. "  # (c) 33 characters
+        prompts = {
+            # (c) 2 quotes + 33 + 3 bytes for each of 3,000 characters + 40 framing = 9,075 tokens, against the live
+            # estimate of 3,033 / 3 + 50 = 1,061: (9,075 x 1.25e-7 + 4,000 x 5e-7) and (1,061 x 1e-7 + 4,000 x 5e-7).
+            "CJK": (prefix + "".join(chr(0x4E00 + (n * 37) % 2000) for n in range(3_000)),
+                    Decimal("0.003134375"), Decimal("0.0021061")),
+            # (c) 2 + 33 + 33 bytes for each of 300 characters (NFKD) + 40 = 9,975 tokens, against 333 / 3 + 50 = 161.
+            "U+FDFA": (prefix + "\ufdfa" * 300, Decimal("0.003246875"), Decimal("0.0020161")),
+        }
+
+        def call(llms, prompt, drops, log):
+            """The parser's invoke: the amounts its check asked for, each try's reservation, and the bodies sent."""
+            meter = shadow_meter("12.00", log_path=log)
+            parser = llms(meter)["parser"]
+            checks, bodies = [], []
+            check = meter.ensure_affordable
+
+            def checked(amount, model, purpose):
+                checks.append(amount)
+                return check(amount, model, purpose)
+
+            async def nap(seconds):
+                return None
+
+            async def go():
+                with meter.shadow_question(main._question_tag(binary_question())):
+                    return await parser.invoke(prompt)
+
+            with litellm_offline(body, drops, bodies), mock.patch.object(meter, "ensure_affordable", checked), \
+                    mock.patch.object(metered_llm, "nap", nap):
+                self.assertEqual(asyncio.run(go()), "Probability: 35%")
+            reserved = [Decimal(line["worst_case_usd"]) for line in self.read_jsonl(log)
+                        if line.get("event") == "model_call"]
+            return checks, reserved, bodies
+
+        waits = metered_llm.CONNECTION_RETRY_WAITS
+        for name, (prompt, shadow_usd, live_usd) in prompts.items():
+            with self.subTest(name):
+                shadow = worst_case_cached_call_cost(main.HELPER_MODEL, prompt_bound(prompt), main.HELPER_MAX_TOKENS)
+                self.assertEqual(shadow, shadow_usd)
+                checks, reserved, bodies = call(lambda meter: ShadowForecaster._metered_llms(meter, None, waits),
+                                                prompt, 1, f"out/shadow-{len(prompt)}.jsonl")
+                self.assertEqual((checks, reserved), ([shadow], [shadow, shadow]))
+                self.assertEqual([sent["messages"] for sent in bodies], [[{"role": "user", "content": prompt}]] * 2)
+                self.assertEqual([sent["max_tokens"] for sent in bodies], [main.HELPER_MAX_TOKENS] * 2)
+
+                live = worst_case_call_cost(main.HELPER_MODEL, estimate_tokens(prompt), main.HELPER_MAX_TOKENS)
+                self.assertEqual(live, live_usd)
+                checks, reserved, _ = call(lambda meter: main.GlassEarthBot._metered_llms(meter), prompt, 0,
+                                           f"out/live-{len(prompt)}.jsonl")
+                self.assertEqual((checks, reserved), ([live], [live]))
 
 
 class Prompts(LoopCase):
