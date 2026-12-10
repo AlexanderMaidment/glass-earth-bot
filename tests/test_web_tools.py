@@ -13,6 +13,7 @@ import asyncio
 import base64
 import gzip
 import ipaddress
+import re
 import time
 import unittest
 import urllib.parse
@@ -27,10 +28,18 @@ from litellm import ModelResponse
 from litellm.types.utils import Choices, Message, Usage
 
 import web_tools
-from agent_loop import LoopLimits, ToolCall, request_tokens
+from agent_loop import LoopLimits, ToolCall, result_bound
 from python_tool import PythonRun, SandboxStatus
 from shadow_fakes import OPENROUTER_URL, litellm_offline, openrouter_body
-from spend import QuestionTag, ShadowSpendMeter, estimate_tokens
+from spend import (
+    MAX_CHAR_BYTES,
+    QuestionTag,
+    ShadowSpendMeter,
+    message_bound,
+    prompt_bound,
+    worst_case_cached_call_cost,
+)
+from test_shadow_meter import STAND_IN_SAMPLES
 from web_tools import (
     BLOCK_STATUSES,
     DOCUMENT_TOOL,
@@ -46,9 +55,11 @@ from web_tools import (
     QUERY_MAX_CHARS,
     QUOTED_MARK,
     REFUSED_METACULUS,
+    RESULT_BYTES,
+    SEARCH_CONTEXT_TOKENS,
     SEARCH_MODEL_ONLINE,
     SEARCH_PROMPT,
-    SEARCH_PROMPT_TOKENS,
+    SEARCH_PROMPT_BOUND,
     SEARCH_ROUTE_ENV,
     USER_AGENT,
     Fetcher,
@@ -440,21 +451,26 @@ class Limits(WebCase):
         self.assertEqual((missing.ok, missing.kind), (False, "error"))
 
     def test_each_result_adds_at_most_the_loop_bound_to_the_context(self):
-        bound = LoopLimits().result_tokens_bound
-        empty = request_tokens([{"role": "tool", "tool_call_id": "call_1", "content": ""}], [])
+        # The loop's bound for one tool message (agent_loop.result_bound), against the bound of the message itself.
+        bound = result_bound("call_1", LoopLimits())
 
         def added(text: str) -> int:
-            return request_tokens([{"role": "tool", "tool_call_id": "call_1", "content": text}], []) - empty
+            return message_bound({"role": "tool", "tool_call_id": "call_1", "content": text})
 
         chinese = "".join(chr(0x4E00 + (n * 37) % 2000) for n in range(12_000))  # SYNTHETIC characters
         pages = {
-            # (c) as_data marks every line, and four of each line's six characters are a token each.
+            # (c) A part is 3,360 of these characters (8,400 bytes at 2.5 a character), but as_data marks every
+            # line, which takes each line from 15 bytes to 34: the part is cut.
             "full-width role lines": (chr(0xFF55) + chr(0xFF53) + chr(0xFF45) + chr(0xFF52) + ":\n") * 1400,
             "Chinese": chinese,
             "English": "SYNTHETIC sentence about the harvest. " * 600,
         }
+        # The R4-6 samples (tests/test_shadow_meter.py), and long runs of the characters that grow most in a normal
+        # form (c: 33, 15 and 12 bytes a character).
+        samples = {f"sample: {name}": text for name, text in STAND_IN_SAMPLES.items()}
+        samples.update({f"expander: U+{ord(c):04X}": c * 3_000 for c in ("\ufdfa", "\u3300", "\U0001d160")})
         results = {}
-        for name, body in pages.items():
+        for name, body in {**pages, **samples}.items():
             with self.subTest(name):
                 routes = {"www.example.org/a": page(body, "text/plain; charset=utf-8")}
                 call = ToolCall("call_1", FETCH_TOOL, {"url": "https://www.example.org/a"}, "{}")
@@ -464,19 +480,43 @@ class Limits(WebCase):
                 self.assertTrue(result.text.endswith(f'\n</data id="{BOUNDARY}">'))
                 results[name] = result.text
         self.assertIn("[Cut to fit the model's context: the first ", results["full-width role lines"])
-        # A part of Chinese text is sized to fit, so nothing in it is cut; English keeps 8,000 characters a part.
+        # (c) A part of Chinese text is sized to fit (2,800 characters at 3 bytes), so nothing in it is cut; English
+        # keeps 8,000 characters a part.
         self.assertNotIn("[Cut to fit", results["Chinese"])
         self.assertIn("Part 1 of 5.", results["Chinese"])
         self.assertNotIn("[Cut to fit", results["English"])
         self.assertIn("Part 1 of 3.", results["English"])
 
-        async def runner(code, status, *, limits, secrets, gate):
-            return PythonRun(text=chinese, ok=True, kind="ok")
+        # Program output has no parts: each sample is cut to fit whole.
+        for name, text in {"Chinese": chinese, **samples}.items():
+            with self.subTest(f"run_python: {name}"):
+                async def runner(code, status, *, limits, secrets, gate, text=text):
+                    return PythonRun(text=text, ok=True, kind="ok")
 
-        result, _, _ = self.toolbox_run(ToolCall("call_1", PYTHON_TOOL, {"code": "print(1)"}, "{}"),
-                                        python_status=SandboxStatus(on=True, why="SYNTHETIC on"), python_runner=runner)
-        self.assertLessEqual(added(result.text), bound)
-        self.assertIn("[Cut to fit", result.text)
+                result, _, _ = self.toolbox_run(ToolCall("call_1", PYTHON_TOOL, {"code": "print(1)"}, "{}"),
+                                                python_status=SandboxStatus(on=True, why="SYNTHETIC on"),
+                                                python_runner=runner)
+                self.assertLessEqual(added(result.text), bound)
+                if name == "Chinese":
+                    self.assertIn("[Cut to fit", result.text)
+
+    def test_the_byte_cut_keeps_english_and_cuts_fdfa(self):
+        _, _, box = self.toolbox_run(ToolCall("call_1", "search_web", {"query": "x"}, "{}"))
+
+        def kept(text: str) -> int:
+            fitted = box._fitted(f"{FETCH_TOOL} https://www.example.org/a", text)
+            self.assertLessEqual(web_tools._content_bytes(fitted), RESULT_BYTES)
+            found = re.search(r"the first ([\d,]+) of ([\d,]+) characters are shown", fitted)
+            self.assertIsNotNone(found, fitted[-300:])
+            self.assertEqual(int(found.group(2).replace(",", "")), len(text))
+            return int(found.group(1).replace(",", ""))
+
+        english = ("SYNTHETIC sentence about the harvest. " * 600)[:20_000]
+        # (c) 9,000 bytes less the data block's wrapper and the cut note: about 8,800 English characters.
+        self.assertTrue(8_600 <= kept(english) <= 9_000, kept(english))
+        # (c) U+FDFA takes 33 bytes in NFKD, so at most 9,000 / 33 of them fit: 272.
+        self.assertLessEqual(kept("\ufdfa" * 3_000), RESULT_BYTES // MAX_CHAR_BYTES)
+        self.assertEqual(RESULT_BYTES // MAX_CHAR_BYTES, 272)
 
     def test_pdf_refused_without_pypdf(self):
         cases = {
@@ -1125,11 +1165,35 @@ class Search(WebCase):
         [line] = self.read_jsonl("out/spend.jsonl")
         self.assertEqual((line["purpose"], line["cost_usd"], line["cost_source"], line["run_mode"]),
                          ("shadow_search", "0.0123", "openrouter_reported", "shadow"))
-        # (c) The worst case: (1,000 + 70,000) x 1e-7 + 1,000 x 5e-7 + 5 x 0.01 = 0.0576.
-        self.assertEqual(search.worst_case_usd(), Decimal("0.0576"))
-        self.assertGreater(Decimal(line["worst_case_usd"]), Decimal("0.05"))
+        # (c) The worst case: (13,742 + 70,000) x 1.25e-7 + 1,000 x 5e-7 + 9 x 0.01 = 0.10096775.
+        self.assertEqual(search.worst_case_usd(), Decimal("0.10096775"))
+        # The try reserved on its own prompt's bound, at the cache-write price: above the 9 searches' 0.09 (c),
+        # and never above the plan figure.
+        sent = SEARCH_PROMPT.format(query="SYNTHETIC harvest 2026")
+        self.assertEqual(Decimal(line["worst_case_usd"]),
+                         worst_case_cached_call_cost(SEARCH_MODEL_ONLINE, prompt_bound(sent) + SEARCH_CONTEXT_TOKENS,
+                                                     1000, 9))
+        self.assertGreater(Decimal(line["worst_case_usd"]), Decimal("0.09"))
         self.assertLessEqual(Decimal(line["worst_case_usd"]), search.worst_case_usd())
-        self.assertLessEqual(estimate_tokens(SEARCH_PROMPT.format(query="x" * QUERY_MAX_CHARS)), SEARCH_PROMPT_TOKENS)
+        # (c) The template with no query is 542, and each of the 400 characters a query may hold takes 33 bytes
+        # at most (U+FDFA in NFKD): 542 + 13,200.
+        self.assertEqual(SEARCH_PROMPT_BOUND, 13_742)
+        queries = {
+            "x": "x" * 400,
+            "U+FDFA": "\ufdfa" * 400,
+            "U+3300": "\u3300" * 400,
+            "U+20000": "\U00020000" * 400,
+            "an emoji": "\U0001F600" * 400,
+            "a control character": "\x07" * 400,
+            "a quote": '"' * 400,
+            "e with a combining acute": ("e" + "\u0301") * 200,
+        }
+        for name, query in queries.items():
+            with self.subTest(name):
+                self.assertEqual(len(query), QUERY_MAX_CHARS)
+                self.assertLessEqual(prompt_bound(SEARCH_PROMPT.format(query=query)), SEARCH_PROMPT_BOUND)
+        # (c) The longest of them reaches the bound: 400 x U+FDFA.
+        self.assertEqual(prompt_bound(SEARCH_PROMPT.format(query=queries["U+FDFA"])), SEARCH_PROMPT_BOUND)
 
     def test_each_search_request_sent_has_its_own_reservation(self):
         """
@@ -1337,7 +1401,8 @@ class Schemas(WebCase):
     def test_tool_schemas_only_for_tools_that_are_on(self):
         _, _, box = self.toolbox_run(ToolCall("call_1", "search_web", {"query": "x"}, "{}"))
         self.assertEqual([s["function"]["name"] for s in box.schemas()], ["search_web", FETCH_TOOL, DOCUMENT_TOOL])
-        self.assertEqual(box.worst_case_usd("search_web"), Decimal("0.0576"))
+        # (c) WebSearch.worst_case_usd for luna: (13,742 + 70,000) x 1.25e-7 + 1,000 x 5e-7 + 9 x 0.01.
+        self.assertEqual(box.worst_case_usd("search_web"), Decimal("0.10096775"))
         self.assertEqual(box.worst_case_usd(FETCH_TOOL), Decimal("0"))
         self.assertEqual(box.schemas(), box.schemas())
         self.assertIsNot(box.schemas(), box.schemas())

@@ -379,8 +379,8 @@ class FakeToolBox:
     ) -> None:
         self.meter = meter
         self.names = list(names)
-        # (c) the online search's worst case (web_tools.py); SYNTHETIC price booked.
-        self.prices = {"search_web": Decimal("0.0576")} if prices is None else prices
+        # (c) the online search's worst case (web_tools.WebSearch.worst_case_usd for luna); SYNTHETIC price booked.
+        self.prices = {"search_web": Decimal("0.10096775")} if prices is None else prices
         self.spend = {"search_web": Decimal("0.02")} if spend is None else spend
         self.seconds = seconds or {}
         self.runs: list[ToolCall] = []

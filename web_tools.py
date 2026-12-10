@@ -74,15 +74,17 @@ import python_tool
 from agent_loop import SEARCH_TOOL, LoopLimits, SendOnceLlm, ToolCall, ToolResult, status_of, tool_schema
 from python_tool import PythonRun, SandboxLimits, SandboxStatus
 from spend import (
+    MAX_CHAR_BYTES,
     ZERO,
     SpendCapReached,
     SpendMeter,
     amount_setting,
     cost_of_call,
-    safe_token_estimate,
+    max_form_bytes,
+    prompt_bound,
     usage_from_response,
     utc_day,
-    worst_case_call_cost,
+    worst_case_cached_call_cost,
 )
 
 logger = logging.getLogger(__name__)
@@ -98,12 +100,12 @@ PYTHON_TOOL = python_tool.TOOL_NAME
 SEARCH_MODEL_ONLINE = main.DEGRADED_RESEARCH_MODEL
 SEARCH_PURPOSE = "shadow_search"
 SEARCH_MAX_TOKENS = 1000  # (e)
-SEARCH_MAX_SEARCHES = main.RESEARCH_MAX_SEARCHES  # (rule) 5
+# (e) The searches one ":online" call is reserved for. No request field caps them, so this is not a bound. With it
+# a search reserves US$0.1010 (c), above each of the 335 calls measured on the live path's analogue (c from m);
+# the largest search fee measured came to 8.1 searches (m). The live path keeps main.RESEARCH_MAX_SEARCHES (5, rule).
+SHADOW_SEARCH_MAX_SEARCHES = 9
 # (e) Above the largest ":online" prompt measured on the live path, 67,961 tokens (m).
 SEARCH_CONTEXT_TOKENS = 70000
-# (rule) The longest search prompt as spend.estimate_tokens counts it. The template with a query of
-# QUERY_MAX_CHARS comes to about 450 (c), so the worst case below covers every search.
-SEARCH_PROMPT_TOKENS = 1000
 SEARCH_TIMEOUT_S = 60  # (e)
 QUERY_MAX_CHARS = 400  # (e)
 SEARCH_HITS = 5  # (e)
@@ -124,6 +126,10 @@ SEARCH_PROMPT = (
     "Do not use or cite metaculus.com, or any page that shows a Metaculus forecast or a community "
     "prediction. Write nothing else."
 )
+# (c) The most input tokens a search prompt holds (spend.prompt_bound): the template's with no query, and
+# MAX_CHAR_BYTES for each character of the longest query WebToolBox sends (it refuses a longer one): 542 + 33 x 400
+# = 13,742 for this template.
+SEARCH_PROMPT_BOUND = prompt_bound(SEARCH_PROMPT.format(query="")) + MAX_CHAR_BYTES * QUERY_MAX_CHARS
 
 # ------------------------------------------------------------------ search_news
 
@@ -145,13 +151,13 @@ _NEWS_ERROR_STATUS = {
 # ------------------------------------------------------------------ fetch_page and read_document
 
 FETCH_WINDOW_CHARS = 8000  # (m) nostreambot's fetch window
-# (rule) The most one tool result adds to the model's context, in tokens as the loop counts them
-# (agent_loop.request_tokens): the loop's bound, less room for the tool message's own framing.
-RESULT_FRAMING_TOKENS = 100  # (e)
-RESULT_TOKENS = LoopLimits().result_tokens_bound - RESULT_FRAMING_TOKENS
-# (e) A page part is sized to fit in this, which leaves room for the address, the part line, the
-# notes, the data block's wrapper and the marks on quoted lines. 8,000 characters of English fit.
-FETCH_WINDOW_TOKENS = 2800
+# (rule) The most one tool result's text takes as a message's content, in bytes of the largest form of its JSON
+# string (_content_bytes): the loop's bound (agent_loop.LoopLimits.result_bytes). _fitted cuts a result to fit.
+RESULT_BYTES = LoopLimits().result_bytes
+# (rule) A page part is sized to take at most this, which leaves room for the address, the part line, the
+# notes, the data block's wrapper and the marks on quoted lines: 8,000 characters of English, about 2,800 of
+# Chinese (c).
+FETCH_WINDOW_BYTES = 8400
 MAX_BYTES = 2_000_000  # (e) of the decompressed body
 MAX_REDIRECTS = 5  # (e)
 FETCH_TIMEOUT_S = 20.0  # (e)
@@ -1199,7 +1205,7 @@ async def web_search_call(
         purpose=purpose,
         meter=meter,
         max_tokens=max_tokens,
-        max_searches=SEARCH_MAX_SEARCHES,
+        max_searches=SHADOW_SEARCH_MAX_SEARCHES,
         search_context_tokens=SEARCH_CONTEXT_TOKENS,
         timeout=SEARCH_TIMEOUT_S,
         allowed_tries=1,
@@ -1231,9 +1237,15 @@ class WebSearch:
         self.off_reason: str | None = None
 
     def worst_case_usd(self) -> Decimal:
-        """(c) The most one search can cost: (1,000 + 70,000) x 1e-7 + 1,000 x 5e-7 + 5 x 0.01 = 0.0576 for luna."""
-        return worst_case_call_cost(
-            self.model, SEARCH_PROMPT_TOKENS + SEARCH_CONTEXT_TOKENS, SEARCH_MAX_TOKENS, SEARCH_MAX_SEARCHES
+        """
+        (c) What one search reserves at most: the prompt's bound and the results it reads, every token at the
+        cache-write price, every output token and every search it runs: (13,742 + 70,000) x 1.25e-7 + 1,000 x
+        5e-7 + 9 x 0.01 = 0.10096775 for luna. Each try reserves on its own prompt's bound, never more
+        (SendOnceLlm.worst_case_for_prompt). The results and the searches are estimates (SEARCH_CONTEXT_TOKENS,
+        SHADOW_SEARCH_MAX_SEARCHES), so a search can cost more than this.
+        """
+        return worst_case_cached_call_cost(
+            self.model, SEARCH_PROMPT_BOUND + SEARCH_CONTEXT_TOKENS, SEARCH_MAX_TOKENS, SHADOW_SEARCH_MAX_SEARCHES
         )
 
     async def search(self, query: str) -> ToolResult:
@@ -1407,20 +1419,24 @@ class _Page:
     encoding: str | None
 
 
-def _context_tokens(text: str) -> int:
-    """What text adds to the model's context as a message's content, as agent_loop.request_tokens counts it."""
-    return safe_token_estimate(json.dumps(text, ensure_ascii=False)) - safe_token_estimate("")
+def _content_bytes(text: str) -> int:
+    """
+    What text takes as a message's content: the bytes of the largest form of its JSON string, the two quotes
+    included (spend.max_form_bytes), as RESULT_BYTES counts it.
+    """
+    return max_form_bytes(json.dumps(text, ensure_ascii=False))
 
 
 def _window_chars(text: str) -> int:
     """
-    The characters in one part of a page: FETCH_WINDOW_CHARS, or fewer when the text costs so much a
-    character (Chinese, say, at a token each) that a part would not fit in FETCH_WINDOW_TOKENS.
+    The characters in one part of a page: FETCH_WINDOW_CHARS, or fewer when the text takes so many bytes a
+    character (Chinese, say, at 3 each, c) that a part would take more than FETCH_WINDOW_BYTES.
     """
     if not text:
         return FETCH_WINDOW_CHARS
-    per_character = _context_tokens(text) / len(text)
-    return max(1, min(FETCH_WINDOW_CHARS, int(FETCH_WINDOW_TOKENS / per_character)))
+    # (c) At least 1 a character, the 2 quotes left out: every character takes a byte or more.
+    per_character = (_content_bytes(text) - 2) / len(text)
+    return max(1, min(FETCH_WINDOW_CHARS, int(FETCH_WINDOW_BYTES / per_character)))
 
 
 def _ascii_host(hostname: str | None) -> str | None:
@@ -1594,11 +1610,11 @@ class WebToolBox:
         boundary: str,
         python_limits: SandboxLimits = SandboxLimits(),
         python_runner: PythonRunner = python_tool.run_python,
-        result_tokens: int = RESULT_TOKENS,
+        result_bytes: int = RESULT_BYTES,
     ) -> None:
         if not BOUNDARY_PATTERN.fullmatch(boundary):
             raise ValueError("The boundary must be 12 lower-case hex characters")
-        self.result_tokens = result_tokens
+        self.result_bytes = result_bytes
         self.search = search
         self.news = news
         self.fetcher = fetcher
@@ -1693,9 +1709,9 @@ class WebToolBox:
         return wrapped
 
     def _fitted(self, source: str, text: str) -> str:
-        """The wrapped text, its end cut off if it would add more than result_tokens to the context."""
+        """The wrapped text, its end cut off if it would take more than result_bytes as content (_content_bytes)."""
         wrapped = self._wrapped(source, text)
-        if _context_tokens(wrapped) <= self.result_tokens:
+        if _content_bytes(wrapped) <= self.result_bytes:
             return wrapped
 
         def cut(kept: int) -> str:
@@ -1705,7 +1721,7 @@ class WebToolBox:
         low, high = 0, len(text)
         while low < high:
             middle = (low + high + 1) // 2
-            if _context_tokens(self._wrapped(source, cut(middle))) <= self.result_tokens:
+            if _content_bytes(self._wrapped(source, cut(middle))) <= self.result_bytes:
                 low = middle
             else:
                 high = middle - 1

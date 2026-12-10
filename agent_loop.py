@@ -67,11 +67,14 @@ from ledger import payload_for
 from metered_llm import MeteredLlm, is_dropped_connection
 from sealed_ledger import options_as_indices
 from spend import (
+    MESSAGE_FRAMING_TOKENS,
     SHADOW_QUESTION_CAP_USD,
     SHADOW_RUN_MODE,
     ZERO,
     ShadowSpendMeter,
     SpendCapReached,
+    max_form_bytes,
+    prompt_bound,
     safe_token_estimate,
     usage_from_response,
     worst_case_cached_call_cost,
@@ -172,7 +175,11 @@ class LoopLimits:
     # (m) the live forecaster's max_tokens (main.FORECASTER_MAX_TOKENS).
     final_max_tokens: int = main.FORECASTER_MAX_TOKENS
     effort: str = "medium"
-    # The most one tool result adds to the context, in tokens (web_tools.py cuts results to fit).
+    # (rule) The most one tool result's text takes as a message's content: the bytes of the largest form of its
+    # JSON string (spend.max_form_bytes), about 8,700 English or 2,900 Chinese characters (c). web_tools.py cuts
+    # each result to fit, and result_bound gives the most such a tool message adds to a request.
+    result_bytes: int = 9000
+    # (e) What the money rule counts one tool result at, in tokens as request_tokens estimates them.
     result_tokens_bound: int = 3000
     # The money rule keeps room for this many searches in the next turn.
     search_allowance_calls: int = 2
@@ -304,6 +311,18 @@ def request_tokens(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) 
     return safe_token_estimate(json.dumps(messages, ensure_ascii=False, default=str)) + safe_token_estimate(
         json.dumps(tools, ensure_ascii=False, default=str)
     )
+
+
+def result_bound(call_id: str, limits: LoopLimits) -> int:
+    """
+    (c) The most input tokens one tool result adds as a tool message (spend.message_bound): the message's JSON
+    with empty content, less the two quotes that result_bytes counts again, result_bytes for the content, and
+    MESSAGE_FRAMING_TOKENS: 9,114 for a 45-character id. A tool message has no tool calls, so no arguments count
+    twice.
+    """
+    empty = {"role": "tool", "tool_call_id": call_id, "content": ""}
+    return (max_form_bytes(json.dumps(empty, ensure_ascii=False, default=str)) - 2 + limits.result_bytes
+            + MESSAGE_FRAMING_TOKENS)
 
 
 @dataclass
@@ -524,8 +543,25 @@ class SendOnceLlm(MeteredLlm, _SentOnce):
     The live MeteredLlm, whose every try sends its request once: a dropped
     connection is raised (SendOnceHandler), not sent again under the try's
     reservation. A new try, from retry_waits or allowed_tries, reserves again.
-    The shadow's searches (web_tools) and its parses (ShadowForecaster) use it.
+    Each reservation counts the prompt by its bytes, not by the live path's
+    estimate (worst_case_for_prompt). The shadow's searches (web_tools) and
+    its parses (ShadowForecaster) use it.
     """
+
+    def worst_case_for_prompt(self, prompt: Any) -> Decimal:
+        """
+        (c) What each request this model sends can cost, at most: the
+        prompt's bytes in their largest form (spend.prompt_bound), every
+        prompt token at the cache-write price, every output token and every
+        search it may run. MeteredLlm.invoke's check and each try's
+        reservation (_call_litellm) both call it on the whole request; a
+        string goes out as one user message. A true bound for a parse; for a
+        search, the results it reads and the searches it runs stay estimates
+        (search_context_tokens, max_searches).
+        """
+        return worst_case_cached_call_cost(
+            self.model, prompt_bound(prompt) + self.search_context_tokens, self.max_output_tokens, self.max_searches
+        )
 
     @classmethod
     def like(cls, llm: MeteredLlm) -> SendOnceLlm:
