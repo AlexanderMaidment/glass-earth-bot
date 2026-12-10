@@ -13,6 +13,7 @@ import faulthandler
 import io
 import os
 import re
+import unittest
 from decimal import Decimal
 from pathlib import Path
 from unittest import mock
@@ -20,7 +21,10 @@ from unittest import mock
 import support
 from support import OfflineTestCase, load_fixture
 
+import ledger
+import main
 import p2_numeric
+import run_budget
 import spend
 
 HARD_LIMIT_SECONDS = 120
@@ -152,7 +156,48 @@ class AllowanceSettingTests(OfflineTestCase):
         self.assertIn(f'"{NAME}"', cleared.group(1))
 
 
-if __name__ == "__main__":
-    import unittest
+class DocsTests(unittest.TestCase):
+    """GLASS_EARTH.md and CHANGES.md: what the shadow may spend, where its lines and notes go, and the day's most."""
 
+    @staticmethod
+    def words(name):
+        return " ".join((REPO / name).read_text(encoding="utf-8").split())
+
+    def test_glass_earth_md_names_the_allowance_and_the_event(self):
+        text = self.words("GLASS_EARTH.md")
+        first, second, third = run_budget.FORECAST_START_MINUTES
+        for words in (
+            f"`{NAME}`, in US dollars a UTC day, read only while the switch is at `shadow`.",
+            "Unset or blank, it is 0, so P2 asks nothing.",
+            f"the event `{spend.SHADOW_CALL_EVENT}` and the field `p2_shadow_allowance_usd` in place of `daily_cap_usd`",
+            "skipped with the reason `allowance` and nothing is called",
+            f"No shadow call starts later than {main.P2_SHADOW_LAST_START_MINUTES} minutes before the next scheduled "
+            f"forecast run (minute {first}, {second} or {third} UTC), and the pass is stopped "
+            f"{main.P2_SHADOW_STOP_MINUTES} minutes before it.",
+            f"under {main.P2_SHADOW_GAP_MINUTES} minutes before this run began",
+            f"`{ledger.SHADOW_LEDGER_PATH.as_posix()}`",
+            f"`{ledger.SHADOW_BOXES_PATH.as_posix()}`",
+            f"`{ledger.DRY_RUN_SHADOW_PATH.as_posix()}`",
+            "a UTC day can spend up to what the daily cap allows (the cap, plus at most one question's allowance past "
+            f"it for each kind of run, above) plus `{NAME}`.",
+        ):
+            self.assertIn(words, text)
+        self.assertIn("allowance", p2_numeric.REASONS)
+        # The change log's newest line says the same, in a line of its own.
+        changes = self.words("CHANGES.md")
+        dated = re.compile(r"- \d{4}-\d{2}-\d{2} \(fingerprint [0-9a-f]{12}\): ")
+        starts = [match.start() for match in dated.finditer(changes)]
+        newest = changes[starts[0] : starts[1]]
+        for words in (
+            "Money guard for P2's shadow.",
+            f"paid from an allowance of its own, {NAME}, in US dollars a UTC day (unset: 0, so it asks nothing).",
+            f"their spend lines have the event {spend.SHADOW_CALL_EVENT}.",
+            f"Its notes are sealed in {ledger.SHADOW_LEDGER_PATH.as_posix()}.",
+            "With the switch at shadow, a UTC day may spend up to what the daily cap allows plus that allowance.",
+            "Off and true are unchanged.",
+        ):
+            self.assertIn(words, newest)
+
+
+if __name__ == "__main__":
     unittest.main()

@@ -28,6 +28,15 @@ of one here by hand. Earlier changes are in the git history and LESSONS.md.
   answer. Found while looking into question
   47348, which got no forecast on 14 December. Prompt text and models
   unchanged.
+- 2026-12-11 (fingerprint 14a73f5c6e06): Money guard for P2's shadow. With
+  GLASS_EARTH_P2_NUMERIC=shadow, P2 is asked after the run's last live
+  forecast and paid from an allowance of its own,
+  GLASS_EARTH_P2_SHADOW_ALLOWANCE_USD, in US dollars a UTC day (unset: 0, so
+  it asks nothing). The daily cap no longer counts its calls; their spend
+  lines have the event p2_shadow_call. Its notes are sealed in
+  forecasts/p2_shadow.jsonl. With the switch at shadow, a UTC day may spend
+  up to what the daily cap allows plus that allowance. Off and true are
+  unchanged.
 - 2026-12-10 (fingerprint 14a73f5c6e06): P2 numeric, built behind
   GLASS_EARTH_P2_NUMERIC and off by default, so every forecast is as before.
   When it is on, a numeric question asks for eleven percentiles, from the
