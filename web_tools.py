@@ -251,7 +251,8 @@ _ADDRESSED = re.compile(
 # The run before the label stops at the next "|", so a line that is a long run of bars is read in
 # linear time; a run that could hold bars would be read again from every bar.
 _CELL_ROLE_LABEL = re.compile(r"\|[^\w|]*" + _ROLE_LABEL, re.IGNORECASE)
-# A role label that starts a line of a page's source, unless a "|" comes first (_CELL_ROLE_LABEL marks that).
+# A role label that starts a line of a page's source, unless a "|" comes first (_CELL_ROLE_LABEL marks
+# that, on one line or split over two: _split_across_lines).
 _STARTS_WITH_ROLE_LABEL = re.compile(r"[^\w|]*" + _ROLE_LABEL, re.IGNORECASE)
 # Characters that show nothing: Unicode's Default_Ignorable_Code_Point set (15.1), which holds the
 # zero-width and bidi characters, variation selectors and tag characters, and the interlinear
@@ -1121,13 +1122,18 @@ def _defused_line(line: str, boundary: str, *, addressed: bool = False) -> str:
 
 
 def _split_across_lines(lines: Sequence[str]) -> set[int]:
-    """The lines that hold one part each of a line addressed to the model split over two lines."""
+    """
+    The lines that hold one part each of a line addressed to the model split over two lines, or of a
+    role label after a "|" (_CELL_ROLE_LABEL) split from its colon: html_to_text joins a source line
+    that starts "| System" to the line before, so its colon can be on the next line.
+    """
     folded = [_folded(line) for line in lines]
     found: set[int] = set()
     for number in range(len(folded) - 1):
         joined = folded[number] + " " + folded[number + 1]
         end = len(folded[number])
-        if any(match.start() < end < match.end() for match in _ADDRESSED.finditer(joined)):
+        matches = (*_ADDRESSED.finditer(joined), *_CELL_ROLE_LABEL.finditer(joined))
+        if any(match.start() < end < match.end() for match in matches):
             found.update((number, number + 1))
     return found
 
