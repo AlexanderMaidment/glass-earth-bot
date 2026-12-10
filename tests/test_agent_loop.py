@@ -1039,6 +1039,43 @@ class Bounds(LoopCase):
         research = [amount for amount, purpose in reserved if purpose == "shadow_research"]
         self.assertEqual(research[2], worst_case_cached_call_cost(LOOP_MODEL, third, 6000))
 
+    def test_a_research_count_under_one_token_for_8_bytes_is_not_taken(self):
+        """
+        T2: G3 through the loop. The first research reply reports 40 input tokens with 300 output tokens at their
+        list cost (SYNTHETIC), under one token for 8 bytes (e) of its request, so it is no count: the reading is
+        "g3", no anchor is kept, and the second call reserves on bytes, the reply at max_tokens (6,000, rule).
+        """
+        first = self.first_bound()
+        reserved = self.recording()
+        model = ScriptedModel([Reply(calls=[search()], usage=(40, 0, 30, 300)), Reply(text="SYNTHETIC notes.")])
+        conv, state, *_ = self.research_then_final(model)
+        self.assertGreater(g3_bytes(model.requests[0]["messages"]), 40 * 8)
+        self.assertEqual([call["reading"] for call in state.calls], ["g3", "none"])
+        self.assertEqual((conv.anchors, conv.reply_tokens), ({}, {1: 6000, 3: 6000}))
+        second = first + message_bound(conv.messages[1]) + 6000 + message_bound(conv.messages[2])
+        research = [amount for amount, purpose in reserved if purpose == "shadow_research"]
+        self.assertEqual(research, [worst_case_cached_call_cost(LOOP_MODEL, first, 6000),
+                                    worst_case_cached_call_cost(LOOP_MODEL, second, 6000)])
+
+    def test_a_stray_final_count_under_one_token_for_8_bytes_is_not_taken(self):
+        """
+        T2: the final's first reply is a stray tool call reporting 40 input tokens with 400 output tokens at their
+        list cost (SYNTHETIC), under one token for 8 bytes (e) of its request: attempt 2 reserves on its request's
+        bytes, the stray reply at max_tokens (10,000, rule), and the forecast is made.
+        """
+        model = ScriptedModel(
+            [Reply(calls=[search()]), Reply(text="SYNTHETIC notes.")],
+            final=lambda prompt, n: (Reply(calls=[search()], usage=(40, 0, 30, 400)) if n == 1
+                                     else Reply(text=live_answer(prompt))))
+        reserved = self.recording()
+        conv, state, text, *_ = self.research_then_final(model)
+        self.assertEqual(text, live_answer(LIVE_PROMPT))
+        self.assertGreater(g3_bytes(model.final_requests[0]["messages"]), 40 * 8)
+        # expected_bound counts each reply sent back at 6,000; the stray reply counts at 10,000 (c: 4,000 more).
+        on_bytes = expected_bound({**model.final_requests[1], "tools": FakeToolBox(self.meter).schemas()}) + 4000
+        finals = [amount for amount, purpose in reserved if purpose == "shadow_final"]
+        self.assertEqual(finals[1], worst_case_cached_call_cost(LOOP_MODEL, on_bytes, 10_000))
+
     def caching_run(self, model, size):
         """
         run_research against a CachingModel, with fetch_page pages of `size` characters (SizedPages), as the
