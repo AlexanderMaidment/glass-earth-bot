@@ -1599,7 +1599,7 @@ def measured_input(
     if not reported.is_finite():
         return None, fallback, "none", None  # a NaN or infinite cost: the sums below would raise on it
     if prompt < 1:
-        # Every request has input tokens; litellm's Usage makes a missing prompt count 0, which "iv" would read.
+        # Every request has input tokens; litellm's Usage makes a missing prompt count 0 (m), which "iv" would read.
         return None, fallback, "none", None
     price = price_for(model)
     i, o = price.per_token(prompt + cached + written)

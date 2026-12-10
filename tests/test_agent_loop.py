@@ -1620,7 +1620,7 @@ class Bounds(LoopCase):
     def test_a_conditionals_options_count_in_l(self):
         """
         T5: options_bound reads a conditional's parts. With a multiple-choice child and conditional parts (30
-        SYNTHETIC options of about 170 characters each), L is the brief's bound, one options list and
+        SYNTHETIC options of about 170 characters each, c), L is the brief's bound, one options list and
         LIVE_TEMPLATE_BYTES (rule). A multiple-choice parent counts the same way; Metaculus does not make one
         today (a condition is binary), so that case is a defence only.
         """
