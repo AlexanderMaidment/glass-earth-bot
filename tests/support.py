@@ -70,6 +70,7 @@ for _name in (
     "GLASS_EARTH_SECOND_LAB",
     "GLASS_EARTH_P2_NUMERIC",
     "GLASS_EARTH_P2_EVEN_FLOOR",
+    "GLASS_EARTH_P2_SHADOW_ALLOWANCE_USD",
 ):
     os.environ.pop(_name, None)
 

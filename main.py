@@ -822,6 +822,7 @@ class GlassEarthBot(ForecastBot):
         connection_retry: bool | None = None,
         p2_numeric: str | None = None,
         p2_even_floor: float | None = None,
+        p2_shadow_allowance: Decimal | None = None,
         clock: Callable[[], datetime] | None = None,
         parallel_questions: int | None = None,
         max_failed_runs: int | None | str = "from the environment",
@@ -871,6 +872,19 @@ class GlassEarthBot(ForecastBot):
         if p2_even_floor not in p2.EVEN_FLOORS.values():
             raise ValueError(f"p2_even_floor must be 0.01, 0.02 or 0.05, not {p2_even_floor!r}")
         self._p2_even_floor = p2_even_floor
+        # P2's shadow allowance (GLASS_EARTH_P2_SHADOW_ALLOWANCE_USD), read only
+        # while P2 is in shadow: what its calls may spend in a UTC day, apart
+        # from the daily cap. None while P2 is off or on.
+        if p2_numeric != "shadow":
+            p2_shadow_allowance = None
+        else:
+            if p2_shadow_allowance is None:
+                p2_shadow_allowance = p2.p2_shadow_allowance_from_env()
+            if isinstance(p2_shadow_allowance, bool) or not isinstance(p2_shadow_allowance, Decimal):
+                raise TypeError("p2_shadow_allowance must be Decimal")
+            if not p2_shadow_allowance.is_finite() or p2_shadow_allowance < 0:
+                raise ValueError(f"p2_shadow_allowance must be an amount of 0 or more, not {p2_shadow_allowance!r}")
+        self.p2_shadow_allowance: Decimal | None = p2_shadow_allowance
         # Each question's P2 members' notes, by member, for its ledger record.
         self._p2_notes: dict[int, dict[int, dict[str, Any]]] = {}
         # Shadow: each question's would-be CDF and whether every member was used.
@@ -3808,6 +3822,8 @@ def run(
         connection_retry = connection_retry_from_env()
         p2_mode = p2.p2_mode_from_env()
         p2_floor = p2.p2_even_floor_from_env() if p2_mode != "off" else None
+        # P2's shadow allowance: read only while the switch is at shadow.
+        p2_allowance = p2.p2_shadow_allowance_from_env() if p2_mode == "shadow" else None
     except ValueError as error:
         raise SystemExit(f"Stopped before forecasting: {error}") from error
 
@@ -3923,6 +3939,7 @@ def run(
         connection_retry=connection_retry,
         p2_numeric=p2_mode,
         p2_even_floor=p2_floor,
+        p2_shadow_allowance=p2_allowance,
         research_reports_per_question=1,
         use_research_summary_to_forecast=False,
         publish_reports_to_metaculus=publish_to_metaculus,
