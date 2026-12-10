@@ -1035,6 +1035,24 @@ def roll_back_until_final_fits(
         state.rolled_back += 1
 
 
+def drop_unanswered_turn(conv: Conversation, state: LoopState) -> None:
+    """
+    A research stopped from outside (a cancel, or a timeout around it) while
+    its tools run leaves the last reply's tool calls without their answers,
+    which no request may carry. That turn goes, as a turn rolled back for
+    money does (it was paid); this adds no bytes, so the forecast's reserve
+    fits as before. Plain code with no await, like the safety net.
+    """
+    replies = [index for index, message in enumerate(conv.messages) if message.get("role") == "assistant"]
+    if not replies:
+        return
+    last = replies[-1]
+    answered = {message.get("tool_call_id") for message in conv.messages[last + 1:] if message.get("role") == "tool"}
+    if any(call.id not in answered for call in tool_calls_of(conv.messages[last])):
+        conv.roll_back_to(last)
+        state.rolled_back += 1
+
+
 async def run_research(
     conv: Conversation,
     toolbox: ToolBox,
@@ -1069,8 +1087,10 @@ async def run_research(
     the forecast's reserve on B still fits beside it (metered_completion's
     retry_reserve). Each tool call is then admitted against the forecast's
     reserve (_research_calls).
-    Whatever ends the research, the last turns are rolled back while the
-    forecast would not fit (roll_back_until_final_fits).
+    Whatever ends the research, a last turn whose tool calls are not all
+    answered goes (drop_unanswered_turn: a stop from outside while its tools
+    run), and the last turns are rolled back while the forecast would not fit
+    (roll_back_until_final_fits).
     """
     state = state if state is not None else LoopState(started=clock(), deadline=deadline)
     state.deadline = deadline
@@ -1165,6 +1185,7 @@ async def run_research(
             if not fitted:
                 return _stop(state, "money")
     finally:
+        drop_unanswered_turn(conv, state)
         roll_back_until_final_fits(conv, schemas, meter, live_prompt_tokens, n_finals, limits, state)
 
 

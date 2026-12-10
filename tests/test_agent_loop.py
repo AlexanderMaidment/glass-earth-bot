@@ -506,6 +506,41 @@ class Limits(LoopCase):
         self.assertEqual(toolbox.running, 0)
         self.assertEqual(len(toolbox.runs), 1)
 
+    def test_a_research_stopped_from_outside_during_its_tools_leaves_no_call_unanswered(self):
+        """
+        C2: the research is cancelled at 60 s, or run under asyncio.timeout_at at 60 s (inside its window), while
+        6 fetch_page calls of 100 s each run (SYNTHETIC). The turn's reply goes with its calls (it was paid), so no
+        tool call is left without its answer: the conversation is the brief again, and one turn was rolled back.
+        """
+        for how, error in (("cancel", asyncio.CancelledError), ("timeout_at", TimeoutError)):
+            with self.subTest(how):
+                model = ScriptedModel([Reply(calls=[fetch(f"https://example.org/{k}") for k in range(6)])])
+                toolbox = FakeToolBox(self.meter, seconds={"fetch_page": 100.0})
+                brief = {"role": "user", "content": "SYNTHETIC brief"}
+                conv = Conversation(system="SYNTHETIC", messages=[brief])
+                state = agent_loop.LoopState(started=0.0, deadline=0.0)
+
+                async def go(how=how, error=error, model=model, toolbox=toolbox, conv=conv, state=state):
+                    clock = asyncio.get_running_loop().time
+                    with self.meter.shadow_question(main._question_tag(binary_question())):
+                        research = run_research(conv, toolbox, self.meter, LoopLimits(), clock=clock,
+                                                deadline=clock() + 1200, live_prompt_tokens=2000, n_finals=1,
+                                                complete=self.complete_with(model), state=state)
+                        with self.assertRaises(error):
+                            if how == "cancel":
+                                task = asyncio.ensure_future(research)
+                                await asyncio.sleep(60)
+                                task.cancel()
+                                await task
+                            else:
+                                async with asyncio.timeout_at(clock() + 60):
+                                    await research
+                    await asyncio.sleep(1)
+
+                run_virtual(go(), VirtualTimeLoop(start=START))
+                self.assertEqual((len(toolbox.runs), toolbox.running), (6, 0))
+                self.assertEqual((conv.messages, state.rolled_back), ([brief], 1))
+
     def test_stops_on_time_money_text_cut_and_limit(self):
         cases = {
             "time": (ScriptedModel(then=lambda n: Reply(calls=[fetch(f"https://example.org/{n}")])),
