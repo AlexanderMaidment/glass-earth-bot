@@ -39,7 +39,7 @@ questions, where p is a CDF's mass in the outcome's bucket, floored at 1e-12
 units with random.Random(20261210) (rule). A unit is a post, so the questions
 of a group are drawn together.
 
-The rows, each printed with its rule and the reading used:
+The rows, each printed with its rule (paraphrased) and the reading used (e):
   R1   the even floor (N1): numeric questions rebuilt from the members' stated
        percentiles with numeric.py at even floors of 1, 2 and 5% (rule); the
        floor with the highest sum of gains against 5% wins, and a tie keeps 5%.
@@ -108,15 +108,15 @@ EXIT_DONE = 0
 EXIT_STOPPED = 1
 EXIT_REFUSED = 2
 
+# Each row's rule, paraphrased from the design (P2 design, F1) and printed as "Rule (paraphrased)". It holds only what
+# the rule says; how this script reads it, with the choices still open, is the row's reading (READINGS).
 RULES = {
-    "R1": "The even floor whose gains against 5% sum highest is picked. Sums within 0.05 points tie: "
-    "a tie with 5% keeps 5%, and a tie of 1% with 2% takes 2%.",
-    "R2": "P2's CDFs must not score below the live ones on our resolved numeric questions: "
-    "a mean gain of 0 or more passes, and its 95% interval is printed beside it.",
-    "R3": "The 2% tail floor stays when its gains against the site's least tail, 0.1%, sum to 0 or more; "
-    "otherwise the call is Alex's.",
-    "R4": "N4's forecasts must not score below the live ones on our resolved discrete questions: "
-    "a mean gain of 0 or more passes.",
+    "R1": "The even floor with the highest sum of gains on our own resolved numeric questions is picked; "
+    "a tie keeps 5%.",
+    "R2": "P2's CDFs must not score below the live ones on our own resolved numeric questions, "
+    "with the interval stated.",
+    "R3": "The 2% tail floor is read as a row of its own: its sign is not settled.",
+    "R4": "N4's forecasts must not score below the live ones on our own resolved discrete questions.",
     "info": "For information only: no verdict rests on this row.",
 }
 NOT_AVAILABLE = "NOT AVAILABLE: numeric.to_submission_p2 takes no even_floor and tail_floor yet"
@@ -464,9 +464,12 @@ def outcome_location(resolution: str, scale: Scale) -> float:
     if value > scale.range_max:
         return math.inf
     try:
-        return unscaled_location(value, scale.range_min, scale.range_max, scale.zero_point)
+        location = unscaled_location(value, scale.range_min, scale.range_max, scale.zero_point)
     except (ValueError, ZeroDivisionError):
         raise Unreadable("outcome") from None
+    # A value inside the range lies inside it: on a log scale the formula can put the upper bound itself a hair above
+    # 1, which would score it beyond the bound.
+    return min(1.0, max(0.0, location))
 
 
 def bucket_index(location: float, bins: int) -> int:
@@ -831,16 +834,20 @@ class Row:
 READINGS = {
     "R1": "Numeric questions whose record was not posted by P2: each member's stated percentiles through "
     "numeric.cdf_from_percentiles, the members' mean, then numeric.to_submission_p2 at each even floor with "
-    "the 2% tail floor; gains at the outcome against 5%, k = 0.5.",
+    "the 2% tail floor; gains at the outcome against 5%, k = 0.5. The highest sum wins; sums within 0.05 "
+    "points tie (a choice still open), a tie with 5% keeps 5%, and a tie of 1% with 2% takes 2%.",
     "R1 discrete": "As R1, on discrete questions.",
     "R1b": "As R1, on the answers in P2's own notes (both modes), when every member's answer was used.",
     "R1b discrete": "As R1b, on discrete questions.",
     "R2": "Numeric questions whose record holds a shadow note: the note's CDF against the posted one at the "
-    "outcome, k = 0.5; a note with used false counts 0, as it would have sent the live forecast.",
+    "outcome, k = 0.5, whenever the note holds one, used or not (a note whose members were not all used holds "
+    "P2's members beside the live ones); a note with none (skipped) counts 0, as it would have sent the live "
+    "forecast. Not below means a mean gain of 0 or more, a choice still open; the 95% interval is printed beside it.",
     "R3": "R1's rebuilt questions, numeric and discrete, with an open bound: at the 5% even floor, a 2% tail "
-    "floor against 0.1%, the site's least beyond an open bound.",
+    "floor against 0.1%, the site's least beyond an open bound. KEEP when the gains sum to 0 or more, else the "
+    "call is Alex's: the ticket gives no threshold.",
     "R3b": "As R3, on R1b's rebuilt questions.",
-    "R4": "Discrete questions whose record holds a shadow note, as R2.",
+    "R4": "Discrete questions whose record holds a shadow note, as R2: not below means a mean gain of 0 or more.",
 }
 
 TITLES = {
@@ -963,11 +970,16 @@ def _shadow_row(name: str, cases: Sequence[Case], question_type: str, rule: str,
         if mode != "shadow":
             continue
         used = note.get("used")
-        if used is False:
-            # It would have sent the live forecast.
+        if not isinstance(used, bool):
+            left_out["unreadable note"] += 1
+            continue
+        if used is False and note.get("cdf") is None:
+            # Skipped (late, or no room): it would have sent the live forecast.
             p = case.p_posted
             scored.append(Scored(case.question_id, case.unit, 0.0, p, p))
-        elif used is True:
+        else:
+            # The would-be CDF whenever the note holds one: P2's own when every member was used, else P2's members
+            # beside the live ones (P2 design, section 8).
             try:
                 cdf = read_cdf(note.get("cdf"), len(case.posted))
             except Unreadable:
@@ -975,9 +987,6 @@ def _shadow_row(name: str, cases: Sequence[Case], question_type: str, rule: str,
                 continue
             p_new = mass_at(cdf, case.bucket)
             scored.append(Scored(case.question_id, case.unit, paired_gain(p_new, case.p_posted), p_new, case.p_posted))
-        else:
-            left_out["unreadable note"] += 1
-            continue
         used_cases.append(case)
     comparison = Comparison("P2 against the live CDF", tuple(scored), summarize(scored, seed=seed, draws=draws))
     return _row(name, used_cases, left_out, [comparison], not_negative(comparison.summary), rule)
@@ -1125,7 +1134,7 @@ def render(report: Report) -> str:
                 f"share of draws above 0 {s.above:.3f}"
             )
         lines.append(f"  Verdict: {row.verdict}")
-        lines.append(f'  Rule: "{row.rule}"')
+        lines.append(f'  Rule (paraphrased): "{row.rule}"')
         lines.append(f"  Reading (e): {row.reading}")
     return "\n".join(lines)
 

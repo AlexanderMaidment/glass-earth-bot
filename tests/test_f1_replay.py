@@ -623,7 +623,7 @@ class RowTests(OfflineTestCase):
         text = f1.render(report)
         self.assertIn("P2 against the live CDF: 2 questions in 2 units, sum +", text)
         self.assertIn("95% interval [", text)
-        self.assertIn(f'Rule: "{f1.RULES["R2"]}"', text)
+        self.assertIn(f'Rule (paraphrased): "{f1.RULES["R2"]}"', text)
 
     def test_the_p2_row_fails_when_the_mean_is_negative(self) -> None:
         far = even_cdf(201, 0.02, 0.02, lump=(10, 11), share=0.6)
@@ -631,13 +631,26 @@ class RowTests(OfflineTestCase):
         self.assertEqual(row(report, "R2").verdict, "FAIL")
         self.assertLess(row(report, "R2").comparisons[0].summary.mean, 0)
 
-    def test_a_note_with_used_false_counts_zero(self) -> None:
-        far = even_cdf(201, 0.02, 0.02, lump=(10, 11), share=0.6)
-        report = replay(*gather(numeric_question(990321, 991321, "50", p2=note(far, used=False))))
+    def test_a_note_with_used_false_and_no_cdf_counts_zero(self) -> None:
+        # Skipped (late, or no room): the note keeps no CDF, and P2 on would have sent the live forecast.
+        report = replay(*gather(numeric_question(990321, 991321, "50", p2=note(None, used=False))))
         item = scored(report, "R2")[990321]
         self.assertEqual(item.gain, 0.0)
         self.assertEqual(item.p_new, item.p_old)
         self.assertEqual(row(report, "R2").verdict, "PASS")
+
+    def test_a_note_with_used_false_and_a_would_be_cdf_is_scored_by_it(self) -> None:
+        # Members not all used: the note keeps P2's members beside the live ones (P2 design, section 8), and that
+        # CDF, not the live one, is what P2 on would have sent.
+        far = even_cdf(201, 0.02, 0.02, lump=(10, 11), share=0.6)
+        report = replay(*gather(numeric_question(990322, 991322, "50", p2=note(far, used=False))))
+        item = scored(report, "R2")[990322]
+        self.assertLess(item.gain, 0.0)
+        self.assertAlmostEqual(item.gain, f1.paired_gain(item.p_new, item.p_old), places=12)
+        self.assertEqual(row(report, "R2").verdict, "FAIL")
+        # A used flag that is not true or false is unreadable, as before.
+        odd = replay(*gather(numeric_question(990323, 991323, "50", p2=dict(note(far), used=None))))
+        self.assertEqual(row(odd, "R2").left_out, (("unreadable note", 1),))
 
     def test_the_tail_floor_row_compares_two_percent_with_the_sites_least(self) -> None:
         self.assertEqual((f1.TAIL_FLOOR, f1.SITE_LEAST_TAIL), (0.02, 0.001))
@@ -903,7 +916,7 @@ class CommandTests(OfflineTestCase):
         self.assertIn("R2, P2 against the live CDF (N2), numeric questions: 3 questions in 2 units", out)
         self.assertIn("R4, P2 against the live CDF (N4), discrete questions: 1 questions in 1 units", out)
         for name in ("R1", "R2", "R3", "R4"):
-            self.assertIn(f'Rule: "{f1.RULES[name]}"', out)
+            self.assertIn(f'Rule (paraphrased): "{f1.RULES[name]}"', out)
         self.assertEqual(out.count("  Verdict: "), 8)
         self.assertEqual(out.count("  Reading (e): "), 8)
         # The seed gives the same report, intervals and all, a second time.
@@ -990,8 +1003,10 @@ class CommandTests(OfflineTestCase):
             self.assertEqual(set(line), {"row", "comparison", "question_id", "gain", "p_new", "p_old"})
         r2 = [line for line in lines if line["row"] == "R2"]
         self.assertEqual(sorted(line["question_id"] for line in r2), [990001, 990002, 990009])
-        unused = next(line for line in r2 if line["question_id"] == 990002)
-        self.assertEqual(unused["gain"], 0.0)
+        # 990002's note was not wholly used, but it holds the CDF P2 on would have sent, and that CDF is scored.
+        partly = next(line for line in r2 if line["question_id"] == 990002)
+        self.assertNotEqual(partly["p_new"], partly["p_old"])
+        self.assertAlmostEqual(partly["gain"], f1.paired_gain(partly["p_new"], partly["p_old"]), places=9)
 
 
 def parsed_values(lines: list[dict[str, Any]]) -> list[Any]:
@@ -1084,3 +1099,63 @@ class FetchTests(OfflineTestCase):
         self.assertFalse(inside.exists())
         self.assertEqual(taken.read_text(encoding="utf-8"), "")
         never.assert_not_called()
+
+
+class ReviewTests(OfflineTestCase):
+    """The P2 review's findings on F1: R5-2 (an outcome at a log upper bound) and R5-3 (the rule lines)."""
+
+    def test_an_outcome_at_a_log_upper_bound_is_in_the_last_cell(self) -> None:
+        # A made-up log range 50 to 400 with zero point -1: the formula puts 400 a hair above 1 (c).
+        scale = f1.Scale(50.0, 400.0, -1.0, 200, None, True, False)
+        grid = numeric.Grid(numeric.Bounds(50.0, 400.0, True, False, zero_point=-1.0))
+        self.assertEqual(numeric.outcome_cell(grid.location(400.0), grid.points), 200)
+        self.assertEqual(f1.outcome_location("400", scale), 1.0)
+        self.assertEqual(f1.bucket_index(f1.outcome_location("400", scale), scale.bins), 200)
+        self.assertEqual(f1.outcome_location("50", scale), 0.0)
+        self.assertEqual(f1.outcome_location("400.5", scale), math.inf)
+
+    def test_f1_matches_numerics_grid_at_the_upper_bound_of_made_up_log_ranges(self) -> None:
+        import random
+
+        rnd = random.Random(1)
+        wrong = []
+        for _ in range(20000):
+            lo = round(rnd.uniform(0.1, 1000), rnd.randint(0, 4))
+            hi = round(lo * rnd.uniform(1.5, 10000), rnd.randint(0, 4))
+            if not 0.0 < lo < hi:
+                continue
+            grid = numeric.Grid(numeric.Bounds(lo, hi, True, True, zero_point=0.0))
+            want = numeric.outcome_cell(grid.location(hi), 201)
+            got = f1.bucket_index(f1.outcome_location(repr(hi), f1.Scale(lo, hi, 0.0, 200, None, True, True)), 200)
+            if got != want:
+                wrong.append((lo, hi, got, want))
+        self.assertEqual(wrong, [])
+
+    def test_r2_on_a_closed_upper_bound_scores_the_last_cell(self) -> None:
+        posted = even_cdf(201, 0.05, 0.0)
+        would_be = even_cdf(201, 0.05, 0.0, lump=(200,), share=0.3)
+        line = resolution(990501, 991501, outcome="400", range_min=50.0, range_max=400.0, zero_point=-1.0,
+                          open_upper=False)
+        rec = record(990501, 991501, cdf=posted, members=live_members(), p2=note(would_be))
+        report = replay(sealed_lines(rec), [line])
+        item = scored(report, "R2")[990501]
+        self.assertAlmostEqual(item.p_old, posted[200] - posted[199], places=12)
+        self.assertAlmostEqual(item.p_new, would_be[200] - would_be[199], places=12)
+        self.assertGreater(item.gain, 50.0)
+
+    def test_the_rule_lines_are_paraphrases_and_the_choices_are_readings(self) -> None:
+        # The choices still open (the tie margin, the ties, the mean of 0, R3's threshold) are the script's readings.
+        for name in ("R1", "R2", "R3", "R4"):
+            with self.subTest(row=name):
+                rule = f1.RULES[name]
+                for choice in ("0.05", "0 or more", "mean", "1% with 2%"):
+                    self.assertNotIn(choice, rule)
+        self.assertIn("sums within 0.05 points tie", f1.READINGS["R1"])
+        self.assertIn("a tie of 1% with 2% takes 2%", f1.READINGS["R1"])
+        self.assertIn("a mean gain of 0 or more", f1.READINGS["R2"])
+        self.assertIn("a mean gain of 0 or more", f1.READINGS["R4"])
+        self.assertIn("KEEP when the gains sum to 0 or more", f1.READINGS["R3"])
+        report = replay(*gather(numeric_question(990601, 991601, "50", p2=note(even_cdf(201, 0.02, 0.02)))))
+        text = f1.render(report)
+        self.assertIn(f'  Rule (paraphrased): "{f1.RULES["R2"]}"', text)
+        self.assertNotIn('  Rule: "', text)

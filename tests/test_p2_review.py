@@ -1,8 +1,8 @@
 """
-The P2 review's findings on reading and checking an answer, one class each (R2-1, R3-1 to R3-6, R4-1 to R4-10), as
-the reviewers wrote them and fixed. Fake models (the wiring tests' Script, or a scripted ask), a fake Metaculus and a
-virtual clock: nothing waits on the real clock, spends or leaves this computer. Every question, unit and answer here
-is SYNTHETIC.
+The P2 review's findings on reading and checking an answer, one class each (R2-1, R3-1 to R3-6, R4-1 to R4-10), and
+R5-1 end to end, as the reviewers wrote them and fixed. Fake models (the wiring tests' Script, or a scripted ask), a
+fake Metaculus and a virtual clock: nothing waits on the real clock, spends or leaves this computer. Every question,
+unit and answer here is SYNTHETIC.
 """
 
 import asyncio
@@ -18,7 +18,7 @@ import guardrails
 import numeric
 import p2_numeric
 from test_p2_discrete import ELEVEN, GRID_11, discrete, pmf_answer
-from test_p2_wiring import FINE, MISSING, MOSTLY_ABOVE, P2Case, Script, numeric_question, p2_answer
+from test_p2_wiring import EQUAL, FINE, MISSING, MOSTLY_ABOVE, P2Case, Script, numeric_question, p2_answer
 from virtual_time import VirtualTimeLoop, run_virtual
 
 HARD_LIMIT_SECONDS = 120
@@ -468,3 +468,60 @@ class R4_10_OutcomeLabelsWithoutFloatNoise(Case):
             with self.subTest(outcomes=n):
                 values = numeric.Grid(numeric.Bounds(-0.5, n - 0.5, True, True, inbound_outcome_count=n)).outcome_values()
                 self.assertEqual(numeric.plain_number(values[0]), "0")
+
+
+def _f1_replay():
+    """scripts/f1_replay.py as a module (as tests/test_f1_replay.py loads it)."""
+    import importlib.util
+    import sys
+
+    from support import REPO
+
+    if "f1_replay" not in sys.modules:
+        spec = importlib.util.spec_from_file_location("f1_replay", REPO / "scripts" / "f1_replay.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["f1_replay"] = module
+        spec.loader.exec_module(module)
+    return sys.modules["f1_replay"]
+
+
+def made_up_resolution(record, outcome):
+    """A made-up resolution line for a record of the bot's own run, on its 0 to 100 range."""
+    return {
+        "question_id": record["question_id"], "post_id": record["post_id"], "type": record["type"],
+        "status": "resolved", "resolution": outcome, "actual_resolve_time": "2026-12-29T00:00:00Z",
+        "actual_close_time": "2026-12-28T12:00:00Z", "scheduled_close_time": "2026-12-28T12:00:00Z",
+        "range_min": 0.0, "range_max": 100.0, "zero_point": None, "inbound_outcome_count": None,
+        "open_lower_bound": True, "open_upper_bound": True, "group_post": None,
+        "fetched_at_utc": "2026-12-30T00:00:00Z", "synthetic": "SYNTHETIC",
+    }
+
+
+class R5_1_APartlyUsedShadowNoteIsScoredByItsCdf(P2Case):
+    """F1's R2 scores a shadow note's would-be CDF whenever it holds one, used or not."""
+
+    def scored_row(self, script, ensemble):
+        f1 = _f1_replay()
+        self.run_one("shadow", script, ensemble=ensemble)
+        record = self.sealed_records()[-1]
+        resolution = f1.read_resolutions([(1, made_up_resolution(record, "50"))]).resolved[record["question_id"]]
+        case = f1.make_case(resolution, record)
+        return f1, record, case, f1._shadow_row("R2", [case], "numeric", f1.RULES["R2"], seed=f1.SEED, draws=40)
+
+    def test_a_partly_used_note_is_scored_by_its_would_be_cdf(self):
+        # Two members: member 1's P2 answer is used, member 2's falls back (eleven equal values twice).
+        f1, record, case, row = self.scored_row(Script(first={1: FINE, 2: EQUAL}, again={2: EQUAL}), 2)
+        note = record["p2"]
+        self.assertEqual(([m["result"] for m in note["members"]], note["used"]), (["used", "fell_back"], False))
+        self.assertNotEqual(note["cdf"], record["final_forecast"]["continuous_cdf"])
+        [item] = row.comparisons[0].scored
+        expected = f1.paired_gain(f1.mass_at(note["cdf"], case.bucket), case.p_posted)
+        self.assertLess(expected, -0.01)
+        self.assertAlmostEqual(item.gain, expected, places=9)
+        self.assertEqual(row.verdict, "FAIL")
+
+    def test_control_a_wholly_fallen_back_note_scores_0(self):
+        f1, record, case, row = self.scored_row(Script(first=EQUAL, again=EQUAL), 1)
+        self.assertEqual(record["p2"]["cdf"], record["final_forecast"]["continuous_cdf"])
+        [item] = row.comparisons[0].scored
+        self.assertEqual(item.gain, 0.0)
