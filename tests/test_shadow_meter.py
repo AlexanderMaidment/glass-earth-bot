@@ -618,7 +618,7 @@ class Readings(OfflineTestCase):
         # Every message but the assistant's, as sent, in UTF-8.
         sent = json.dumps([request[0], request[1], request[3]], ensure_ascii=False)
         self.assertEqual(g3_bytes(request), len(sent.encode("utf-8")))
-        # A prompt count of 0, what litellm's Usage makes of a missing one, is no count before G3 is asked (M4).
+        # A prompt count of 0, what litellm's Usage makes of a missing one (m), is no count before G3 is asked (M4).
         empty = openrouter_response(0, 0, 0, 1_000, list_cost(0, 0, 0, 1_000))
         self.assertEqual(read(empty, request_bytes=g3_bytes(request)), (None, 6_000, "none"))
 

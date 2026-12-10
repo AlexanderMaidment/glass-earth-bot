@@ -1576,7 +1576,7 @@ def measured_input(
       least the count however P holds the reads and writes, at any read
       price;
     - "none": no reading fits, or a count or the cost is missing or not a
-      finite number, or P is 0 (what litellm makes of a missing P);
+      finite number, or P is 0 (what litellm makes of a missing P, m);
     - "g3": the count is under one token for BYTES_PER_TOKEN_FLOOR bytes of
       the request (G3).
     Each reading takes P to count every uncached token, and needs P to hold

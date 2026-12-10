@@ -2098,7 +2098,7 @@ class Failures(LoopCase):
 
     def test_a_missing_prompt_count_is_no_count(self):
         """
-        M4: litellm's Usage makes a missing prompt_tokens 0. Through the real litellm.acompletion, offline, a body
+        M4: litellm's Usage makes a missing prompt_tokens 0 (m). Through the real litellm.acompletion, offline, a body
         with 500 output tokens, a cost of US$0.0484 (SYNTHETIC: 9,600 input tokens at list, c) and a cached count
         of 0 but no prompt count gives no count, where reading "iv" would count 7,680 (c), 20% low.
         """
