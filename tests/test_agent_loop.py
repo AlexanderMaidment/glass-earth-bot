@@ -1617,6 +1617,38 @@ class Bounds(LoopCase):
                 self.assertLessEqual(message_bound({"role": "user", "content": prompt}),
                                      live_prompt_bound_for(question, run.brief))
 
+    def test_a_conditionals_options_count_in_l(self):
+        """
+        T5: options_bound reads a conditional's parts. With a multiple-choice child and conditional parts (30
+        SYNTHETIC options of about 170 characters each), L is the brief's bound, one options list and
+        LIVE_TEMPLATE_BYTES (rule). A multiple-choice parent counts the same way; Metaculus does not make one
+        today (a condition is binary), so that case is a defence only.
+        """
+        options = [f"SYNTHETIC option {i} " + "word " * 30 for i in range(30)]
+        one_list = max_form_bytes(json.dumps(str(list(options)), ensure_ascii=False))
+
+        def as_choice(binary, **extra):
+            return MultipleChoiceQuestion(
+                question_text=binary.question_text, options=options, id_of_post=binary.id_of_post,
+                id_of_question=binary.id_of_question, page_url=binary.page_url,
+                background_info=binary.background_info, resolution_criteria=binary.resolution_criteria,
+                fine_print=binary.fine_print, **extra)
+
+        base = conditional_question()
+        cases = {
+            "choice child": base.model_copy(update={
+                "child": as_choice(base.child), "question_yes": as_choice(base.question_yes, conditional_type="yes"),
+                "question_no": as_choice(base.question_no, conditional_type="no")}),
+            "choice parent, a defence": base.model_copy(update={"parent": as_choice(base.parent)}),
+        }
+        for name, question in cases.items():
+            with self.subTest(name):
+                brief = build_brief(question, now=NOW)
+                self.assertEqual(agent_loop.options_bound(question), one_list)
+                self.assertEqual(live_prompt_bound_for(question, brief),
+                                 message_bound({"role": "user", "content": brief}) + one_list
+                                 + agent_loop.LIVE_TEMPLATE_BYTES)
+
     def test_every_reservation_is_at_least_the_stand_in_count(self):
         """
         Each loop call's reserved input bound is at least what litellm's bundled stand-in tokenizer counts for
