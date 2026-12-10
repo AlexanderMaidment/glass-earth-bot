@@ -13,7 +13,7 @@ import faulthandler
 import json
 import re
 import types
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from unittest import mock
 
@@ -33,6 +33,9 @@ from virtual_time import VirtualTimeLoop, run_virtual
 HARD_LIMIT_SECONDS = 120
 RUN_LIMIT_SECONDS = 3600
 FIXED_NOW = datetime(2026, 12, 28, 9, 0, tzinfo=timezone.utc)
+# P2's shadow pass after the batch (GlassEarthBot.p2_shadow_pass): its window, open at FIXED_NOW (rule).
+SHADOW_START_BY = FIXED_NOW + timedelta(minutes=10)
+SHADOW_STOP_AT = FIXED_NOW + timedelta(minutes=15)
 UNIT = "SYNTHETIC-UNIT-WORDS"
 TITLE = "How large will the SYNTHETIC quantity be?"
 COMMON = dict(
@@ -131,12 +134,18 @@ class P2Case(OfflineTestCase):
         faulthandler.dump_traceback_later(HARD_LIMIT_SECONDS, exit=True)
         self.addCleanup(faulthandler.cancel_dump_traceback_later)
 
-    def bot(self, mode, *, ensemble=1, publish=True):
+    def bot(self, mode, *, ensemble=1, publish=True, allowance=None):
         if mode is None:
             self.set_env(GLASS_EARTH_P2_NUMERIC="")
         else:
             self.set_env(GLASS_EARTH_P2_NUMERIC=mode)
-        bot = self.make_bot(publish=publish, skip=False, ensemble_size=ensemble)
+        if allowance is not None:
+            self.set_env(GLASS_EARTH_P2_SHADOW_ALLOWANCE_USD=allowance)
+        meter = None
+        if mode == "shadow":
+            # The shadow's book keeps the meter's clock: the fixed one, so that no day here is the real clock's.
+            meter = self.make_meter(dry_run=not publish, clock=lambda: FIXED_NOW)
+        bot = self.make_bot(publish=publish, skip=False, ensemble_size=ensemble, meter=meter)
         bot.clock = lambda: FIXED_NOW
         return bot
 
@@ -154,6 +163,32 @@ class P2Case(OfflineTestCase):
         forecasts = self.metaculus.forecasts()[before_f:]
         comments = self.metaculus.comments()[before_c:]
         return bot, report, forecasts, comments
+
+    def run_shadow(self, script, question=None, *, ensemble=1, publish=True, bot=None, allowance="50.00",
+                   start_by=SHADOW_START_BY, stop_at=SHADOW_STOP_AT):
+        """
+        One question through the whole path at shadow, then P2's shadow pass, as main.run runs them (allowance in US
+        dollars, SYNTHETIC, unless the bot is given); returns the bot, its report, what was posted for it and the
+        pass's line.
+        """
+        self.models.forecast_answer = script
+        bot = bot or self.bot("shadow", ensemble=ensemble, publish=publish, allowance=allowance)
+        question = question or numeric_question()
+        before_f, before_c = len(self.metaculus.forecasts()), len(self.metaculus.comments())
+
+        async def batch_then_pass():
+            reports = await bot.forecast_questions([question], return_exceptions=True)
+            return reports, await bot.p2_shadow_pass(start_by=start_by, stop_at=stop_at)
+
+        [report], line = run_virtual(asyncio.wait_for(batch_then_pass(), RUN_LIMIT_SECONDS), VirtualTimeLoop())
+        self.assertNotIsInstance(report, BaseException, repr(report))
+        forecasts = self.metaculus.forecasts()[before_f:]
+        comments = self.metaculus.comments()[before_c:]
+        return bot, report, forecasts, comments, line
+
+    def shadow_records(self):
+        """The shadow's sealed records (forecasts/p2_shadow.jsonl), opened with the SYNTHETIC key."""
+        return self.sealed_records("forecasts/p2_shadow.jsonl", "forecasts/p2_shadow_boxes.jsonl")
 
     @staticmethod
     def rule_line(comment):
@@ -218,9 +253,20 @@ class SettingTests(P2Case):
             "one probability an outcome, with 5% spread evenly (GLASS_EARTH_P2_EVEN_FLOOR); any failure uses the "
             "six-percentile path.",
         )
+        for allowance in (None, Decimal("0")):
+            with self.subTest(allowance=allowance):
+                self.assertEqual(
+                    p2_numeric.p2_text("shadow", None, allowance),
+                    "P2 numeric: shadow (GLASS_EARTH_P2_NUMERIC): P2 is asked after the run's last live forecast and "
+                    "recorded apart, never posted. Its allowance (GLASS_EARTH_P2_SHADOW_ALLOWANCE_USD) is unset or 0, "
+                    "so P2 asks nothing and a UTC day spends no more than the daily cap allows.",
+                )
         self.assertEqual(
-            p2_numeric.p2_text("shadow"),
-            "P2 numeric: shadow (GLASS_EARTH_P2_NUMERIC): P2 is asked beside the six-percentile path and recorded, never posted.",
+            p2_numeric.p2_text("shadow", 0.05, Decimal("3.00")),
+            "P2 numeric: shadow (GLASS_EARTH_P2_NUMERIC): P2 is asked after the run's last live forecast and recorded "
+            "apart, never posted. It is paid from its own allowance of US$3.0000 a UTC day "
+            "(GLASS_EARTH_P2_SHADOW_ALLOWANCE_USD), never from the daily cap, so a UTC day may spend up to what the "
+            "daily cap allows plus US$3.0000.",
         )
 
     def test_the_bot_keyword_reads_the_environment_when_none(self):
@@ -714,41 +760,72 @@ class SpendTests(P2Case):
 
 
 class ShadowTests(P2Case):
+    """
+    The shadow on its own allowance (P2 shadow design (B)): P2 is asked after the run's last live forecast, in the
+    pass (GlassEarthBot.p2_shadow_pass), and its note goes in a record apart (forecasts/p2_shadow.jsonl), never in
+    the live record. Changed on purpose from the shadow inside the question, whose note was in the live record and
+    which gave way to the daily cap's room ("room").
+    """
+
     def test_shadow_never_posts_p2_and_keeps_todays_comment_line(self):
         _, _, [off_forecast], [off_comment] = self.run_one(None, Script(first=None))
-        bot, _, [forecast], [comment] = self.run_one("shadow", script := Script())
+        bot, _, [forecast], [comment], line = self.run_shadow(script := Script())
         self.assertEqual(json.dumps(forecast, sort_keys=True), json.dumps(off_forecast, sort_keys=True))
         self.assertEqual(self.rule_line(comment), self.rule_line(off_comment))
         self.assertEqual([k for k, _ in script.calls], ["live", "first"])
-        note = self.sealed_records()[-1]["p2"]
+        live = self.sealed_records()[-1]
+        self.assertNotIn("p2", live)
+        [record] = self.shadow_records()
+        # The live record, word for word, with P2's note added (salt and time aside).
+        self.assertEqual(
+            {k: v for k, v in record.items() if k not in ("p2", "salt", "recorded_at_utc")},
+            {k: v for k, v in live.items() if k not in ("salt", "recorded_at_utc")},
+        )
+        note = record["p2"]
         self.assertEqual((note["mode"], note["used"]), ("shadow", True))
         self.assertEqual(len(note["cdf"]), 201)
         grid = numeric.Grid(numeric.Bounds(0.0, 100.0, True, True))
         self.assertEqual(numeric.check_site_limits(note["cdf"], grid.bounds), None)
-        self.assertEqual(bot._p2_shadow_counts, {"asked": 1, "used": 1, "fell_back": 0, "skipped": 0})
+        self.assertEqual(bot._p2_shadow_counts, {"asked": 1, "used": 1, "recorded": 1})
         self.assertEqual(self.p2_alerts(bot), [])
+        self.assertTrue(line.startswith("P2 shadow: 1 member(s) asked, 1 would have been used, 0 fell back, 0 skipped;"))
 
-    def test_shadow_gives_way_when_the_cap_has_no_room(self):
-        bot = self.bot("shadow")
+    def test_shadow_skips_a_member_its_allowance_cannot_hold(self):
+        bot = self.bot("shadow", allowance="50.00")
         bot._p2_reask_cost = lambda model, tokens: Decimal("1000")
-        _, _, [forecast], _ = self.run_one("shadow", script := Script(), bot=bot)
+        _, _, [forecast], _, line = self.run_shadow(script := Script(), bot=bot)
         self.assertEqual([k for k, _ in script.calls], ["live"])
-        self.assertEqual(self.sealed_records()[-1]["p2"]["members"][0]["reason"], "room")
         self.assertEqual(bot._p2_shadow_counts["skipped"], 1)
+        self.assertEqual(bot._p2_shadow_skips, {"allowance": 1})
+        self.assertIn("1 skipped (allowance: 1); 0 of 1 question(s) recorded", line)
+        # No member asked: no record, which would only repeat the live forecast.
+        self.assertEqual(self.shadow_records(), [])
 
-    def test_shadow_gives_way_when_the_run_is_late(self):
-        bot = self.bot("shadow")
-        bot._p2_late = lambda: True
-        self.run_one("shadow", script := Script(), bot=bot)
+    def test_shadow_gives_way_when_its_window_has_closed(self):
+        bot, _, _, _, line = self.run_shadow(
+            script := Script(),
+            start_by=FIXED_NOW - timedelta(minutes=1),
+            stop_at=FIXED_NOW + timedelta(minutes=4),
+        )
         self.assertEqual([k for k, _ in script.calls], ["live"])
-        self.assertEqual(self.sealed_records()[-1]["p2"]["members"][0]["reason"], "late")
+        self.assertEqual(
+            line,
+            "P2 shadow: no pass in this run (1 question(s) handed over): its window closed at 08:59 UTC, 8 minutes "
+            "before the next scheduled forecast run.",
+        )
+        self.assertEqual(self.shadow_records(), [])
 
     def test_shadow_failures_are_notes_not_alerts(self):
-        bot, _, [forecast], _ = self.run_one("shadow", Script(first=RuntimeError("SYNTHETIC failure")))
+        bot, _, [forecast], _, _ = self.run_shadow(Script(first=RuntimeError("SYNTHETIC failure")))
         self.assertEqual(self.p2_alerts(bot), [])
-        note = self.sealed_records()[-1]["p2"]
+        self.assertEqual(bot.alerts.alerts, [])
+        note = self.shadow_records()[-1]["p2"]
         self.assertEqual(note["members"][0]["reason"], "call")
         self.assertFalse(note["used"])
-        bot2, _, _, _ = self.run_one("shadow", Script(first=EQUAL, again=EQUAL))
+        # A failed shadow call stands P2 down for the pass and never reaches the live meter.
+        self.assertEqual(bot._p2_stood_down, "RuntimeError")
+        self.assertEqual(bot.meter.rested, {})
+        self.assertFalse(bot.meter.is_rested(bot._p2_llms["forecaster_default"].model))
+        bot2, _, _, _, _ = self.run_shadow(Script(first=EQUAL, again=EQUAL))
         self.assertEqual(self.p2_alerts(bot2), [])
-        self.assertEqual(self.sealed_records()[-1]["p2"]["members"][0]["reason"], "invalid")
+        self.assertEqual(self.shadow_records()[-1]["p2"]["members"][0]["reason"], "invalid")

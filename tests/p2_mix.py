@@ -87,6 +87,16 @@ RUN_LIMIT_SECONDS = 3600
 
 P2_ENV = "GLASS_EARTH_P2_NUMERIC"
 P2_FLOOR_ENV = "GLASS_EARTH_P2_EVEN_FLOOR"
+P2_ALLOWANCE_ENV = "GLASS_EARTH_P2_SHADOW_ALLOWANCE_USD"
+# At shadow, P2's pass runs after the batch (main.GlassEarthBot.p2_shadow_pass),
+# in a window far past the mix's run, so that the window never cuts it here
+# (tests/test_p2_shadow_pass.py tries the window itself).
+PASS_START_BY = LAUNCH + timedelta(hours=12)
+PASS_STOP_AT = LAUNCH + timedelta(hours=13)
+# P2's shadow records and the event of its spend lines.
+SHADOW_LEDGER = "forecasts/p2_shadow.jsonl"
+SHADOW_BOXES = "forecasts/p2_shadow_boxes.jsonl"
+SHADOW_EVENT = "p2_shadow_call"
 # Kept for a run: support.py sets it so that no test reads a real .env.
 _KEEP_ENV = frozenset({"GLASS_EARTH_SKIP_DOTENV"})
 
@@ -293,6 +303,13 @@ class MixResult:
     # message, which can hold model output), and any question posted twice.
     exceptions: list[str] = field(default_factory=list)
     posted_twice: list[int] = field(default_factory=list)
+    # At shadow: P2's pass after the batch. Its records (forecasts/p2_shadow.jsonl,
+    # opened), its spend lines, its calls and its line for the run log. calls,
+    # kinds aside, and spend above hold the batch's own (the live path's).
+    shadow_records: dict[int, dict] = field(default_factory=dict)
+    shadow_spend: list[dict] = field(default_factory=list)
+    shadow_calls: dict[int, list[tuple[str, str]]] = field(default_factory=dict)
+    pass_line: str | None = None
 
 
 def _plain(value: Any) -> Any:
@@ -328,13 +345,16 @@ def run_mix(
     at_once: int = 1,
     cap: str = CAP,
     costs: dict[str, str] | None = None,
+    allowance: str | None = None,
 ) -> MixResult:
     """
     Runs the 60 questions once, as the launch would (tests/test_minibench_launch.py,
-    bot()), and returns what was posted and spent. switch and floor set
-    GLASS_EARTH_P2_NUMERIC and GLASS_EARTH_P2_EVEN_FLOOR for this test; None
-    leaves them unset. cap is the daily cap (the launch cap unless given), and
-    costs what each model's calls report (TYPICAL_COSTS), for this run only.
+    bot()), and returns what was posted and spent. switch, floor and allowance
+    set GLASS_EARTH_P2_NUMERIC, GLASS_EARTH_P2_EVEN_FLOOR and
+    GLASS_EARTH_P2_SHADOW_ALLOWANCE_USD for this test; None leaves them unset.
+    cap is the daily cap (the launch cap unless given), and costs what each
+    model's calls report (TYPICAL_COSTS), for this run only. At shadow, P2's
+    pass runs after the batch, on the same virtual clock, as main.run runs it.
     Each run starts in a new folder, so a test can run the mix more than once.
     """
     import main
@@ -345,6 +365,7 @@ def run_mix(
         _set_or_unset(case, name, None)
     _set_or_unset(case, P2_ENV, switch)
     _set_or_unset(case, P2_FLOOR_ENV, floor)
+    _set_or_unset(case, P2_ALLOWANCE_ENV, allowance)
     case.set_env(
         GLASS_EARTH_PARALLEL_QUESTIONS=str(at_once),
         GLASS_EARTH_MINIBENCH_FULL_VALUE="true",
@@ -400,19 +421,27 @@ def run_mix(
         case.models.forecast_answer = answers
         case.models.parse_answer = _date_parse_answer(real_parse)
         requests.post = capturing_post
+        batch_end: list[int] = []
+        pass_lines: list[str] = []
+
+        async def batch_then_pass():
+            reports = await bot.forecast_questions(questions, return_exceptions=True)
+            batch_end.append(len(case.models.calls))
+            if bot.p2_numeric == "shadow":
+                pass_lines.append(await bot.p2_shadow_pass(start_by=PASS_START_BY, stop_at=PASS_STOP_AT))
+            return reports
+
         with (
             mock.patch.object(main, "_utc_now", now),
             mock.patch.object(library_forecast_bot, "time", types.SimpleNamespace(time=loop.time)),
             contextlib.redirect_stdout(io.StringIO()),
         ):
-            reports = run_virtual(
-                asyncio.wait_for(
-                    bot.forecast_questions(questions, return_exceptions=True), RUN_LIMIT_SECONDS
-                ),
-                loop,
-            )
+            reports = run_virtual(asyncio.wait_for(batch_then_pass(), RUN_LIMIT_SECONDS), loop)
         records = case.sealed_records()
-        spend = case.read_jsonl("forecasts/spend.jsonl")
+        shadow_records = case.sealed_records(SHADOW_LEDGER, SHADOW_BOXES)
+        every_line = case.read_jsonl("forecasts/spend.jsonl")
+        spend = [line for line in every_line if line.get("event") != SHADOW_EVENT]
+        shadow_spend = [line for line in every_line if line.get("event") == SHADOW_EVENT]
     finally:
         requests.post = real_post
         case.models.cost_by_model = real_costs
@@ -450,12 +479,17 @@ def run_mix(
             question_id = waiting[0] if waiting else 0
         comments[question_id] = body["text"]
 
-    calls: dict[int, list[tuple[str, str]]] = {}
-    for record in case.models.calls[first_call:]:
-        key = record["question_id"] if record["question_id"] is not None else 0
-        calls.setdefault(key, []).append(
-            (record["model"], hashlib.sha256(record["prompt"].encode("utf-8")).hexdigest())
-        )
+    def by_question(made: list[dict]) -> dict[int, list[tuple[str, str]]]:
+        out: dict[int, list[tuple[str, str]]] = {}
+        for record in made:
+            key = record["question_id"] if record["question_id"] is not None else 0
+            out.setdefault(key, []).append(
+                (record["model"], hashlib.sha256(record["prompt"].encode("utf-8")).hexdigest())
+            )
+        return out
+
+    calls = by_question(case.models.calls[first_call : batch_end[0]])
+    shadow_calls = by_question(case.models.calls[batch_end[0] :])
     kinds: dict[int, list[str]] = {}
     for question_id, kind in answers.calls:
         kinds.setdefault(question_id, []).append(kind)
@@ -470,6 +504,10 @@ def run_mix(
         reservation={q: r for q, (_, r) in held.items()},
         exceptions=[type(r).__name__ for r in reports if isinstance(r, BaseException)],
         posted_twice=posted_twice,
+        shadow_records={record["question_id"]: record for record in shadow_records},
+        shadow_spend=shadow_spend,
+        shadow_calls=shadow_calls,
+        pass_line=pass_lines[0] if pass_lines else None,
     )
 
 

@@ -1665,6 +1665,39 @@ def shadow_day_text(spent: Decimal, allowance: Decimal | None = None) -> str:
     )
 
 
+def live_forecast_run_spent_between(paths: Iterable[Path], start: datetime, end: datetime) -> bool:
+    """
+    Whether a live forecast run (run mode "tournament", not a dry run) wrote a
+    spend line from start up to just before end (its recorded_at_utc), P2's
+    shadow lines (SHADOW_CALL_EVENT) left out: they are not live work. main.py
+    skips P2's shadow pass after a run that spent just before this one began.
+    A line that cannot be read is skipped; a file that cannot be read counts
+    as such a line, so the pass is skipped.
+    """
+    for path in paths:
+        try:
+            if not path.exists():
+                continue
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return True
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+                if record.get("event") == SHADOW_CALL_EVENT or record.get("run_mode") != "tournament":
+                    continue
+                if record.get("dry_run") is not False:
+                    continue
+                at = datetime.strptime(record["recorded_at_utc"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+            except (json.JSONDecodeError, KeyError, ValueError, TypeError, AttributeError):
+                continue
+            if start <= at < end:
+                return True
+    return False
+
+
 def github_run_url() -> str | None:
     """The page of the GitHub Actions run, when running there."""
     server = os.getenv("GITHUB_SERVER_URL")

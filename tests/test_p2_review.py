@@ -509,8 +509,10 @@ class R4_7_AFailedReaskThatStandsP2DownIsSaid(P2Case):
         self.assertEqual(self.sealed_records()[-1]["p2"]["members"][0]["reason"], "stood_down")
 
     def test_in_shadow_it_is_a_note_only(self):
-        bot = self.bot("shadow")
-        self.run_one("shadow", Script(first=WIDE, again=RuntimeError("SYNTHETIC failure")), bot=bot)
+        # The shadow asks in its pass after the run's last live forecast (changed on purpose with its own allowance).
+        bot, _, _, _, _ = self.run_shadow(Script(first=WIDE, again=RuntimeError("SYNTHETIC failure")))
+        self.assertEqual(bot._p2_stood_down, "RuntimeError")
+        self.assertEqual(self.shadow_records()[-1]["p2"]["members"][0]["result"], "used")
         self.assertEqual(self.p2_alerts(bot), [])
 
 
@@ -596,8 +598,9 @@ class R5_1_APartlyUsedShadowNoteIsScoredByItsCdf(P2Case):
 
     def scored_row(self, script, ensemble):
         f1 = _f1_replay()
-        self.run_one("shadow", script, ensemble=ensemble)
-        record = self.sealed_records()[-1]
+        # The note is in the shadow's own record (changed on purpose with its own allowance), a full record.
+        self.run_shadow(script, ensemble=ensemble)
+        record = self.shadow_records()[-1]
         resolution = f1.read_resolutions([(1, made_up_resolution(record, "50"))]).resolved[record["question_id"]]
         case = f1.make_case(resolution, record)
         return f1, record, case, f1._shadow_row("R2", [case], "numeric", f1.RULES["R2"], seed=f1.SEED, draws=40)

@@ -45,6 +45,11 @@ logger = logging.getLogger(__name__)
 LEDGER_PATH = Path(LEDGER_FILE)
 SEALED_BOXES_PATH = Path(BOXES_FILE)
 DRY_RUN_LEDGER_PATH = Path("forecasts/dry_run/ledger.jsonl")
+# P2's shadow (main.py, GLASS_EARTH_P2_NUMERIC=shadow): each question's record with P2's note, apart from the
+# ledger. A live run seals it as the ledger is sealed, box first; a dry run writes it unsealed, where git ignores it.
+SHADOW_LEDGER_PATH = Path("forecasts/p2_shadow.jsonl")
+SHADOW_BOXES_PATH = Path("forecasts/p2_shadow_boxes.jsonl")
+DRY_RUN_SHADOW_PATH = Path("forecasts/dry_run/p2_shadow.jsonl")
 # Version 3 adds scheduled_close_time_utc. From version 3 the public ledger
 # holds sealed lines and their reveals, never full lines.
 LEDGER_VERSION = 3

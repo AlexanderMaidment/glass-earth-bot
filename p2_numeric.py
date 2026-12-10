@@ -5,8 +5,9 @@ by the bot itself (numeric.parse_numeric_answer, no parsing model), asked once m
 and submitted as a CDF with P2's floors (numeric.to_submission_p2) instead of the six-percentile path's.
 
 The switch is GLASS_EARTH_P2_NUMERIC: unset, blank or false is off, and nothing here runs; true is on; shadow asks
-P2 beside the six-percentile path and records what it would have sent, never posting it. Any failure on the way
-ends in the six-percentile path's forecast (main.py). This module never imports main.py.
+P2 after the run's last live forecast, paid from an allowance of its own (GLASS_EARTH_P2_SHADOW_ALLOWANCE_USD), and
+records what it would have sent apart, never posting it. Any failure on the way ends in the six-percentile path's
+forecast (main.py). This module never imports main.py.
 
 What the ledger gets (question_note) is numbers and fixed words only: never the question's text, its unit or the
 model's text. A problem message holds the model's own numbers and goes into the re-ask only.
@@ -24,7 +25,7 @@ from forecasting_tools import DateQuestion, DiscreteQuestion, MetaculusQuestion,
 
 import numeric
 from guardrails import P2NumericDistribution, grid_locations
-from spend import SHADOW_ALLOWANCE_ENV, SpendCapReached, amount_setting
+from spend import SHADOW_ALLOWANCE_ENV, SpendCapReached, amount_setting, money_display
 
 P2_ENV = "GLASS_EARTH_P2_NUMERIC"
 P2_FLOOR_ENV = "GLASS_EARTH_P2_EVEN_FLOOR"
@@ -34,9 +35,11 @@ MODES = ("off", "on", "shadow")
 # GLASS_EARTH_P2_EVEN_FLOOR: the even share, in percent, and the floor each gives.
 EVEN_FLOORS = {"1": 0.01, "2": 0.02, "5": 0.05}
 NOTE_VERSION = 1
-# A member's result and, when it is not used, why (the ledger note's fixed words).
+# A member's result and, when it is not used, why (the ledger note's fixed words). "room" was the daily cap's room
+# for the shadow before it had an allowance of its own: old notes keep it, and nothing writes it now. "allowance":
+# the shadow's allowance could not hold the member's calls.
 RESULTS = ("used", "fell_back", "skipped")
-REASONS = ("invalid", "units", "floors", "check", "call", "empty", "cap", "late", "room", "stood_down")
+REASONS = ("invalid", "units", "floors", "check", "call", "empty", "cap", "late", "room", "stood_down", "allowance")
 
 
 class P2SettingError(ValueError):
@@ -104,8 +107,8 @@ def _percent(fraction: float) -> str:
     return f"{round(fraction * 100, 2):g}%"
 
 
-def p2_text(mode: str, even_floor: float | None = None) -> str:
-    """The startup line for the switch."""
+def p2_text(mode: str, even_floor: float | None = None, allowance: Decimal | None = None) -> str:
+    """The startup line for the switch; at shadow, with the shadow's allowance and so the most a UTC day can spend."""
     if mode == "off":
         return f"P2 numeric: off ({P2_ENV}). Numeric and discrete questions use the six-percentile path, as before."
     share = numeric.even_share(numeric.EVEN_FLOOR_DEFAULT if even_floor is None else even_floor)
@@ -115,7 +118,20 @@ def p2_text(mode: str, even_floor: float | None = None) -> str:
             f"an outcome, with {_percent(share)} spread evenly ({P2_FLOOR_ENV}); any failure uses the six-percentile path."
         )
     if mode == "shadow":
-        return f"P2 numeric: shadow ({P2_ENV}): P2 is asked beside the six-percentile path and recorded, never posted."
+        text = (
+            f"P2 numeric: shadow ({P2_ENV}): P2 is asked after the run's last live forecast and recorded apart, "
+            "never posted."
+        )
+        if allowance is None or allowance <= 0:
+            return text + (
+                f" Its allowance ({P2_SHADOW_ALLOWANCE_ENV}) is unset or 0, so P2 asks nothing and a UTC day spends "
+                "no more than the daily cap allows."
+            )
+        amount = f"US${money_display(allowance)}"
+        return text + (
+            f" It is paid from its own allowance of {amount} a UTC day ({P2_SHADOW_ALLOWANCE_ENV}), never from the "
+            f"daily cap, so a UTC day may spend up to what the daily cap allows plus {amount}."
+        )
     raise P2SettingError(f"Unknown P2 mode {mode!r}")
 
 

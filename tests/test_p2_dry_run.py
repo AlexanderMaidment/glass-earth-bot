@@ -6,7 +6,8 @@ record, prompt, worst case, reservation and spend line equals the golden
 recorded from today's path (golden_off.json), byte for byte. Switch on, at
 each even floor, and in shadow: every question posts, P2's payloads meet the
 site's limits, the other types and the fallbacks post as the golden, and the
-shadow posts exactly the golden's forecasts. Fake models, a
+shadow, asked after the run's last live forecast on its own allowance, leaves
+the run as the golden. Fake models, a
 fake Metaculus and a virtual clock: nothing waits on the real clock, depends
 on the time of day, spends or leaves this computer.
 """
@@ -187,8 +188,12 @@ BINDING_CAPS = ("5.00", "7.00", "8.00")
 # question's start or route when it kept each waiting question's reservation only (fix round 3, R1-1, measured
 # at 159b92c).
 DEAR_CASES = (("0.30", "20.00"), ("0.30", "21.50"), ("0.30", "23.00"), ("0.40", "23.00"))
-# A record's fields that count the shadow's calls too, as they should.
+# A record's cost fields.
 COST_FIELDS = {"cost_usd", "cost_usd_cap_basis", "cost_by_model_usd", "model_calls"}
+# P2's shadow allowance, in US dollars a UTC day (SYNTHETIC): ample for the mix at the fakes' own costs, and the
+# planned one (US$3.00) where the costs are TYPICAL_COSTS.
+SHADOW_ALLOWANCE = "50.00"
+TYPICAL_ALLOWANCE = "3.00"
 # What a P2 note may hold besides numbers (p2_numeric.question_note and member_note).
 NOTE_KEYS = {
     "version", "mode", "even_floor", "answer", "used", "cdf", "members",
@@ -252,7 +257,8 @@ class SwitchOn(OfflineTestCase):
     def mix(self, switch, floor=None, at_once=1):
         key = (switch, floor, at_once)
         if key not in _RUNS:
-            _RUNS[key] = run_mix(self, switch=switch, floor=floor, at_once=at_once)
+            allowance = SHADOW_ALLOWANCE if switch == "shadow" else None
+            _RUNS[key] = run_mix(self, switch=switch, floor=floor, at_once=at_once, allowance=allowance)
         return _RUNS[key]
 
     def golden_comment(self, qid):
@@ -358,31 +364,32 @@ class SwitchOn(OfflineTestCase):
                         self.assertNotIn("p2", record)
 
     def test_shadow_posts_exactly_the_switch_off_forecasts(self):
+        # Changed on purpose with the shadow's own allowance: asked after the run's last live forecast, the shadow
+        # leaves everything of the run as the golden, the comments' costs, the records and the spend lines included.
         result = self.mix("shadow")
         self.assertEqual(result.exceptions, [])
         self.assertEqual(result.posted_twice, [])
-        view = golden_view(result)
-        self.assertEqual(golden_differences(view, self.golden, fields={"forecast"}), [])
+        self.assertEqual(golden_differences(golden_view(result), self.golden), [])
         for qid in sorted(self.questions):
-            with self.subTest(question=qid):
-                self.assertEqual(without_cost(result.comments[qid]), without_cost(self.golden_comment(qid)))
-                want = {k: v for k, v in self.golden["questions"][str(qid)]["record"].items() if k not in COST_FIELDS}
-                got = {k: v for k, v in view["questions"][str(qid)]["record"].items() if k not in COST_FIELDS | {"p2"}}
-                self.assertEqual(canonical(got), canonical(want))
-        # The shadow asked P2 on every numeric and discrete question, and on nothing else.
+            self.assertNotIn("p2", result.records[qid])
+        # The shadow asked P2 on every numeric and discrete question, and on nothing else, and recorded each apart.
         self.assertEqual({qid for qid, kinds in result.kinds.items() if "p2_first" in kinds}, self.p2_ids)
+        self.assertEqual(set(result.shadow_records), self.p2_ids)
+        self.assertEqual({line["event"] for line in result.shadow_spend}, {"p2_shadow_call"})
 
     def test_shadow_gives_way_to_every_live_question_when_the_cap_binds(self):
         # With the typical costs the switch-off run's own cap binds or nearly binds at these caps. The shadow must post
         # the same questions, on the same routes and with the same payloads, as the switch off at the same cap: it
-        # never takes a later question's start (P2 design, section 8).
+        # never takes a later question's start (P2 design, section 8). On its own allowance, after the run's last
+        # live forecast, it leaves the run's live spend lines as they are too.
         for cap in BINDING_CAPS:
             with self.subTest(cap=cap):
                 off = run_mix(self, switch=None, cap=cap, costs=TYPICAL_COSTS)
-                shadow = run_mix(self, switch="shadow", cap=cap, costs=TYPICAL_COSTS)
+                shadow = run_mix(self, switch="shadow", cap=cap, costs=TYPICAL_COSTS, allowance=TYPICAL_ALLOWANCE)
                 for result in (off, shadow):
                     self.assertEqual((result.exceptions, result.posted_twice), ([], []))
                 self.assertEqual(sorted(shadow.forecasts), sorted(off.forecasts))
+                self.assertEqual(canonical(shadow.spend), canonical(off.spend))
                 routes = {
                     name: {qid: (record or {}).get("route") for qid, record in result.records.items()}
                     for name, result in (("off", off), ("shadow", shadow))
@@ -392,21 +399,22 @@ class SwitchOn(OfflineTestCase):
                     self.assertEqual(canonical(shadow.forecasts[qid]), canonical(off.forecasts[qid]), qid)
 
     def test_shadow_gives_way_when_live_questions_cost_more_than_their_reservation(self):
-        # A question may cost more than its reservation, up to its calculated worst case. The shadow keeps each
-        # waiting question's worst case, so it still posts the same questions, on the same routes and with the same
-        # payloads, as the switch off at the same cap (P2 design, section 8), and it still asks where there is room.
+        # A question may cost more than its reservation, up to its calculated worst case. The shadow, on its own
+        # allowance after the run's last live forecast, still posts the same questions, on the same routes and with
+        # the same payloads, as the switch off at the same cap (P2 design, section 8), and it still asks.
         asked = 0
         for price, cap in DEAR_CASES:
             with self.subTest(opus=price, cap=cap):
                 costs = dict(TYPICAL_COSTS, **{"openrouter/anthropic/claude-opus-5.5": price})
                 off = run_mix(self, switch=None, cap=cap, costs=costs)
-                shadow = run_mix(self, switch="shadow", cap=cap, costs=costs)
+                shadow = run_mix(self, switch="shadow", cap=cap, costs=costs, allowance=TYPICAL_ALLOWANCE)
                 asked += sum(
                     1
-                    for record in shadow.records.values()
-                    for member in ((record or {}).get("p2") or {}).get("members", [])
+                    for record in shadow.shadow_records.values()
+                    for member in record["p2"]["members"]
                     if member["result"] != "skipped"
                 )
+                self.assertEqual(canonical(shadow.spend), canonical(off.spend))
                 for result in (off, shadow):
                     self.assertEqual((result.exceptions, result.posted_twice), ([], []))
                 # The case holds: with the switch off, a question booked more than its reservation.
@@ -432,7 +440,8 @@ class SwitchOn(OfflineTestCase):
         for qid in sorted(self.p2_ids):
             with self.subTest(question=qid):
                 q = self.questions[qid]
-                note = result.records[qid]["p2"]
+                # The note is in the shadow's own record (changed on purpose with its own allowance).
+                note = result.shadow_records[qid]["p2"]
                 self.assertEqual((note["version"], note["mode"], note["used"]), (1, "shadow", qid not in FALLBACKS))
                 self.assertEqual(note_problems(note), [])
                 cdf = note["cdf"]

@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import copy
 import logging
 import math
 import os
@@ -8,7 +9,7 @@ import statistics
 import sys
 from collections import Counter
 from dataclasses import dataclass, field
-from contextvars import ContextVar
+from contextvars import Context, ContextVar, copy_context
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Awaitable, Callable, Literal, Sequence
@@ -87,8 +88,11 @@ from comments import (
 from comments import describe as describe_read_back
 from ledger import (
     DRY_RUN_LEDGER_PATH,
+    DRY_RUN_SHADOW_PATH,
     LEDGER_PATH,
     SEALED_BOXES_PATH,
+    SHADOW_BOXES_PATH,
+    SHADOW_LEDGER_PATH,
     ForecastLedger,
     LedgerClient,
     forecast_as_json,
@@ -134,6 +138,7 @@ from run_budget import (
     PARALLEL_ENV,
     RunBudget,
     max_failed_runs_from_env,
+    next_forecast_start,
     parallel_questions_from_env,
     run_budget_minutes_from_env,
 )
@@ -181,18 +186,23 @@ from spend import (
     QUESTION_RESERVATION_ENV,
     REST_MINUTES,
     RESTED_FOR_THE_DAY,
+    SHADOW_ALLOWANCE_ENV,
     SHADOW_CALL_EVENT,
     ZERO,
     ModelRested,
     QuestionTag,
+    ShadowAllowance,
+    ShadowAllowanceReached,
     SpendCapReached,
     SpendMeter,
     current_question,
     daily_cap_setting_from_env,
     estimate_tokens,
+    live_forecast_run_spent_between,
     money_display,
     money_text,
     question_reservation_from_env,
+    shadow_day_text,
     side_allowance_from_env,
     spend_log_paths,
     utc_day,
@@ -694,6 +704,48 @@ class _Batch:
             await self.changed.wait_for(lambda: self.ended != seen)
 
 
+# P2's shadow pass (GlassEarthBot.p2_shadow_pass), in minutes before the next
+# scheduled forecast run, which waits for this one: no shadow call starts later
+# than P2_SHADOW_LAST_START_MINUTES before it (5 for one call's time limit, 3
+# for the last writes, the exit and the commit), and the pass is stopped
+# P2_SHADOW_STOP_MINUTES before it. No pass when another live forecast run has
+# a spend line under P2_SHADOW_GAP_MINUTES before this run began: this run
+# then began late, behind it, and the next one may already be waiting. Rules.
+P2_SHADOW_LAST_START_MINUTES = 8
+P2_SHADOW_STOP_MINUTES = 3
+P2_SHADOW_GAP_MINUTES = 10
+
+
+def p2_shadow_window(began: datetime) -> tuple[datetime, datetime]:
+    """
+    P2's shadow pass for a run that began at this moment: (no shadow call
+    starts after, the pass is stopped at), counted back from the next
+    scheduled forecast run (run_budget.next_forecast_start).
+    """
+    start = next_forecast_start(began)
+    return (
+        start - timedelta(minutes=P2_SHADOW_LAST_START_MINUTES),
+        start - timedelta(minutes=P2_SHADOW_STOP_MINUTES),
+    )
+
+
+@dataclass
+class _ShadowItem:
+    """
+    One question handed over to P2's shadow pass (GlassEarthBot._p2_hand_off):
+    its research, today's members' forecasts and the context it ran in (its
+    route, the cheaper path or not, its spend tag), then its live record's
+    context and payload once the live forecast is recorded (_p2_capture).
+    """
+
+    question: MetaculusQuestion
+    research: str
+    live: list
+    context: Context
+    record_context: dict | None = None
+    payload: dict | None = None
+
+
 def _utc_now() -> datetime:
     """The bot's clock unless one is given (a test replaces this)."""
     return datetime.now(timezone.utc)
@@ -887,13 +939,19 @@ class GlassEarthBot(ForecastBot):
         self.p2_shadow_allowance: Decimal | None = p2_shadow_allowance
         # Each question's P2 members' notes, by member, for its ledger record.
         self._p2_notes: dict[int, dict[int, dict[str, Any]]] = {}
-        # Shadow: each question's would-be CDF and whether every member was used.
-        self._p2_shadow: dict[int, tuple[list[float] | None, bool]] = {}
         # The type of the call failure that stood P2 down for the run, if any.
         self._p2_stood_down: str | None = None
-        self._p2_shadow_counts = {"asked": 0, "used": 0, "fell_back": 0, "skipped": 0}
-        # Shadow, during a batch: the questions of the run not yet started, whose room the shadow keeps.
-        self._p2_waiting: list[MetaculusQuestion] | None = None
+        # Shadow: the questions handed over for the pass after the run's last
+        # live forecast (p2_shadow_pass), by question id, in the order of their
+        # live forecasts; what the pass did; and, during the pass, the moment
+        # after which no call starts.
+        self._p2_items: dict[int, _ShadowItem] = {}
+        self._p2_shadow_counts: Counter = Counter()
+        self._p2_shadow_skips: Counter = Counter()
+        self._p2_start_by: datetime | None = None
+        # During the pass: set, and replaced, whenever a member ends, so that a
+        # member waiting for the calls in flight to end looks again.
+        self._p2_member_ended: asyncio.Event | None = None
         self.pending_comments = PendingComments()
         self._waiting_comments_tried = False
         # (post id, comment text, why it is being tried again)
@@ -1079,18 +1137,42 @@ class GlassEarthBot(ForecastBot):
         # P2's own models: the route's forecaster models with one try each (the
         # six-percentile path is the retry), kept out of the llms dict so the
         # comment's LLMs line never shows them. None are made while P2 is off.
+        # On, they book on the daily cap. At shadow they book on the shadow's
+        # own allowance (spend.ShadowAllowance), never on the daily cap, with
+        # no empty-answer watch and no connection retry: a book that cannot be
+        # made turns the shadow off for the run (p2_shadow_off_why), and the
+        # live path is as with the switch off.
         self._p2_llms: dict[str, MeteredLlm] = {}
-        if self.p2_numeric != "off":
+        self.p2_book: ShadowAllowance | None = None
+        self.p2_shadow_off_why: str | None = None
+        self.shadow_ledger_path = SHADOW_LEDGER_PATH
+        self.shadow_boxes_path = SHADOW_BOXES_PATH
+        self.dry_run_shadow_path = DRY_RUN_SHADOW_PATH
+        if self.p2_numeric == "shadow":
+            try:
+                assert self.p2_shadow_allowance is not None
+                self.p2_book = ShadowAllowance(
+                    allowance=self.p2_shadow_allowance,
+                    log_path=spend_meter.log_path,
+                    read_paths=spend_meter.read_paths,
+                    run_mode=spend_meter.run_mode,
+                    dry_run=spend_meter.dry_run,
+                    clock=spend_meter.clock,
+                )
+            except Exception as error:
+                self.p2_shadow_off_why = error_kind(error)
+                logger.warning(f"P2 shadow: off for this run, its allowance's book was not made ({self.p2_shadow_off_why})")
+        if self.p2_numeric == "on" or self.p2_book is not None:
             for name in ("forecaster_default", "forecaster_high_value"):
                 self._p2_llms[name] = MeteredLlm(
                     self.get_llm(name, "llm").model,
                     purpose="p2_forecaster",
-                    meter=spend_meter,
+                    meter=self.p2_book if self.p2_book is not None else spend_meter,
                     max_tokens=FORECASTER_MAX_TOKENS,
                     timeout=300,
                     allowed_tries=1,
-                    watch=self.answer_watch,
-                    retry_waits=retry_waits,
+                    watch=None if self.p2_book is not None else self.answer_watch,
+                    retry_waits=() if self.p2_book is not None else retry_waits,
                 )
         self.skipped_not_due: list[str] = []
         if isinstance(self.metaculus_client, LedgerClient):
@@ -1246,7 +1328,9 @@ class GlassEarthBot(ForecastBot):
                         "Error while running research and predictions",
                     )
         if self.p2_numeric == "shadow":
-            await self._p2_shadow_run(question, research_to_use, valid_predictions)
+            # Handed over, never asked here: P2 is asked after the run's last
+            # live forecast (p2_shadow_pass), so nothing of it can hold up a post.
+            self._p2_hand_off(question, research_to_use, valid_predictions)
         return ResearchWithPredictions(
             research_report=research,
             summary_report=summary_report,
@@ -1418,9 +1502,13 @@ class GlassEarthBot(ForecastBot):
     ) -> ReasonedPrediction[PredictionTypes] | None:
         """
         One member's P2 forecast, labelled as today's ladder labels it, or None
-        when P2 does not forecast this member: today's ladder then does. It
-        never raises but for a cancellation. A call that fails for a reason
-        other than the cap or an empty answer stands P2 down for the run.
+        when P2 does not forecast this member: today's ladder then does (on),
+        or its note says why (shadow). It never raises but for a cancellation.
+        A call that fails for a reason other than the cap, the shadow's
+        allowance or an empty answer stands P2 down for the run. In the shadow
+        (p2_shadow_pass) a member is asked only as _p2_shadow_gate allows, and
+        a call the allowance refuses is said as "allowance": skipped when it
+        was the first ask, so nothing was called, else fell back.
         """
         bounds = self._p2_question_bounds(question)
         if bounds is None:
@@ -1428,30 +1516,46 @@ class GlassEarthBot(ForecastBot):
         if self._p2_stood_down is not None:
             self._p2_keep_note(question, p2.member_note(member, result="skipped", reason="stood_down"))
             return None
-        if self._p2_late():
-            self._p2_keep_note(question, p2.member_note(member, result="skipped", reason="late"))
+        why = await self._p2_shadow_gate(question) if shadow else "late" if self._p2_late() else None
+        if why is not None:
+            self._p2_keep_note(question, p2.member_note(member, result="skipped", reason=why))
             return None
 
         def stands_down(error: BaseException) -> bool:
             return not (p2.caused_by_cap(error) or _caused_by(error, EmptyForecast))
 
+        # Shadow: whether the allowance refused a call (a cap's refusal, so it never stands P2 down).
+        refused: list[str] = []
+
+        async def ask(prompt: Any) -> str:
+            try:
+                return await self._p2_ask(prompt)
+            except Exception as error:
+                if _caused_by(error, ShadowAllowanceReached):
+                    refused.append(type(error).__name__)
+                raise
+
         stood_down: str | None = None
         try:
             prompt = self._p2_forecast_prompt(question, research, bounds)
             result = await p2.ask_member(
-                self._p2_ask,
+                ask,
                 prompt,
                 numeric.Grid(bounds),
                 member=member,
                 even_floor=self._p2_even_floor,
                 percent=p2.percent_unit(question.unit_of_measure),
                 unit_text=question.unit_of_measure or None,
-                may_reask=lambda: not self._p2_late(),
+                may_reask=self._p2_window_open if shadow else lambda: not self._p2_late(),
                 stands_down=stands_down,
             )
         except asyncio.CancelledError:
             raise
         except Exception as error:
+            if shadow and _caused_by(error, ShadowAllowanceReached):
+                # The allowance refused the first ask before it was made: nothing was called.
+                self._p2_keep_note(question, p2.member_note(member, result="skipped", reason="allowance"))
+                return None
             reason = "cap" if p2.caused_by_cap(error) else "empty" if _caused_by(error, EmptyForecast) else "call"
             if reason == "call":
                 stood_down = self._p2_stood_down = type(error).__name__
@@ -1461,8 +1565,12 @@ class GlassEarthBot(ForecastBot):
         if result.stand_down is not None:
             stood_down = self._p2_stood_down = result.stand_down
         if not result.used:
-            logger.warning(f"P2 gave no forecast for member {member} of {question.page_url}: {result.note['reason']}")
-            self._p2_fell_back(question, result.note, shadow, stood_down)
+            note = result.note
+            if shadow and refused:
+                # The allowance refused the re-ask: said as such; P2 is not stood down.
+                note = dict(note, reason="allowance")
+            logger.warning(f"P2 gave no forecast for member {member} of {question.page_url}: {note['reason']}")
+            self._p2_fell_back(question, note, shadow, stood_down)
             return None
         try:
             prediction = p2.p2_distribution(
@@ -1487,129 +1595,270 @@ class GlassEarthBot(ForecastBot):
             raise numeric.DistributionError("This question has no range for P2")
         return p2.pooled(predictions, question, numeric.Grid(bounds), self._p2_even_floor)
 
-    def _p2_start_need(self, question: MetaculusQuestion) -> tuple[Decimal, Decimal]:
-        """
-        What a question needs of the cap on its usual route, as choose_route
-        decides it: the most that route may spend on it, and what it needs
-        left beyond that to start (a reservation after Fable, the reserve for
-        a question that is not high value, else nothing). The most is its
-        calculated worst case with the route's model (Fable's for a
-        high-value question routed to Fable, else Opus's), never less than
-        its reservation: a question that starts on its reservation may go on
-        to its worst case (SpendMeter.question_running), and the shadow must
-        not spend what such a question may yet need.
-        """
-        reservation = self._question_reservation(question)
-        high = is_high_value(prize_value_usd(question.tournament_slugs, question.question_weight))
-        lifted = lifted_to_full_value(question.tournament_slugs, question.question_weight)
-        if high and self.high_value_model and not lifted:
-            return self._worst_case_question_cost(question, HIGH_VALUE_FORECASTER), reservation
-        most = max(reservation, self._worst_case_question_cost(question, DEFAULT_FORECASTER))
-        return most, ZERO if high else self.meter.reserve
+    # ------------------------------------------------------------ P2's shadow (GLASS_EARTH_P2_NUMERIC=shadow)
 
-    def _p2_shadow_has_room(self, question: MetaculusQuestion) -> bool:
-        """
-        The shadow runs only while the cap keeps, beyond its own worst case (a
-        first ask and a re-ask a member), room for every question of the run
-        not yet started to run on its usual route up to its calculated worst
-        case, and for one more like this one after them: those worst cases
-        (_p2_start_need), added up, and the most any one of them needs left
-        beyond that to start. So within a run the shadow gives way before a
-        live question would, even one that costs more than its reservation,
-        as long as no question costs more than its calculated worst case (a
-        second try or the fallback forecaster can: they run in whatever room
-        the cap has left). What the shadow spends counts against the rest of
-        the UTC day, so a later run of the day whose cap binds can still find
-        less room than with the switch off. Outside a batch, only the one more
-        is kept.
-        """
-        question_tokens = estimate_tokens(
-            self._get_research_prompt(question, self.get_llm("researcher"))
-            + (question.background_info or "")
-        )
-        call = self._p2_reask_cost(self._forecaster_llm().model, question_tokens)
-        waiting = [other for other in self._p2_waiting or [] if other is not question]
-        needs = [self._p2_start_need(other) for other in [*waiting, question]]
-        needed = (
-            self.meter.committed
-            + self.ensemble_size * 2 * call
-            + sum((most for most, _ in needs), ZERO)
-            + max(beyond for _, beyond in needs)
-        )
-        return needed <= self.meter.cap
-
-    def _p2_started(self, question: MetaculusQuestion) -> None:
-        """Shadow: the question has started, or will not start in this run (_forecast_one)."""
-        if self._p2_waiting is not None:
-            self._p2_waiting = [other for other in self._p2_waiting if other is not question]
-
-    async def _p2_shadow_run(
+    def _p2_hand_off(
         self, question: MetaculusQuestion, research: str, live: list[ReasonedPrediction[PredictionTypes]]
     ) -> None:
         """
-        Shadow: after today's members, P2 is asked for each member on the same
-        research and its would-be CDF is kept for the ledger note. Nothing here
-        changes what is posted, and nothing here raises but a cancellation.
+        Shadow: keeps what the pass after the run's last live forecast needs of
+        this question (p2_shadow_pass): its research, a copy of today's
+        members' forecasts and the context it runs in. Only a question P2 may
+        forecast, while the shadow's book exists; the latest hand-off of a
+        question wins. No await and no call, and it never raises.
         """
         try:
-            if self._p2_question_bounds(question) is None:
+            if self.p2_book is None or self._p2_question_bounds(question) is None:
                 return
+            question_id = question.id_of_question
+            self._p2_items.pop(question_id, None)
+            self._p2_items[question_id] = _ShadowItem(
+                question=question, research=research, live=list(live), context=copy_context()
+            )
+        except Exception as error:
+            logger.warning(f"P2 shadow: {question.page_url} was not handed over ({type(error).__name__})")
+
+    def _p2_capture(self, question_id: int, context: dict[str, Any], final_forecast: dict[str, Any]) -> None:
+        """
+        Shadow: the live record's context and payload, once the live forecast
+        is recorded, for P2's record apart (_p2_record_shadow). A question
+        whose live forecast is not recorded is not asked. Never raises.
+        """
+        try:
+            item = self._p2_items.get(question_id)
+            if item is not None:
+                item.record_context = copy.deepcopy(dict(context))
+                item.payload = copy.deepcopy(dict(final_forecast))
+        except Exception as error:
+            logger.warning(f"P2 shadow: the live record of question {question_id} was not kept ({type(error).__name__})")
+
+    def _p2_window_open(self) -> bool:
+        """Shadow, during the pass: whether a call may still start (p2_shadow_pass's start_by)."""
+        return self._p2_start_by is not None and self.clock() <= self._p2_start_by
+
+    async def _p2_shadow_gate(self, question: MetaculusQuestion) -> str | None:
+        """
+        Shadow: why a member is not asked, or None. "late": the pass's window
+        has closed. "stood_down": the live meter rests P2's model, which the
+        live path found failing (spend.py, FAILED_CALL_SHARE). "allowance":
+        what is left of today's allowance cannot hold the member's first ask
+        and a re-ask, each at its worst case (_p2_reask_cost), with no other
+        shadow call in flight. While calls of other questions are in flight,
+        each holding its worst case, the member waits for one to end and
+        looks again: most cost far less than their worst case.
+        """
+        question_tokens = estimate_tokens(
+            self._get_research_prompt(question, self.get_llm("researcher")) + (question.background_info or "")
+        )
+        while True:
+            if not self._p2_window_open():
+                return "late"
+            model = self._p2_llm().model
+            if self.meter.is_rested(model):
+                return "stood_down"
+            book = self.p2_book
+            if book is None:
+                return "allowance"
+            if book.can_hold(2 * self._p2_reask_cost(model, question_tokens)):
+                return None
+            ended = self._p2_member_ended
+            if ended is None or book.in_flight <= 0:
+                return "allowance"
+            await ended.wait()
+
+    def _p2_a_member_ended(self) -> None:
+        """Shadow, during the pass: wakes the members waiting for room (_p2_shadow_gate)."""
+        ended = self._p2_member_ended
+        if ended is not None:
+            self._p2_member_ended = asyncio.Event()
+            ended.set()
+
+    async def p2_shadow_pass(self, *, start_by: datetime, stop_at: datetime, skip: str | None = None) -> str:
+        """
+        P2's shadow, after the run's last live forecast, post, comment and spend
+        line: P2 is asked about each question handed over (_p2_hand_off) whose
+        live forecast was recorded (_p2_capture), in the order they were
+        forecast, up to GLASS_EARTH_PARALLEL_QUESTIONS questions at once, each
+        question's members one after another and each in the context its live
+        question ran in. Its calls are paid from the shadow's own allowance
+        (spend.ShadowAllowance), never from the daily cap. No call starts after
+        start_by, and the pass is stopped at stop_at (a call cut off is booked
+        at its worst case), so it never holds up the next scheduled run; skip,
+        when given, says why there is no pass in this run. A question with a
+        member asked gets one record apart (_p2_record_shadow). Returns the
+        pass's line for the run log. Nothing here changes what the run posted
+        or raises an alert, and nothing here raises but a cancellation.
+        """
+        items = [item for item in self._p2_items.values() if item.payload is not None]
+        self._p2_items = {}
+        self._p2_shadow_counts = Counter()
+        self._p2_shadow_skips = Counter()
+        book = self.p2_book
+        if book is None:
+            return "P2 shadow: no pass in this run: its allowance's book was not made."
+        if skip is None and self.clock() > start_by:
+            skip = (
+                f"its window closed at {start_by:%H:%M} UTC, {P2_SHADOW_LAST_START_MINUTES} minutes before the next "
+                "scheduled forecast run"
+            )
+        if skip is not None:
+            return f"P2 shadow: no pass in this run ({len(items)} question(s) handed over): {skip}."
+        booked_before = book.booked_this_run
+        limit = asyncio.Semaphore(self.parallel_questions)
+
+        async def one(item: _ShadowItem) -> None:
+            async with limit:
+                await self._p2_shadow_question(item)
+
+        self._p2_start_by = start_by
+        self._p2_member_ended = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        tasks = [loop.create_task(one(item), context=item.context) for item in items]
+        stopped = False
+        try:
+            async with asyncio.timeout(max(0.0, (stop_at - self.clock()).total_seconds())):
+                ended = await asyncio.gather(*tasks, return_exceptions=True)
+            for result in ended:
+                if isinstance(result, Exception):
+                    # _p2_shadow_question keeps its own failures; one that got past it is said here, by type only.
+                    logger.warning(f"P2 shadow: a question of the pass stopped ({error_kind(result)})")
+        except TimeoutError:
+            stopped = True
+            logger.warning("P2 shadow: the pass reached its hard stop; a call cut off is booked at its worst case")
+        finally:
+            self._p2_start_by = None
+            self._p2_a_member_ended()
+            self._p2_member_ended = None
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        return self._p2_pass_line(len(items), book.booked_this_run - booked_before, stopped)
+
+    async def _p2_shadow_question(self, item: _ShadowItem) -> None:
+        """
+        One question of the shadow pass: its members one after another on the
+        live question's research, then its would-be CDF (every member used:
+        P2's pooled forecast; else the members' mix, today's forecast standing
+        for each member that fell back) and its record apart, when a member
+        was asked. Nothing here raises but a cancellation.
+        """
+        question = item.question
+        question_id = question.id_of_question
+        try:
             members = range(1, self.ensemble_size + 1)
-            why = "late" if self._p2_late() else None if self._p2_shadow_has_room(question) else "room"
-            if why is not None:
-                for member in members:
-                    self._p2_keep_note(question, p2.member_note(member, result="skipped", reason=why))
-                self._p2_shadow_counts["skipped"] += self.ensemble_size
-                return
             made: list[ReasonedPrediction[PredictionTypes] | None] = []
             for member in members:
                 token = _ensemble_member.set(member)
                 try:
-                    made.append(await self._p2_member(member, question, research, shadow=True))
+                    made.append(await self._p2_member(member, question, item.research, shadow=True))
                 finally:
                     _ensemble_member.reset(token)
-            notes = self._p2_notes.get(question.id_of_question, {})
+                    self._p2_a_member_ended()
+            notes = self._p2_notes.get(question_id, {})
             for member in members:
-                result = notes.get(member, {}).get("result")
-                if result == "skipped":
-                    self._p2_shadow_counts["skipped"] += 1
-                else:
+                note = notes.get(member, {})
+                result = note.get("result")
+                if result in ("used", "fell_back"):
                     self._p2_shadow_counts["asked"] += 1
                     self._p2_shadow_counts["used" if result == "used" else "fell_back"] += 1
+                else:
+                    self._p2_shadow_counts["skipped"] += 1
+                    self._p2_shadow_skips[note.get("reason") or "none"] += 1
+            if not any(note.get("result") in ("used", "fell_back") for note in notes.values()):
+                # No member asked: no record, which would only repeat the live forecast.
+                return
             every = all(m is not None for m in made)
             if every:
-                would_be = self._p2_pool(question, [m.prediction_value for m in made])
+                would_be = self._p2_pool(question, [m.prediction_value for m in made if m is not None])
             else:
                 mix = [
-                    (made[i] if made[i] is not None else live[i]).prediction_value
-                    for i in range(min(len(made), len(live)))
+                    (made[i] if made[i] is not None else item.live[i]).prediction_value
+                    for i in range(min(len(made), len(item.live)))
                 ]
-                if not mix:
-                    self._p2_shadow[question.id_of_question] = (None, False)
-                    return
-                would_be = await self._aggregate_predictions(mix, question)
-            cdf = [point.percentile for point in would_be.get_cdf()]
-            self._p2_shadow[question.id_of_question] = (cdf, every)
+                would_be = await self._aggregate_predictions(mix, question) if mix else None
+            cdf = [point.percentile for point in would_be.get_cdf()] if would_be is not None else None
+            bounds, _ = p2.bounds_for(question)
+            kind = numeric.answer_kind(bounds) if bounds is not None else "percentiles"
+            note = p2.question_note(
+                "shadow", self._p2_even_floor, list(notes.values()), used=every, cdf=cdf, answer=kind
+            )
+            self._p2_record_shadow(item, note)
+            self._p2_shadow_counts["recorded"] += 1
         except asyncio.CancelledError:
             raise
         except Exception as error:
             logger.warning(f"P2 shadow stopped for {question.page_url}: {error.__class__.__name__}")
+        finally:
+            self._p2_notes.pop(question_id, None)
+
+    def _p2_shadow_path(self) -> Any:
+        """Where the shadow's records go: sealed beside the ledger, or a dry run's unsealed file."""
+        return self.shadow_ledger_path if self.publish_reports_to_metaculus else self.dry_run_shadow_path
+
+    def _p2_record_shadow(self, item: _ShadowItem, note: dict[str, Any]) -> None:
+        """
+        Shadow: the question's live record with P2's note, in a file of its
+        own (ledger.SHADOW_LEDGER_PATH), never in the ledger. A publishing run
+        seals it as _record_submitted_forecast seals the ledger, its box first
+        (ledger.SHADOW_BOXES_PATH), so a sealed line never exists without its
+        box; a dry run writes it unsealed (ledger.DRY_RUN_SHADOW_PATH).
+        """
+        if item.payload is None or item.record_context is None:
+            raise ValueError("A shadow record needs the live record")
+        entry = ledger_entry(
+            question_id=item.question.id_of_question,
+            final_forecast=item.payload,
+            context=dict(item.record_context, p2=note),
+            run_mode=self.run_mode,
+        )
+        if not self.publish_reports_to_metaculus:
+            entry["dry_run"] = True
+            append_json_line(self.dry_run_shadow_path, entry)
+            return
+        if self._ledger_key is None:
+            raise LedgerKeyError(f"Publishing needs the ledger key ({KEY_ENV}) to seal the ledger.")
+        sealed = seal_entry(entry, self._ledger_key)
+        append_json_line(self.shadow_boxes_path, sealed.box_line)
+        append_json_line(self.shadow_ledger_path, sealed.line)
+
+    def _p2_pass_line(self, questions: int, booked: Decimal, stopped: bool) -> str:
+        """The shadow pass in one line for the run log: counts, amounts and fixed words only."""
+        book = self.p2_book
+        assert book is not None
+        counts = self._p2_shadow_counts
+        why = ""
+        if self._p2_shadow_skips:
+            why = " (" + ", ".join(f"{reason}: {n}" for reason, n in sorted(self._p2_shadow_skips.items())) + ")"
+        stop = ", stopped at its hard stop" if stopped else ""
+        book.refresh_day()
+        return (
+            f"P2 shadow: {counts['asked']} member(s) asked, {counts['used']} would have been used, "
+            f"{counts['fell_back']} fell back, {counts['skipped']} skipped{why}; {counts['recorded']} of {questions} "
+            f"question(s) recorded in {self._p2_shadow_path().as_posix()}{stop}. US${money_display(booked)} booked "
+            f"in this run; US${money_display(book.spent_today)} of its US${money_display(book.allowance)} allowance "
+            f"spent today ({SHADOW_ALLOWANCE_ENV}), apart from the daily cap."
+        )
 
     def _p2_question_note(self, question: MetaculusQuestion, aggregated: Any) -> dict[str, Any] | None:
-        """The ledger's "p2" field: only for a question P2 was asked about."""
-        if self.p2_numeric == "off":
+        """
+        The live record's "p2" field: on only, for a question P2 was asked
+        about. At shadow the live record has none: P2's note goes in its own
+        record (_p2_record_shadow).
+        """
+        if self.p2_numeric != "on":
             return None
         members = self._p2_notes.get(question.id_of_question)
         if not members:
             return None
-        if self.p2_numeric == "shadow":
-            cdf, used = self._p2_shadow.get(question.id_of_question, (None, False))
-        else:
-            cdf, used = None, isinstance(aggregated, p2.P2NumericDistribution)
         bounds, _ = p2.bounds_for(question)
         kind = numeric.answer_kind(bounds) if bounds is not None else "percentiles"
         return p2.question_note(
-            self.p2_numeric, self._p2_even_floor, list(members.values()), used=used, cdf=cdf, answer=kind
+            self.p2_numeric,
+            self._p2_even_floor,
+            list(members.values()),
+            used=isinstance(aggregated, p2.P2NumericDistribution),
+            cdf=None,
+            answer=kind,
         )
 
     def _p2_rule_text(self, question: MetaculusQuestion, prediction: Any) -> str:
@@ -2235,16 +2484,11 @@ class GlassEarthBot(ForecastBot):
                 skip_counts=skip_counts,
             )
             order = soonest_to_close_first(selected)
-            # Shadow: the questions not yet started, whose room the shadow keeps (_p2_shadow_has_room).
-            self._p2_waiting = [question for question, _ in order] if self.p2_numeric == "shadow" else None
-            try:
-                if self.parallel_questions <= 1:
-                    for question, reason in order:
-                        await self._forecast_one(question, reason, batch)
-                else:
-                    await self._forecast_side_by_side(order, batch)
-            finally:
-                self._p2_waiting = None
+            if self.parallel_questions <= 1:
+                for question, reason in order:
+                    await self._forecast_one(question, reason, batch)
+            else:
+                await self._forecast_side_by_side(order, batch)
             posted, failures, left_for_next_run = batch.posted, batch.failures, batch.left_for_next_run
             sent = batch.sent
             # A comment whose post failed gets one more try, then waits for
@@ -2295,12 +2539,6 @@ class GlassEarthBot(ForecastBot):
                     failures=failures,
                     publishing=publishing,
                 )
-            )
-        if self.p2_numeric == "shadow":
-            counts = self._p2_shadow_counts
-            logger.info(
-                f"P2 shadow: {counts['asked']} members asked, {counts['used']} would have been used, "
-                f"{counts['fell_back']} fell back, {counts['skipped']} skipped."
             )
         if self.folder_to_save_reports_to:
             finished = [r for r in reports if not isinstance(r, BaseException)]
@@ -2431,9 +2669,6 @@ class GlassEarthBot(ForecastBot):
                 raise
             batch.reports.append(e)
             return
-        finally:
-            # Started, or not to start in this run: the shadow keeps no room for it now.
-            self._p2_started(question)
         if start is None:
             return
         route, worst_case, degraded = start
@@ -2527,7 +2762,6 @@ class GlassEarthBot(ForecastBot):
                 self._ledger_contexts.pop(question_id, None)
             self._fallback_forecasts.pop(question.id_of_question, None)
             self._p2_notes.pop(question.id_of_question, None)
-            self._p2_shadow.pop(question.id_of_question, None)
 
     def _create_unified_explanation(
         self,
@@ -2654,6 +2888,8 @@ class GlassEarthBot(ForecastBot):
             f"Ledger: sealed the forecast submitted on question {question_id} "
             f"(seal {sealed.line['seal_sha256'][:12]})"
         )
+        if self.p2_numeric == "shadow":
+            self._p2_capture(question_id, context, final_forecast)
 
     ############################ COMMENTS AND READ-BACK ############################
 
@@ -2914,6 +3150,8 @@ class GlassEarthBot(ForecastBot):
         )
         entry["dry_run"] = True
         self.dry_run_ledger.append(entry)
+        if self.p2_numeric == "shadow":
+            self._p2_capture(question_id, self._ledger_contexts.get(question_id, {}), final_forecast)
 
     ##################################### RESEARCH #####################################
 
@@ -3768,6 +4006,33 @@ async def _forecast_target(
     return await bot.forecast_questions(questions, return_exceptions=True)
 
 
+def _run_p2_shadow_pass(
+    bot: GlassEarthBot, *, began: datetime, read_paths: Sequence[Any], key_credit: credit.Credit
+) -> None:
+    """
+    P2's shadow pass at the end of a run (GlassEarthBot.p2_shadow_pass), in
+    its window before the next scheduled forecast run. There is none while
+    the key's credit is low, or after another live forecast run that spent
+    under P2_SHADOW_GAP_MINUTES before this one began. Says what it did in one
+    line. Never raises: a failure here leaves the run as it was, every live
+    forecast posted (house rule 4).
+    """
+    try:
+        start_by, stop_at = p2_shadow_window(began)
+        skip = None
+        if key_credit.low:
+            skip = "the key's credit is low"
+        elif live_forecast_run_spent_between(read_paths, began - timedelta(minutes=P2_SHADOW_GAP_MINUTES), began):
+            skip = (
+                f"another live forecast run spent under {P2_SHADOW_GAP_MINUTES} minutes before this run began, so the "
+                "next run may already be waiting"
+            )
+        show(asyncio.run(bot.p2_shadow_pass(start_by=start_by, stop_at=stop_at, skip=skip)))
+    except (Exception, asyncio.CancelledError) as error:
+        logger.warning(f"P2 shadow: the pass stopped ({error_kind(error)})", exc_info=True)
+        show(f"P2 shadow: the pass stopped ({error_kind(error)}); every live forecast of this run stands.")
+
+
 def run(
     argv: Sequence[str] | None = None,
     *,
@@ -3782,6 +4047,9 @@ def run(
     GET); the tests pass fakes.
     """
     args = build_arg_parser().parse_args(argv)
+    # When this run began: P2's shadow pass ends before the next scheduled
+    # forecast run (p2_shadow_window).
+    began = _utc_now()
     run_mode: Literal["tournament", "market_pulse", "metaculus_cup", "test_questions"] = args.mode
     if args.question_url and not args.dry_run:
         raise SystemExit("--question-url is for dry runs only; add --dry-run")
@@ -3840,7 +4108,7 @@ def run(
     show(describe_read_back(read_back))
     show(second_lab_text(second_lab))
     show(connection_retry_text(connection_retry))
-    show(p2.p2_text(p2_mode, p2_floor))
+    show(p2.p2_text(p2_mode, p2_floor, p2_allowance))
     show(describe_season(season, pulse_on))
     # The run's clock starts here, so the budget covers every target.
     run_budget = RunBudget(run_budget_minutes)
@@ -3873,6 +4141,10 @@ def run(
     show(meter.describe_split())
     show(reservation_text(question_reservation, ensemble_size))
     show(meter.summary_line().replace(" in this run", " so far, before this run"))
+    # P2's shadow, apart from the daily cap: said beside it at shadow, or when
+    # today has shadow lines (the switch turned since).
+    if p2_mode == "shadow" or meter.shadow_booked_today > 0:
+        show(shadow_day_text(meter.shadow_booked_today, p2_allowance))
     # Every skip, failure and fallback of this run is an alert (alerts.py).
     alert_book = AlertBook(
         run_mode=run_mode,
@@ -3950,6 +4222,8 @@ def run(
         skip_previously_forecasted_questions=True,
         extra_metadata_in_explanation=True,
     )
+    if bot.p2_shadow_off_why is not None:
+        show(f"P2 shadow: off for this run: its allowance's book was not made ({bot.p2_shadow_off_why}).")
 
     # Comments an earlier run could not post go first, whether or not any
     # question is open now (comments.py). Only a publishing run posts.
@@ -4037,6 +4311,10 @@ def run(
         tournament_url=tournament_url(run_mode, season),
     )
     show(meter.summary_line())
+    if bot.p2_book is not None:
+        show(bot.p2_book.day_line())
+    elif p2_mode == "shadow" or meter.shadow_booked_today > 0:
+        show(shadow_day_text(meter.shadow_booked_today, p2_allowance))
     if bot.skipped_not_due:
         show(f"{len(bot.skipped_not_due)} Market Pulse question(s) were not due for a new forecast.")
     # With all forecasting done: on GitHub, a publishing run with low credit
@@ -4054,6 +4332,11 @@ def run(
     # for the same question and kind.
     show(alert_book.summary_line())
     alert_failure = alert_book.finish(step_summary)
+    # P2's shadow: asked after every live forecast, post, comment and spend
+    # line of this run, the credit check and the alerts, from its own
+    # allowance. Nothing it does changes how the run ends, below.
+    if p2_mode == "shadow":
+        _run_p2_shadow_pass(bot, began=began, read_paths=read_paths, key_credit=key_credit)
     if alert_failure is not None or failure is not None:
         raise SystemExit(" ".join(text for text in (alert_failure, failure) if text))
     alerts_can_fail_the_run = alert_book.enabled and github_actions and publish_to_metaculus
