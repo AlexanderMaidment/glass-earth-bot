@@ -638,8 +638,9 @@ class Readings(OfflineTestCase):
         # only; measured_input leaves it out (test_an_off_list_read_price_or_a_short_write_count_gives_no_count).
         cases = counted_cases = 0
         low = []
-        grid = [(u, c, w, completion) for u in (0, 7, 5_000) for c in (0, 10, 1_000, 40_000)
-                for w in (0, 50, 950, 5_000) for completion in (0, 1_000)]
+        # Cached and written counts of 1 to 3 sit where half an input price is the tolerance (T7).
+        grid = [(u, c, w, completion) for u in (0, 7, 5_000) for c in (0, 1, 2, 3, 10, 1_000, 40_000)
+                for w in (0, 1, 2, 3, 50, 950, 5_000) for completion in (0, 1_000)]
         for uncached, cached, written, completion in grid:
             true = uncached + cached + written
             cost = list_cost(uncached, cached, written, completion)

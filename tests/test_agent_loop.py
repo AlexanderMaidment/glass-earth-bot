@@ -1664,6 +1664,28 @@ class Bounds(LoopCase):
         self.assertGreaterEqual(agent_loop.UNKNOWN_REPLY_TOKENS, max(limits.research_max_tokens,
                                                                      limits.final_max_tokens))
 
+    def test_the_tripwire_trips_one_token_over_the_bound_and_not_at_it(self):
+        """
+        T7: the first research call reports, at its list cost, a count of its bound plus 1 (SYNTHETIC): the
+        research stops "bound" with BoundBroken. A count at the bound does not trip, and the research ends "done".
+        """
+        for over in (1, 0):
+            with self.subTest(over=over):
+                self.meter = shadow_meter(log_path=f"out/tripwire-{over}.jsonl")
+                first = self.first_bound()
+                model = ScriptedModel([Reply(calls=[search()], usage=(first + over, 0, 0, 300)),
+                                       Reply(text="SYNTHETIC notes.")])
+                if over:
+                    with self.assertLogs("agent_loop", level="ERROR") as logs:
+                        _, state, *_ = self.research_then_final(model)
+                    self.assertEqual(logs.output, ["ERROR:agent_loop:A loop call counted more input tokens than its "
+                                                   "bound (BoundBroken)"])
+                    self.assertEqual((state.stop_reason, state.errors), ("bound", ["BoundBroken"]))
+                else:
+                    with self.assertNoLogs("agent_loop", level="ERROR"):
+                        _, state, *_ = self.research_then_final(model)
+                    self.assertEqual((state.stop_reason, state.errors), ("done", []))
+
     def test_every_reservation_is_at_least_the_stand_in_count(self):
         """
         Each loop call's reserved input bound is at least what litellm's bundled stand-in tokenizer counts for
