@@ -202,16 +202,42 @@ class ShadowMeter(OfflineTestCase):
         self.assertEqual((line["cost_source"], line["cap_basis_usd"], line["worst_case_usd"]),
                          ("fixed_price", "0.02", "0.0576"))
 
-    def test_settle_without_a_reported_cost_counts_cache_writes(self):
+    def test_settle_without_a_reported_cost_books_the_reservation(self):
+        """
+        M5: a cost worked out from the tokens holds only when P counts the reads and writes. With P 1,000 and
+        40,000 read (SYNTHETIC), P holding neither, it would book US$0.048 against a true US$0.077 or so (c). So
+        with no reported cost a call books its reservation, its worst case, as unknown, however P is counted.
+        """
         meter = self.meter("12.00")
         with meter.shadow_question(tag(1)):
-            reservation = meter.reserve_call(Decimal("0.20"), OPUS, "shadow_research")
-            cost = meter.settle(reservation, CallUsage(prompt_tokens=10_000, completion_tokens=1_000,
-                                                       cached_prompt_tokens=4_000, reported_cost=None))
-        # (c) 6,000 uncached at 1.25 x US$4 a million, 4,000 cached at US$0.20 a million, 1,000 out at US$20 a million.
-        self.assertEqual(cost, Decimal("0.0508"))
-        [line] = self.lines("model_call")
-        self.assertEqual(line["cost_source"], "calculated_as_cache_writes")
+            for usage, room in ((CallUsage(10_000, 1_000, 4_000, None), Decimal("1.30")),
+                                (CallUsage(1_000, 2_000, 40_000, None), Decimal("1.10"))):
+                reservation = meter.reserve_call(Decimal("0.20"), OPUS, "shadow_research")
+                self.assertIsNone(meter.settle(reservation, usage))
+                self.assertEqual(meter.question_room(), room)
+        lines = self.lines("model_call")
+        self.assertEqual([(line["cost_source"], line["cost_usd"], Decimal(line["cap_basis_usd"])) for line in lines],
+                         [("unknown", "Unknown", Decimal("0.20"))] * 2)
+
+    def test_settle_books_a_cost_that_is_not_a_finite_amount_as_unknown(self):
+        """
+        M3: a reported cost of NaN, infinity or under zero (SYNTHETIC) books the reservation as unknown: the
+        question's room stays a number, the next question starts, and the spend line carries no NaN.
+        """
+        meter = self.meter("12.00")
+        with meter.shadow_question(tag(1)):
+            for number, reported in enumerate(("NaN", "Infinity", "-0.5"), start=1):
+                with self.subTest(reported=reported):
+                    reservation = meter.reserve_call(Decimal("0.20"), OPUS, "shadow_research")
+                    usage = CallUsage(120, 30, None, Decimal(reported))
+                    self.assertIsNone(meter.settle(reservation, usage))
+                    self.assertEqual(meter.question_room(), Decimal("1.50") - number * Decimal("0.20"))
+        with meter.shadow_question(tag(2)):
+            self.assertEqual(meter.question_room(), Decimal("1.50"))
+        self.assertEqual(meter.spent_this_run, Decimal("0.60"))
+        lines = self.lines("model_call")
+        self.assertEqual([(line["cost_source"], line["cost_usd"], Decimal(line["cap_basis_usd"])) for line in lines],
+                         [("unknown", "Unknown", Decimal("0.20"))] * 3)
 
     def test_question_room_and_held_worst_case(self):
         meter = self.meter("12.00", at_once=2)

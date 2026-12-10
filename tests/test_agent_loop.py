@@ -1846,6 +1846,40 @@ class Failures(LoopCase):
         self.assertEqual([line["outcome"] for line in lines], ["failed (APIConnectionError)", "ok"])
         self.assertGreater(Decimal(lines[0]["cap_basis_usd"]), Decimal(lines[1]["cap_basis_usd"]))
 
+    def test_a_reported_cost_that_is_not_a_finite_amount_books_the_reservation(self):
+        """
+        M3: through the real litellm.acompletion, offline (litellm_offline, a SYNTHETIC key), OpenRouter's body
+        reports a cost of NaN, or of -0.5 (SYNTHETIC). The call books its reservation as unknown: the question's
+        room stays a number, less that reservation, and the run's next question starts.
+        """
+        self.set_env(OPENROUTER_API_KEY="SYNTHETIC-openrouter-key-for-the-tests")
+        head = ('{"id": "gen-SYNTHETIC", "object": "chat.completion", "created": 1765702800, '
+                f'"model": "{LOOP_MODEL}", "choices": [{{"index": 0, "finish_reason": "stop", '
+                '"message": {"role": "assistant", "content": "SYNTHETIC notes."}}], '
+                '"usage": {"prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150, "cost": ')
+        for name, cost in (("nan", "NaN"), ("negative", "-0.5")):
+            with self.subTest(name):
+                meter = shadow_meter("12.00", log_path=f"out/cost-{name}.jsonl")
+                rooms = []
+
+                async def go(meter=meter, rooms=rooms):
+                    with meter.shadow_question(main._question_tag(binary_question())):
+                        await metered_completion(
+                            meter, messages=[{"role": "user", "content": "SYNTHETIC brief"}], tools=[],
+                            max_tokens=1000, limits=LoopLimits(), purpose="shadow_research", timeout_s=600.0)
+                        rooms.append(meter.question_room())
+                    with meter.shadow_question(main._question_tag(binary_question(601, 6001))):
+                        rooms.append(meter.question_room())
+
+                # A real event loop, as litellm runs part of each call in a worker thread; nothing waits on it.
+                with litellm_offline(head + cost + "}}"):
+                    asyncio.run(go())
+                [line] = [line for line in self.read_jsonl(f"out/cost-{name}.jsonl") if line["event"] == "model_call"]
+                reserved = Decimal(line["worst_case_usd"])
+                self.assertEqual((line["cost_usd"], line["cost_source"], Decimal(line["cap_basis_usd"])),
+                                 ("Unknown", "unknown", reserved))
+                self.assertEqual(rooms, [Decimal("1.50") - reserved, Decimal("1.50")])
+
     def test_the_shadow_forecasters_models_send_each_request_once_with_every_live_setting(self):
         """
         The parser, and every other model the shadow forecaster holds, is the live MeteredLlm as a SendOnceLlm:

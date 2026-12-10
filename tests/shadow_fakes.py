@@ -522,14 +522,15 @@ def openrouter_body(model: str, content: str) -> dict[str, Any]:
 
 @contextlib.contextmanager
 def litellm_offline(
-    body: dict[str, Any] | Callable[[dict[str, Any]], dict[str, Any]],
+    body: dict[str, Any] | str | Callable[[dict[str, Any]], dict[str, Any]],
     drops: int = 0,
     bodies: list[dict[str, Any]] | None = None,
 ) -> Iterator[list[str]]:
     """
     The real litellm.acompletion, for forecasting-tools' models too, with nothing leaving the process:
     httpx's send is replaced (the first `drops` requests lose their connection, the rest get `body`, or
-    what `body` gives for the request's JSON), no host is looked up and no tokenizer is downloaded.
+    what `body` gives for the request's JSON; a JSON text goes as it is, so a NaN in it reaches litellm
+    as a provider could send it), no host is looked up and no tokenizer is downloaded.
     Yields the address of each request sent; `bodies`, when given, gets each request's JSON as sent.
     Run the call on a real event loop (asyncio.run), as litellm starts part of each call in a worker
     thread; nothing in it waits on the clock. The caller sets a SYNTHETIC OPENROUTER_API_KEY.
@@ -543,6 +544,9 @@ def litellm_offline(
             bodies.append(request_json)
         if len(sent) <= drops:
             raise httpx.RemoteProtocolError("SYNTHETIC: peer closed connection", request=request)
+        if isinstance(body, str):
+            return httpx.Response(200, content=body.encode(), headers={"content-type": "application/json"},
+                                  request=request)
         return httpx.Response(200, json=body(request_json) if callable(body) else body, request=request)
 
     with mock.patch.object(general_llm, "acompletion", litellm.acompletion), \

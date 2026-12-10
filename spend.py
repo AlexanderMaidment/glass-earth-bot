@@ -1759,17 +1759,18 @@ class ShadowSpendMeter(SpendMeter):
 
     def settle(self, reservation: Reservation, usage: CallUsage) -> Decimal | None:
         """
-        As the base meter books a call, except that a cost worked out from the
-        tokens (no reported cost came back) counts every uncached prompt token
-        as a cache write (CACHE_WRITE_SHARE), so the question cap stays a
-        bound whatever the cache did.
+        As the base meter books a call, except where the cost is no bound: a
+        cost worked out from the tokens (no reported cost came back), which
+        holds only when P counts the cache reads and writes, and a reported
+        cost that is not a finite amount of zero or more. Such a call books
+        as unknown, at its reservation (its worst case), so the question cap
+        stays a bound whatever the cache did and however P is counted, and a
+        NaN never reaches the totals.
         """
         cost, source = cost_of_call(reservation.model, usage)
-        if source == "calculated_from_tokens" and cost is not None and usage.prompt_tokens is not None:
-            prompt_price, _ = price_for(reservation.model).per_token(usage.prompt_tokens)
-            uncached = max(usage.prompt_tokens - (usage.cached_prompt_tokens or 0), 0)
-            cost += Decimal(uncached) * prompt_price * (CACHE_WRITE_SHARE - 1)
-            source = "calculated_as_cache_writes"
+        if source == "calculated_from_tokens" or (cost is not None and (not cost.is_finite() or cost < ZERO)):
+            self._finish(reservation, None, "unknown", outcome="ok", usage=usage)
+            return None
         self._finish(reservation, cost, source, outcome="ok", usage=usage)
         return cost
 
