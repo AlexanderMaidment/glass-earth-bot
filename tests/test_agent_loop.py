@@ -87,11 +87,13 @@ from agent_loop import (
 )
 from python_tool import SandboxStatus
 from spend import (
+    CACHE_WRITE_SHARE,
     QuestionCapReached,
     estimate_tokens,
     g3_bytes,
     max_form_bytes,
     message_bound,
+    price_for,
     prompt_bound,
     tools_bound,
     worst_case_cached_call_cost,
@@ -152,6 +154,87 @@ def expected_bound(kwargs):
         if message.get("role") == "assistant":
             total += 6000
     return total
+
+
+class CachingModel(ScriptedModel):
+    """
+    A SYNTHETIC provider with a prompt cache, whose count of a request is always inside the loop's bound: each
+    message's text at a token for 4 characters and 7 more, the tools at a token for 4 characters and 346 more, and
+    each reply sent back at its thinking tokens (all its completion), 10 more and 20 a tool call. It reports P
+    holding the reads and writes (OpenRouter's convention), c the count of the longest prefix it cached and w the
+    rest, or no write count (report_writes False), at list cost. A request whose number is in `lose` is processed
+    (its prefix cached), then lost to a 502. `true` keeps each answered request's count.
+    """
+
+    def __init__(self, research, *, report_writes=True, lose=(), **kwargs):
+        super().__init__(research, **kwargs)
+        self.report_writes = report_writes
+        self.lose = set(lose)
+        self.cache = {}
+        self.thinking = {}
+        self.sent = 0
+        self.true = []
+
+    @staticmethod
+    def key(kwargs, upto):
+        tools = json.dumps(kwargs.get("tools") or [], sort_keys=True)
+        return (tools, *(json.dumps(unmarked(m), sort_keys=True, default=str) for m in kwargs["messages"][:upto]))
+
+    def count(self, kwargs):
+        total = 346 + -(-len(json.dumps(kwargs.get("tools") or [])) // 4)
+        for message in kwargs["messages"]:
+            if message.get("role") == "assistant":
+                signature = message["reasoning_details"][0]["signature"]
+                total += self.thinking[signature] + 10 + 20 * len(message.get("tool_calls") or [])
+            else:
+                total += -(-len(text_of(message)) // 4) + 7
+        return total
+
+    def cached(self, kwargs):
+        """(P, c, w): the request's count, the longest cached prefix's count and the rest; the request is cached."""
+        count, n = self.count(kwargs), len(kwargs["messages"])
+        hit = next((self.cache[self.key(kwargs, k)] for k in range(n, 0, -1) if self.key(kwargs, k) in self.cache), 0)
+        self.cache[self.key(kwargs, n)] = count
+        return count, hit, count - hit
+
+    async def __call__(self, **kwargs):
+        self.sent += 1
+        if self.sent in self.lose:
+            self.requests.append(kwargs)
+            self.cached(kwargs)
+            await asyncio.sleep(1)
+            raise StatusError(502)
+        return await super().__call__(**kwargs)
+
+    def response(self, reply, kwargs):
+        completion = reply.usage[3] if reply.usage else 200
+        signature = f"SYNTHETIC-{self.sent:04d}-" + "s" * 40
+        reply.reasoning_details = [{"type": "reasoning.text", "text": "SYNTHETIC thought.", "signature": signature,
+                                    "format": "anthropic-claude-v1", "index": 0}]
+        self.thinking[signature] = completion
+        count, hit, written = self.cached(kwargs)
+        self.true.append(count)
+        reply.usage = (count, hit, written if self.report_writes else None, completion)
+        # (c) At list prices: the reads at the cache-read price and the writes at CACHE_WRITE_SHARE times the input.
+        price = price_for(LOOP_MODEL)
+        input_price, output_price = price.per_token(count)
+        reply.cost = str(Decimal(hit) * price.cache_read + Decimal(written) * input_price * CACHE_WRITE_SHARE
+                         + Decimal(completion) * output_price)
+        return super().response(reply, kwargs)
+
+
+class SizedPages(FakeToolBox):
+    """FakeToolBox with fetch_page only, whose page is `size` characters of English, or 9,000 for an address with "big"."""
+
+    def __init__(self, meter, size):
+        super().__init__(meter, names=("fetch_page",), prices={})
+        self.size = size
+
+    async def run(self, call, *, deadline):
+        await super().run(call, deadline=deadline)
+        size = 9000 if "big" in call.arguments["url"] else self.size
+        text = ("The SYNTHETIC ministry said wheat output rose 4.2% in the third quarter. " * 400)[:size]
+        return ToolResult(text=text, ok=True, kind="fetch_page")
 
 
 class LoopCase(OfflineTestCase):
@@ -889,6 +972,74 @@ class Bounds(LoopCase):
         third = counted + sum(map(message_bound, conv.messages[1:5])) + 300 + 300
         research = [amount for amount, purpose in reserved if purpose == "shadow_research"]
         self.assertEqual(research[2], worst_case_cached_call_cost(LOOP_MODEL, third, 6000))
+
+    def caching_run(self, model, size):
+        """
+        run_research against a CachingModel, with fetch_page pages of `size` characters (SizedPages), as the
+        verifier's probe ran it: (conversation, state, [(upto, bound)] of each research request).
+        """
+        question = binary_question()
+        brief = build_brief(question, now=NOW)
+        limits = LoopLimits()
+        sent = []
+
+        async def complete(*args, **kwargs):
+            sent.append((len(kwargs["messages"]) - 1, kwargs["input_bound"]))
+            return await metered_completion(*args, acompletion=model, **kwargs)
+
+        async def go():
+            clock = asyncio.get_running_loop().time
+            conv = Conversation(system="SYNTHETIC system prompt. " * 40, messages=[{"role": "user", "content": brief}])
+            with self.meter.shadow_question(main._question_tag(question)):
+                state = await run_research(conv, SizedPages(self.meter, size), self.meter, limits, clock=clock,
+                                           deadline=clock() + limits.wall_s,
+                                           live_prompt_tokens=live_prompt_bound_for(question, brief), n_finals=1,
+                                           complete=complete)
+            return conv, state
+
+        conv, state = run_virtual(go(), VirtualTimeLoop(start=START))
+        return conv, state, sent
+
+    def test_reading_iv_pads_its_count_but_trips_only_on_a_floor(self):
+        """
+        M2: reading "iv" pads its count, so it can pass the bound while the true count is inside it. The
+        tripwire reads the floor instead: the largest other reading that fits the cost, or P. Two cases from the
+        verifier's probe, against a SYNTHETIC caching provider whose true count is always inside the bound: the
+        write count left out, a first turn of 5,950 thinking tokens (rule, SYNTHETIC) and a page of 600
+        characters; and every field exact, with turn 4's first try processed upstream and lost to a 502, so its
+        retry reads the whole prefix (c = P, w 0). Each ends "done", with no BoundBroken and no turn rolled
+        back, and the padded count anchors the next bound (an over-count, so no reservation shrinks).
+        """
+        def plan(turns, *, base="https://example.org"):
+            return [Reply(calls=[fetch(f"{base}/{kind}-{k}-{j}") for j in range(n)], usage=(0, 0, 0, completion))
+                    for k, (n, kind, completion) in enumerate(turns)]
+
+        cases = {
+            "writes not reported": (CachingModel(plan([(1, "page", 5950), (1, "page", 1500), (1, "page", 1500)]),
+                                                 report_writes=False), 600, None),
+            "exact fields, a processed try lost": (
+                CachingModel(plan([(3, "big", 1500), (3, "big", 1500), (1, "page", 1500), (1, "page", 1500)]),
+                             lose=(4,)), 300, 3),
+        }
+        for name, (model, size, retried) in cases.items():
+            with self.subTest(name):
+                self.meter = shadow_meter(log_path=f"out/floor-{size}.jsonl")
+                conv, state, sent = self.caching_run(model, size)
+                self.assertEqual((state.stop_reason, state.errors, state.rolled_back), ("done", [], 0))
+                # One research call each (a lost try and its retry are one call), and each answered request's true
+                # count inside its call's bound.
+                self.assertEqual(len(sent), len(state.calls))
+                self.assertEqual(len(model.true), len(state.calls))
+                for (upto, bound), call, true in zip(sent, state.calls, model.true):
+                    self.assertEqual(call["bound"], bound)
+                    self.assertLessEqual(true, bound)
+                # The padded count passed its request's bound and still became the next anchor.
+                padded = [upto for (upto, bound), call in zip(sent, state.calls)
+                          if call["reading"] == "iv" and conv.anchors.get(upto, (0,))[0] > bound]
+                self.assertTrue(padded)
+                if retried is not None:
+                    self.assertEqual(len(model.requests), len(sent) + 1)
+                    self.assertEqual(padded, [sent[retried][0]])
 
     def test_an_anchor_counts_only_under_the_same_system_and_tools(self):
         schemas = FakeToolBox(self.meter).schemas()

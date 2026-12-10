@@ -327,8 +327,17 @@ def openrouter_response(prompt: int, cached: int | None, written: int | None, co
 
 
 def read(response: ModelResponse, *, request_bytes: int = 0) -> tuple[int | None, int, str]:
-    """measured_input for an Opus research call, which sends max_tokens 6,000 (e, LoopLimits.research_max_tokens)."""
-    return measured_input(response, model=OPUS, max_tokens=6_000, request_bytes=request_bytes)
+    """
+    measured_input for an Opus research call, which sends max_tokens 6,000 (e, LoopLimits.research_max_tokens):
+    the count, the reply tokens and the reading (floor_of gives the floor).
+    """
+    counted, reply, reading, _ = measured_input(response, model=OPUS, max_tokens=6_000, request_bytes=request_bytes)
+    return counted, reply, reading
+
+
+def floor_of(response: ModelResponse, *, request_bytes: int = 0) -> int | None:
+    """measured_input's floor for the same call: what the count is surely not under."""
+    return measured_input(response, model=OPUS, max_tokens=6_000, request_bytes=request_bytes)[3]
 
 
 def reported_fields(exact: dict[str, int]) -> list[dict[str, int | None]]:
@@ -479,6 +488,56 @@ class Readings(OfflineTestCase):
                         counted, reply, reading = read(openrouter_response(prompt, 40_000, written, 1_000, cost))
                         self.assertEqual((reply, reading), (1_000, "iv"))
                         self.assertGreaterEqual(counted, 50_000)
+
+    def test_the_floor_is_the_count_for_i_and_ii_and_at_most_the_truth_for_iv(self):
+        """
+        M2: the tripwire reads the floor. For "i" and "ii" it is the count; for "iv", which pads, it is the largest
+        other reading that fits the cost, else P, which is never over the true input under any convention; with no
+        count there is none. SYNTHETIC tokens at Opus list prices (rule).
+        """
+        self.assertEqual(floor_of(openrouter_response(50_000, 40_000, 5_000, 1_000, self.COST)), 50_000)
+        self.assertEqual(floor_of(openrouter_response(5_000, 40_000, 5_000, 1_000, self.COST)), 50_000)
+        # Writes left unreported, P holding the reads and writes (OpenRouter's convention): "iv" pads (c: P +
+        # 0.24 c + 0.2 w, 60,600), and the floor is P, the true 50,000.
+        response = openrouter_response(50_000, 40_000, None, 1_000, self.COST)
+        self.assertEqual(read(response), (60_600, 1_000, "iv"))
+        self.assertEqual(floor_of(response), 50_000)
+        # Every field exact, the whole prefix read and nothing written (a retry after a try that was processed and
+        # lost): "i" fits with the true 19,080, and "iv" pads it to 23,660 (c: 3,816 + 763.2 more, rounded up).
+        exact = openrouter_response(19_080, 19_080, 0, 1_500, list_cost(0, 19_080, 0, 1_500))
+        self.assertEqual(read(exact), (23_660, 1_500, "iv"))
+        self.assertEqual(floor_of(exact), 19_080)
+        # P leaving the reads out, nothing written: "ii" fits with the true 50,000, and "iv" pads it (c: P + 1.04 c).
+        apart = openrouter_response(10_000, 40_000, 0, 1_000, list_cost(10_000, 40_000, 0, 1_000))
+        self.assertEqual(read(apart), (51_600, 1_000, "iv"))
+        self.assertEqual(floor_of(apart), 50_000)
+        # Whenever "iv" counts, under every convention and read price, with the writes unreported, its floor is P or
+        # what "i" or "ii" gives, and P is never over the true input. Another reading can fit the cost by
+        # coincidence, within half an input price (rule), and then the floor is that reading, as the count was
+        # before "iv" existed: with 1 token read and 2 written and P holding both, "ii" counts the read twice (c:
+        # 5,004 against the true 5,003) at the list read price and at half the input price.
+        over = []
+        for read_price in (ZERO, R, I / 2):
+            for convention in CONVENTIONS:
+                for cached, written in ((40_000, 5_000), (40_000, 0), (0, 5_000), (1, 2)):
+                    cost = list_cost(5_000, cached, written, 1_000, read_price=read_price)
+                    prompt = reported_prompt(convention, 5_000, cached, written)
+                    with self.subTest(read_price=read_price, convention=convention, cached=cached, written=written):
+                        response = openrouter_response(prompt, cached, None, 1_000, cost)
+                        counted, _, reading = read(response)
+                        if reading == "iv":
+                            floor = floor_of(response)
+                            self.assertIn(floor, (prompt, prompt + cached))
+                            self.assertLessEqual(floor, counted)
+                            self.assertLessEqual(prompt, 5_000 + cached + written)
+                            if floor > 5_000 + cached + written:
+                                over.append((read_price, convention, cached, written, floor))
+        self.assertEqual(over, [(R, "inclusive", 1, 2, 5_004), (I / 2, "inclusive", 1, 2, 5_004)])
+        for no_count in (openrouter_response(50_000, 40_000, 5_000, 1_000, None),
+                         openrouter_response(50_000, 40_000, 5_000, 1_000, self.COST * Decimal("0.9"))):
+            self.assertEqual(floor_of(no_count), None)
+        self.assertEqual(floor_of(openrouter_response(50_000, 40_000, 5_000, 1_000, self.COST),
+                                  request_bytes=400_001), None)
 
     def test_reading_iv_needs_a_cached_count(self):
         # P holds neither (5,000), and neither the writes nor the reads are reported. Were the cached count there

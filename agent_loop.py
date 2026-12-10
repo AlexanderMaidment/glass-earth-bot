@@ -369,19 +369,21 @@ class Conversation:
         After a call that held messages[:upto], reserved on `bound`, whose
         reply is messages[upto]: records the reply's tokens, and returns
         (basis, reading), reading as spend.measured_input gives it. basis is
-        "bytes" (no count), "broken" (a count over the bound: an assumption
-        failed; the count still becomes anchors[upto]), "kept" (a count under
-        the latest anchor's, or at or before its upto: anchors only rise, G2)
-        or "anchored" (anchors[upto] is the count).
+        "bytes" (no count), "broken" (the count's floor over the bound: an
+        assumption failed; the count still becomes anchors[upto]), "kept" (a
+        count under the latest anchor's, or at or before its upto: anchors
+        only rise, G2) or "anchored" (anchors[upto] is the count). Reading
+        "iv" pads its count, so it can pass the bound while its floor does
+        not; that count anchors like any other, which only adds.
         """
-        counted, reply, reading = measured_input(
+        counted, reply, reading, floor = measured_input(
             response, model=LOOP_MODEL, max_tokens=max_tokens, request_bytes=request_bytes
         )
         self.reply_tokens[upto] = reply
-        if counted is None:
+        if counted is None or floor is None:
             return "bytes", reading
         key = prefix_key(self.system, schemas)
-        if counted > bound:
+        if floor > bound:
             self.anchors[upto] = (counted, key)
             return "broken", reading
         latest = self.anchor(key)
@@ -1053,9 +1055,10 @@ async def run_research(
     when the next turn and the forecast would not both fit in what the
     question has left, "cut" for a turn cut off with no complete call,
     "model_error" for a failed research call, and "bound" when a call's
-    reported input count passed the bound it reserved on (the tripwire: an
-    assumption of the bound failed, so the research stops and its reply
-    goes). Each limit is checked before a turn, so the forecast can still be
+    reported input count, at its floor (spend.measured_input), passed the
+    bound it reserved on (the tripwire: an assumption of the bound failed,
+    so the research stops and its reply goes). Each limit is checked before a
+    turn, so the forecast can still be
     asked for. 429, 402, 401 and 403 raise (RunStop): they hold for the
     whole run.
 
@@ -1327,7 +1330,7 @@ async def final_turn(
                 logger.error("A loop call counted more input tokens than its bound (BoundBroken)")
         else:
             # For the record only: nothing is sent after this reply.
-            _, _, reading = measured_input(
+            _, _, reading, _ = measured_input(
                 response, model=LOOP_MODEL, max_tokens=limits.final_max_tokens, request_bytes=g3_bytes(request)
             )
         if calls is not None:

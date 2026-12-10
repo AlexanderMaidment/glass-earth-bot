@@ -1555,11 +1555,15 @@ def _whole(value: Any) -> bool:
 
 def measured_input(
     response: Any, *, model: str, max_tokens: int, request_bytes: int
-) -> tuple[int | None, int, str]:
+) -> tuple[int | None, int, str, int | None]:
     """
-    (input tokens counted or None, reply tokens, reading) for a call that
-    sent max_tokens and whose request's non-assistant messages took
-    request_bytes (g3_bytes).
+    (input tokens counted or None, reply tokens, reading, floor) for a call
+    that sent max_tokens and whose request's non-assistant messages took
+    request_bytes (g3_bytes). The floor is the count as the readings other
+    than "iv" give it: the count itself for "i" and "ii"; for "iv", which
+    pads, the largest other reading that fits the cost, else P, which is
+    never over the true input; None with no count. A tripwire reads the
+    floor, so the padding alone never trips it.
 
     P, c, w and C are the reported prompt, cached, cache-write and completion
     tokens. P may hold the cache reads and writes (OpenRouter's convention),
@@ -1591,9 +1595,9 @@ def measured_input(
     reported = usage_from_response(response).reported_cost
     fallback = max(completion, max_tokens) if _whole(completion) else max_tokens
     if not all(_whole(n) for n in (prompt, completion, cached, written)) or reported is None:
-        return None, fallback, "none"
+        return None, fallback, "none", None
     if not reported.is_finite():
-        return None, fallback, "none"  # a NaN or infinite cost: the sums below would raise on it
+        return None, fallback, "none", None  # a NaN or infinite cost: the sums below would raise on it
     price = price_for(model)
     i, o = price.per_token(prompt + cached + written)
     half = i / 2  # (rule) the tolerance
@@ -1618,11 +1622,14 @@ def measured_input(
         extra = UNREPORTED_CACHED_SHARE * cached + UNREPORTED_GAP_SHARE * max(g_in, ZERO) / i
         readings.append((prompt + math.ceil(extra), "iv"))  # writes not reported
     if not readings:
-        return None, fallback, "none"
+        return None, fallback, "none", None
     counted, name = max(readings)
     if counted * BYTES_PER_TOKEN_FLOOR < request_bytes:
-        return None, fallback, "g3"  # under one token for 8 bytes (e): not a count of this text
-    return counted, completion, name
+        return None, fallback, "g3", None  # under one token for 8 bytes (e): not a count of this text
+    # P is under the count however P holds the reads and writes, as each reading takes it to count every uncached
+    # token; "i" and "ii" are the count when they fit the cost.
+    floor = max([value for value, reading in readings if reading != "iv"], default=prompt)
+    return counted, completion, name, floor
 
 
 class ShadowSpendMeter(SpendMeter):
