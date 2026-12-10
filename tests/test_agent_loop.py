@@ -598,8 +598,9 @@ class Money(LoopCase):
         """
         Each loop call reserves worst_case_cached_call_cost on the request's input bound, worked out here from
         the request itself: the system message, the tool list and each message at their bytes as the loop stores
-        them (cache marks taken off), and 6,000 tokens for each research reply sent back. ScriptedModel reports
-        no cache fields, so no count is taken and every bound stays on bytes.
+        them (cache marks taken off), and 6,000 tokens (rule, LoopLimits.research_max_tokens) for each research
+        reply sent back. ScriptedModel reports no cache fields, so no count is taken and every bound stays on
+        bytes.
         """
         events = []
         reserve = self.meter.reserve_call
@@ -830,9 +831,10 @@ class Money(LoopCase):
 
     def test_a_count_above_the_bound_stops_the_research(self):
         """
-        The tripwire: the first research call reports, with a matching list cost, 1,000 input tokens more than
-        the bound it reserved on. An assumption of the bound failed, so the reply goes, the research stops
-        ("bound") with BoundBroken and no number in the public log, and the forecast is still made.
+        The tripwire: the first research call reports, with a matching list cost, 1,000 (rule, SYNTHETIC) input
+        tokens more than the bound it reserved on. An assumption of the bound failed, so the reply goes, the
+        research stops ("bound") with BoundBroken and no number in the public log, and the forecast is still
+        made.
         """
         question = binary_question()
         toolbox = FakeToolBox(self.meter)
