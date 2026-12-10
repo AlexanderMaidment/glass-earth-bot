@@ -76,6 +76,7 @@ from agent_loop import (
     ToolResult,
     build_brief,
     build_system_prompt,
+    final_max_tokens_for,
     final_reserve_usd,
     final_turn,
     live_prompt_bound_for,
@@ -736,6 +737,41 @@ class Money(LoopCase):
         self.assertEqual(worst_turn_usd(20_000, limits.research_max_tokens), Decimal("0.22"))
         self.assertEqual(worst_turn_usd(0, limits.research_max_tokens), Decimal("0.12"))
 
+    def test_a_final_is_sent_with_the_largest_max_tokens_the_room_holds(self):
+        """
+        C1, final_max_tokens_for. On an input bound of 20,000 (SYNTHETIC) a final's worst case is US$0.30 at
+        10,000 output tokens and US$0.22 at the floor of 6,000 (c: US$0.000005 an input token at the write price,
+        US$0.00002 an output token), and a parse is planned at US$0.02 (e). So a final goes out with 10,000 when
+        the room holds US$0.32; with the largest max_tokens that fits the room less the parse when the room is
+        short by up to US$0.08 (c: 4,000 x US$0.00002); and with 10,000 again, which the meter refuses, when it is
+        short by more. Over a grid of bounds and rooms, what it sends is always one of those three.
+        """
+        limits = LoopLimits()
+        expected = {"0.5": 10_000, "0.32": 10_000, "0.31": 9_500, "0.3099999": 9_499, "0.24": 6_000,
+                    "0.2399999": 10_000, "0": 10_000}
+        for room, tokens in expected.items():
+            with self.subTest(room=room):
+                self.assertEqual(final_max_tokens_for(20_000, Decimal(room), limits), tokens)
+        # A floor above final_max_tokens leaves nothing to lower to.
+        self.assertEqual(final_max_tokens_for(20_000, Decimal("0.31"), LoopLimits(final_floor_tokens=12_000)), 10_000)
+
+        def worst(bound, tokens):
+            return worst_case_cached_call_cost(LOOP_MODEL, bound, tokens)
+
+        for bound in (0, 1_000, 33_229, 150_000):
+            for mils in range(0, 1201, 3):
+                room = Decimal(mils) / 1000 + Decimal("0.0000007")
+                with self.subTest(bound=bound, room=room):
+                    sent = final_max_tokens_for(bound, room, limits)
+                    budget = room - limits.parse_reserve_usd
+                    if sent == limits.final_max_tokens:
+                        floor = worst(bound, limits.final_floor_tokens)
+                        self.assertTrue(worst(bound, sent) <= budget or floor > budget)
+                    else:
+                        self.assertTrue(limits.final_floor_tokens <= sent < limits.final_max_tokens)
+                        self.assertLessEqual(worst(bound, sent), budget)
+                        self.assertGreater(worst(bound, sent + 1), budget)
+
     def test_long_question_text_with_research_at_its_worst_case_keeps_the_forecast(self):
         """
         T1: a binary question with 4 text fields of 7,400 characters (SYNTHETIC), each research call billed its
@@ -792,6 +828,58 @@ class Money(LoopCase):
         self.assertEqual(one.stop_reason, "money")
         self.assertEqual(four.stop_reason, "money")
         self.assertLess(four.turns, one.turns)
+
+    def test_a_conditionals_last_part_is_sent_with_less_rather_than_refused(self):
+        """
+        C1, end to end: each research call books a SYNTHETIC US$0.105 until the money stops the research, then
+        each of the four finals is billed with its whole input bound as cache writes and 4,000 output tokens
+        (SYNTHETIC), about US$0.24 to 0.25 a part (c). That leaves part 4 about US$0.35 (m on fakes), under its
+        worst case at 10,000 output tokens, about US$0.37 (c). At a612d0b the meter refused part 4 and the
+        conditional got no forecast. Now parts 1 to 3 go out whole, part 4 goes out with the largest max_tokens
+        whose worst case fits the room less a parse, from the floor of 6,000 (e), and every final reserves the
+        worst case of the max_tokens it sends.
+        """
+        class WriteModel(ScriptedModel):
+            """Bills each final its whole input bound (expected_bound) as cache writes and 4,000 output tokens."""
+
+            def response(self, reply, kwargs):
+                if self.is_final(kwargs):
+                    bound = expected_bound(kwargs)
+                    reply.usage = (bound, 0, bound, 4000)
+                return super().response(reply, kwargs)
+
+        reserved = []
+        reserve = self.meter.reserve_call
+
+        def recording_reserve(amount, model, purpose):
+            if purpose == "shadow_final":
+                reserved.append((amount, self.meter.question_room()))
+            return reserve(amount, model, purpose)
+
+        self.meter.reserve_call = recording_reserve
+        model = WriteModel(then=lambda n: Reply(calls=[fetch(f"https://example.org/{n}")], cost="0.105"))
+        run = self.forecast(conditional_question(), model)
+        self.assertEqual(run.state.stop_reason, "money")
+        self.assertIsNotNone(run.answer)
+        self.assertEqual(sorted(run.answer.payloads), [5011, 5012, 5013, 5014])
+        self.assertEqual(self.spend_lines("call_refused"), [])
+        limits = LoopLimits()
+        sent = [request["max_tokens"] for request in model.final_requests]
+        self.assertEqual(sent[:3], [limits.final_max_tokens] * 3)
+        self.assertTrue(limits.final_floor_tokens <= sent[3] < limits.final_max_tokens, sent)
+        self.assertEqual([call["max_tokens"] for call in run.state.calls if call["purpose"] == "shadow_final"], sent)
+        self.assertEqual(len(reserved), 4)
+        for request, (amount, _) in zip(model.final_requests, reserved):
+            self.assertEqual(amount,
+                             worst_case_cached_call_cost(LOOP_MODEL, expected_bound(request), request["max_tokens"]))
+        # Part 4 at 10,000 would not fit at all (the meter refused it), and what it sends is the most that fits.
+        bound, room = expected_bound(model.final_requests[3]), reserved[3][1]
+        budget = room - limits.parse_reserve_usd
+        self.assertGreater(worst_case_cached_call_cost(LOOP_MODEL, bound, limits.final_max_tokens), room)
+        self.assertLessEqual(worst_case_cached_call_cost(LOOP_MODEL, bound, sent[3]), budget)
+        self.assertGreater(worst_case_cached_call_cost(LOOP_MODEL, bound, sent[3] + 1), budget)
+        booked = sum(Decimal(line["cap_basis_usd"]) for line in self.spend_lines())
+        self.assertLessEqual(booked, Decimal("1.50"))
 
     def test_paid_tools_run_only_while_the_forecast_fits(self):
         """
@@ -919,6 +1007,9 @@ class Money(LoopCase):
                     self.assertGreaterEqual(room, final_reserve_usd(context, live, finals, LoopLimits()))
                     self.assertEqual(text, live_answer(LIVE_PROMPT))
                     self.assertEqual(self.spend_lines("call_refused"), [])
+                    # The plan holds the first final's whole worst case, so it goes out whole (C1).
+                    self.assertEqual([request["max_tokens"] for request in model.final_requests],
+                                     [LoopLimits().final_max_tokens])
                     for message in tool_messages(conv.messages):
                         self.assertLessEqual(max_form_bytes(json.dumps(message["content"], ensure_ascii=False)),
                                              LoopLimits().result_bytes)
@@ -1463,10 +1554,11 @@ class Bounds(LoopCase):
         T3: the same run, then the final with a live prompt of real size (SYNTHETIC filler). Attempt 1 reports a
         count 200 under its bound, mostly read, and calls a tool, so attempt 2 reserves from that count. Its
         reservation is at least the worst case on its true input (c: attempt 1's count, the stray reply and its
-        answer), and the question's booked total stays under its cap: with a short stray reply, and with a
-        1,000-token one followed by an uncached attempt 2 of 10,000 output tokens.
+        answer) at the max_tokens it is sent with, and the question's booked total stays under its cap: with a
+        short stray reply, and with a 1,000-token one followed by an uncached attempt 2 that writes its whole
+        max_tokens (10,000, or less when the room holds less: C1).
         """
-        for name, completion, read_on_2, output_2 in (("short", 300, True, 300), ("long", 1_000, False, 10_000)):
+        for name, completion, read_on_2, output_2 in (("short", 300, True, 300), ("long", 1_000, False, None)):
             with self.subTest(name):
                 # A fresh meter and the class's complete_with for the dry run of each case.
                 self.meter = shadow_meter(log_path=f"out/dry-{name}.jsonl")
@@ -1475,7 +1567,7 @@ class Bounds(LoopCase):
                 limits = LoopLimits()
                 reserved = self.recording()
                 model = ScriptedModel(replies)
-                sent, counts = [], {}
+                sent, tokens, counts = [], [], {}
 
                 def final(prompt, n, completion=completion, read_on_2=read_on_2, output_2=output_2):
                     if n == 1:
@@ -1483,12 +1575,14 @@ class Bounds(LoopCase):
                         counts[1] = c1 + message_bound(unmarked(sent[-1][-1])) - 200
                         return Reply(calls=[search()], usage=(counts[1], counts[1] - 400, 400, completion))
                     cached = (counts[1] - 400, 400) if read_on_2 else (0, 0)
-                    return Reply(text=live_answer(prompt), usage=(counts[2], *cached, output_2))
+                    output = tokens[-1] if output_2 is None else output_2
+                    return Reply(text=live_answer(prompt), usage=(counts[2], *cached, output))
 
                 model.final = final
 
-                async def complete(meter, model=model, sent=sent, counts=counts, **kwargs):
+                async def complete(meter, model=model, sent=sent, tokens=tokens, counts=counts, **kwargs):
                     sent.append(kwargs["messages"])
+                    tokens.append(kwargs["max_tokens"])
                     if 1 in counts and 2 not in counts:
                         # (c) Attempt 2's true input: attempt 1's count, the stray reply and its answer.
                         stray, answer = (unmarked(message) for message in kwargs["messages"][-2:])
@@ -1503,8 +1597,8 @@ class Bounds(LoopCase):
                     pass
                 finals = [amount for amount, purpose in reserved if purpose == "shadow_final"]
                 self.assertEqual(len(finals), 2)
-                self.assertGreaterEqual(finals[1], worst_case_cached_call_cost(LOOP_MODEL, counts[2],
-                                                                               limits.final_max_tokens))
+                self.assertTrue(limits.final_floor_tokens <= tokens[-1] <= limits.final_max_tokens, tokens)
+                self.assertGreaterEqual(finals[1], worst_case_cached_call_cost(LOOP_MODEL, counts[2], tokens[-1]))
                 booked = self.meter.question_cost(main._question_tag(question).question_id).cap_basis
                 self.assertLessEqual(booked, self.meter.question_cap)
 

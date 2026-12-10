@@ -197,6 +197,10 @@ class LoopLimits:
     parse_reserve_usd: Decimal = Decimal("0.02")
     # What each further final turn of a conditional question is planned at.
     extra_final_usd: Decimal = Decimal("0.15")
+    # (e) The fewest max_tokens a final turn is sent with when the question's room cannot hold its worst case at
+    # final_max_tokens (final_max_tokens_for). A review's probe cut one reply of 5,497 tokens at a max_tokens of
+    # 4,846 (m on fakes), so the floor sits above that.
+    final_floor_tokens: int = 6000
 
 
 # ------------------------------------------------------------------ errors
@@ -638,10 +642,41 @@ def final_reserve_usd(bound: int, live_prompt_bound: int, n_finals: int, limits:
     (c) What the research leaves for the forecast, on the research's input
     bound and the live prompt's (L): the first final turn's worst case and
     its parse, and for a conditional each further final turn at
-    extra_final_usd (e) with its parse.
+    extra_final_usd (e) with its parse. Each further final reserves its own
+    true worst case when it runs, at the max_tokens the room then allows
+    (final_max_tokens_for).
     """
     first = worst_case_cached_call_cost(LOOP_MODEL, bound + live_prompt_bound, limits.final_max_tokens)
     return first + limits.parse_reserve_usd + (n_finals - 1) * (limits.extra_final_usd + limits.parse_reserve_usd)
+
+
+def final_max_tokens_for(bound: int, room: Decimal, limits: LoopLimits) -> int:
+    """
+    The max_tokens a final turn is sent with, on its input bound and the
+    question's room. It is final_max_tokens (10,000, m) when that worst case
+    fits the room less a parse (parse_reserve_usd, e). Else it is the largest
+    max_tokens from final_floor_tokens (6,000, e) whose worst case fits; and
+    when not even the floor's does, final_max_tokens again, so the meter
+    refuses the call as before. Whatever it returns, the call reserves the
+    true worst case of the max_tokens it sends. The research's plan holds the
+    first final's whole worst case on the live prompt's bound L
+    (final_reserve_usd), so a final goes out with less only when less is left
+    than the plan held: in practice a conditional's later part, or a later try.
+    """
+    budget = room - limits.parse_reserve_usd
+    if worst_case_cached_call_cost(LOOP_MODEL, bound, limits.final_max_tokens) <= budget:
+        return limits.final_max_tokens
+    low, high = limits.final_floor_tokens, limits.final_max_tokens - 1
+    if low > high or worst_case_cached_call_cost(LOOP_MODEL, bound, low) > budget:
+        return limits.final_max_tokens
+    # The worst case rises with max_tokens, so the largest that fits is found by halving [low, high].
+    while low < high:
+        middle = (low + high + 1) // 2
+        if worst_case_cached_call_cost(LOOP_MODEL, bound, middle) <= budget:
+            low = middle
+        else:
+            high = middle - 1
+    return low
 
 
 # ------------------------------------------------------------------ one model call
@@ -1305,13 +1340,15 @@ async def final_turn(
 ) -> str:
     """
     The forecast: a snapshot of the research with the live prompt added, the
-    same tools offered (so the cached prefix holds), max_tokens 10,000. Each
-    attempt reserves on its own input bound (the snapshot's anchors and
-    bytes, the live prompt included), and its call_record goes to `calls`
-    when given. A stray tool call gets FINAL_TOOL_REPLY for each call id and
-    one more call, whose bound may start from the stray reply's count; tool
-    calls a second time raise FinalTurnFailed. No text raises
-    main.EmptyForecast. No time left raises ModelTimedOut before any call.
+    same tools offered (so the cached prefix holds), max_tokens 10,000, or
+    less when the question's room cannot hold that (final_max_tokens_for).
+    Each attempt reserves on its own input bound (the snapshot's anchors and
+    bytes, the live prompt included) at the max_tokens it sends, and its
+    call_record goes to `calls` when given. A stray tool call gets
+    FINAL_TOOL_REPLY for each call id and one more call, whose bound may
+    start from the stray reply's count; tool calls a second time raise
+    FinalTurnFailed. No text raises main.EmptyForecast. No time left raises
+    ModelTimedOut before any call.
     """
     conv = research.snapshot()
     conv.messages.append({"role": "user", "content": prompt})
@@ -1324,11 +1361,15 @@ async def final_turn(
         upto = len(conv.messages)
         request = conv.request_messages()
         bound = conv.input_bound(schemas)
+        max_tokens = final_max_tokens_for(bound, meter.question_room(), limits)
+        if max_tokens < limits.final_max_tokens:
+            logger.warning(f"A final turn is sent with max_tokens {max_tokens} of {limits.final_max_tokens}: "
+                           "the question's room holds no more")
         response = await complete(
             meter,
             messages=request,
             tools=schemas,
-            max_tokens=limits.final_max_tokens,
+            max_tokens=max_tokens,
             input_bound=bound,
             limits=limits,
             purpose=FINAL_PURPOSE,
@@ -1342,7 +1383,7 @@ async def final_turn(
                 upto,
                 response,
                 schemas=schemas,
-                max_tokens=limits.final_max_tokens,
+                max_tokens=max_tokens,
                 request_bytes=g3_bytes(request),
                 bound=bound,
             )
@@ -1352,10 +1393,10 @@ async def final_turn(
         else:
             # For the record only: nothing is sent after this reply.
             _, _, reading, _ = measured_input(
-                response, model=LOOP_MODEL, max_tokens=limits.final_max_tokens, request_bytes=g3_bytes(request)
+                response, model=LOOP_MODEL, max_tokens=max_tokens, request_bytes=g3_bytes(request)
             )
         if calls is not None:
-            calls.append(call_record(FINAL_PURPOSE, bound, reading, response, limits.final_max_tokens))
+            calls.append(call_record(FINAL_PURPOSE, bound, reading, response, max_tokens))
         if not tool_calls:
             text = message.get("content")
             if not isinstance(text, str) or not text.strip():
