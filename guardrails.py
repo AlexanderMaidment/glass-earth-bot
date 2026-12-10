@@ -259,6 +259,85 @@ class GuardedNumericDistribution(NumericDistribution):
         ]
 
 
+# P2 (p2_numeric.py, behind GLASS_EARTH_P2_NUMERIC): the floors a P2 forecast keeps instead of the guardrail's
+# weights. Every step is at least the even share over the outcomes, and the share is never under
+# P2_EVEN_SPARE times Metaculus's least; at least P2_TAIL_FLOOR stays beyond each open bound.
+P2_EVEN_SPARE = 1.01
+P2_TAIL_FLOOR = 0.02
+
+
+def check_p2_cdf(cdf: Sequence[float], *, open_lower: bool, open_upper: bool, even_floor: float) -> None:
+    """
+    Raise ValueError unless a P2 CDF is one Metaculus accepts and it keeps P2's floors: every step at least
+    max(even_floor, P2_EVEN_SPARE x METACULUS_MIN_STEP) / outcomes, and, rounded to 10 places, at least Metaculus's
+    least; at most METACULUS_MAX_STEP / outcomes; exactly 0 at a closed lower bound and 1 at a closed upper bound;
+    and at an open bound, inside Metaculus's limits with at least P2_TAIL_FLOOR beyond it. check_cdf is the live
+    path's check and is not used here: its least step is the live guardrail's 5% share.
+    """
+    values = np.asarray(cdf, dtype=float)
+    if values.ndim != 1 or len(values) < 2:
+        raise ValueError("A CDF needs at least two points")
+    if not np.all(np.isfinite(values)) or values.min() < 0 or values.max() > 1:
+        raise ValueError("A CDF's values must lie between 0 and 1")
+    floor = float(even_floor)
+    if not math.isfinite(floor) or not 0 <= floor < 1:
+        raise ValueError("The even floor must be a share from 0 to under 1")
+    outcomes = len(values) - 1
+    steps = np.diff(values)
+    least = max(floor, P2_EVEN_SPARE * METACULUS_MIN_STEP) / outcomes
+    if steps.min() < least - CDF_TOLERANCE:
+        raise ValueError(f"A step of {steps.min():.6g} is under P2's least, {least:.6g}")
+    if round(float(steps.min()), 10) < round(METACULUS_MIN_STEP / outcomes, 10):
+        raise ValueError("A step is under Metaculus's least")
+    most = METACULUS_MAX_STEP / outcomes
+    if steps.max() > most + CDF_TOLERANCE:
+        raise ValueError(f"A step of {steps.max():.6g} is over Metaculus's limit, {most:.6g}")
+    if open_lower:
+        if not P2_TAIL_FLOOR - CDF_TOLERANCE <= values[0] <= 1 - METACULUS_OPEN_BOUND_MIN:
+            raise ValueError(f"The CDF at the open lower bound, {values[0]}, is outside the limits")
+    elif values[0] != 0.0:
+        raise ValueError(f"The CDF at a closed lower bound must be 0, not {values[0]}")
+    if open_upper:
+        if not (1 - values[-1] >= P2_TAIL_FLOOR - CDF_TOLERANCE and values[-1] >= METACULUS_OPEN_BOUND_MIN):
+            raise ValueError(f"The CDF at the open upper bound, {values[-1]}, is outside the limits")
+    elif values[-1] != 1.0:
+        raise ValueError(f"The CDF at a closed upper bound must be 1, not {values[-1]}")
+
+
+class P2NumericDistribution(GuardedNumericDistribution):
+    """
+    A P2 forecast (p2_numeric.py): one member's, or the members' pooled one. Like its parent, its declared
+    percentiles are the whole CDF that is submitted, one for each point of the question's grid, and get_cdf returns
+    them as they are. Its check is check_p2_cdf, not check_cdf: the validator below has the parent's name, so it
+    takes the parent's place. even_floor is the even share actually used; member_heights is the CDF before the
+    floors (for a pooled forecast, the members' mean); members is how many forecasts it holds.
+    """
+
+    even_floor: float
+    member_heights: list[float] | None = None
+    members: int = 1
+
+    @model_validator(mode="after")
+    def check_guarded_cdf(self) -> P2NumericDistribution:
+        if self.cdf_size is None or len(self.declared_percentiles) != self.cdf_size:
+            raise ValueError("A guarded CDF needs one point for each point of the question's grid")
+        check_p2_cdf(
+            [point.percentile for point in self.declared_percentiles],
+            open_lower=self.open_lower_bound,
+            open_upper=self.open_upper_bound,
+            even_floor=self.even_floor,
+        )
+        return self
+
+
+def grid_locations(distribution: Any, size: int) -> list[float]:
+    """
+    The question's grid as forecasting-tools lays it out for every CDF: the same location formula guard_numeric
+    uses, read from any object with lower_bound, upper_bound and zero_point.
+    """
+    return [NumericDistribution._cdf_location_to_nominal_location(distribution, i / (size - 1)) for i in range(size)]
+
+
 def guard_numeric(distribution: NumericDistribution) -> GuardedNumericDistribution:
     """
     The numeric guardrail on a combined numeric, discrete or date forecast.

@@ -13,8 +13,11 @@ copied here whole. Added for the Spring plan's section 1.7 (the P2 changes, each
 - member_problem and answer_problem (check_stated, units_slip, with_tails and range_check): the checks that lead to
   one re-ask of the model; settle_kinds: which answer a member keeps after it.
 
-NOT wired into main.py: nothing the live bot does has changed. The re-ask itself, the eleven-percentile prompt, the
-latest value in the prompt and the pooled forecast are still to build. Tested on synthetic numbers only.
+- parse_numeric_answer: reads a member's eleven percentiles and its chance beyond each open bound from its own text,
+  with no parsing model. plain_number writes every number that goes into a prompt, never with an exponent.
+
+Wired into main.py through p2_numeric.py, behind GLASS_EARTH_P2_NUMERIC (off by default). The latest value in the prompt
+is still to build. Tested on synthetic numbers only.
 
 The live bot asks for six percentiles, each strictly above the last, and joins them with straight lines. That cannot say
 "70% on exactly 3" for a question whose answer is a whole number, and it invents the tails beyond the 10th and 90th. This
@@ -34,8 +37,10 @@ Metaculus's own limits are met and checked last. No numpy: the numbers are few a
 from __future__ import annotations
 
 import math
+import re
 from bisect import bisect_right
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Mapping, Sequence
 
 CONTINUOUS_POINTS = 201
@@ -79,6 +84,27 @@ class DistributionError(ValueError):
 
 def _finite(value: object) -> bool:
     return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+
+
+# A number written into a prompt keeps this many significant digits.
+PLAIN_DIGITS = 12
+
+
+def plain_number(value: float) -> str:
+    """
+    A number as a prompt shows it: rounded to PLAIN_DIGITS significant digits, the shortest decimal that gives it back,
+    never an exponent (the prompt itself says never to use scientific notation), and a whole number without ".0".
+    5000000 is "5000000", not "5e+06".
+    """
+    if not _finite(value):
+        raise DistributionError("Only a finite number can be written into a prompt")
+    if value == 0:
+        return "0"
+    rounded = float(f"{float(value):.{PLAIN_DIGITS}g}")
+    out = format(Decimal(repr(rounded)), "f")
+    if "." in out:
+        out = out.rstrip("0").rstrip(".")
+    return out
 
 
 @dataclass(frozen=True)
@@ -272,16 +298,16 @@ def cdf_from_percentiles(stated: Mapping[int, float], grid: Grid) -> list[float]
     held = []
     for p, v in pairs:
         if b.zero_point is not None and v <= b.zero_point:
-            raise DistributionError(f"{v:g} is at or below the scale's zero point")
+            raise DistributionError(f"{plain_number(v)} is at or below the scale's zero point")
         # The hundredth is of the question's own scale: on a log scale a hundredth of the range is many steps of it.
         place = grid.location(v)
         if not b.open_lower and place < 0:
             if place < -0.01:
-                raise DistributionError(f"{v:g} is below the closed lower bound {b.lower:g}")
+                raise DistributionError(f"{plain_number(v)} is below the closed lower bound {plain_number(b.lower)}")
             v = b.lower
         if not b.open_upper and place > 1:
             if place > 1.01:
-                raise DistributionError(f"{v:g} is above the closed upper bound {b.upper:g}")
+                raise DistributionError(f"{plain_number(v)} is above the closed upper bound {plain_number(b.upper)}")
             v = b.upper
         held.append((p, v))
     if all(v > b.upper for _, v in held) or all(v < b.lower for _, v in held):
@@ -595,11 +621,11 @@ def units_check(median: float, bounds: Bounds, latest: float | None = None) -> s
     if isinstance(median, bool) or not isinstance(median, (int, float)) or not math.isfinite(median):
         return "the median is not a number"
     if median < bounds.lower or median > bounds.upper:
-        return f"the median {median:g} is outside the question's range, {bounds.lower:g} to {bounds.upper:g}"
+        return f"the median {plain_number(median)} is outside the question's range, {plain_number(bounds.lower)} to {plain_number(bounds.upper)}"
     if latest is not None and math.isfinite(latest) and latest != 0 and median != 0:
         ratio = abs(median / latest)
         if ratio >= UNITS_FACTOR or ratio <= 1 / UNITS_FACTOR:
-            return f"the median {median:g} is {ratio:g} times the latest value, {latest:g}"
+            return f"the median {plain_number(median)} is {plain_number(ratio)} times the latest value, {plain_number(latest)}"
     return None
 
 
@@ -634,9 +660,9 @@ def answer_format(bounds: Bounds) -> str:
     lines = ["Unit: (the unit your numbers are in, as the question states it)"]
     lines += [f"Percentile {p}: XX" for p in PERCENTILES]
     if bounds.open_lower:
-        lines.append(f"Probability below {bounds.lower:g}: XX%")
+        lines.append(f"Probability below {plain_number(bounds.lower)}: XX%")
     if bounds.open_upper:
-        lines.append(f"Probability above {bounds.upper:g}: XX%")
+        lines.append(f"Probability above {plain_number(bounds.upper)}: XX%")
     return "\n".join(lines)
 
 
@@ -675,7 +701,7 @@ def with_tails(
             continue
         p = same[0]
         if not abs(grid.location(out[p]) - grid.location(bound)) <= 0.01:
-            raise DistributionError(f"The stated probability {side} {bound:g} contradicts the stated {p:g}th percentile")
+            raise DistributionError(f"The stated probability {side} {plain_number(bound)} contradicts the stated {plain_number(p)}th percentile")
         out[p] = bound
     return out
 
@@ -700,12 +726,12 @@ def units_slip(
     if latest is not None and math.isfinite(latest) and latest != 0 and median != 0:
         ratio = abs(median / latest)
         if ratio >= UNITS_LATEST_FACTOR or ratio <= 1 / UNITS_LATEST_FACTOR:
-            return f"the median {median:g} is {ratio:g} times the latest value, {latest:g}"
+            return f"the median {plain_number(median)} is {plain_number(ratio)} times the latest value, {plain_number(latest)}"
     largest = max(abs(bounds.lower), abs(bounds.upper))
     if abs(median) >= UNITS_FACTOR * largest:
-        return f"the median {median:g} is {abs(median) / largest:g} times the largest value in the question's range"
+        return f"the median {plain_number(median)} is {plain_number(abs(median) / largest)} times the largest value in the question's range"
     if bounds.lower > 0 and 0 < median <= bounds.lower / UNITS_FACTOR:
-        return f"the median {median:g} is under a thousandth of the question's lower bound, {bounds.lower:g}"
+        return f"the median {plain_number(median)} is under a thousandth of the question's lower bound, {plain_number(bounds.lower)}"
     if bounds.zero_point is None:
         # On a linear scale a value from inside the range, times 1,000, can still be under 1,000 times the upper
         # bound (250 in a range of 0 to 500 becomes 250,000). It is far outside all the same.
@@ -713,15 +739,15 @@ def units_slip(
         beyond = max(median - bounds.upper, bounds.lower - median)
         if beyond >= UNITS_WIDTHS * width:
             return (
-                f"the median {median:g} lies {beyond / width:g} times the width of the question's range "
-                f"beyond it ({bounds.lower:g} to {bounds.upper:g})"
+                f"the median {plain_number(median)} lies {plain_number(beyond / width)} times the width of the question's range "
+                f"beyond it ({plain_number(bounds.lower)} to {plain_number(bounds.upper)})"
             )
     if percent and values is not None and bounds.lower >= 0 and bounds.upper >= PERCENT_RANGE_LEAST:
         numbers = [float(v) for v in values]
         if numbers and all(0.0 <= v <= 1.0 for v in numbers):
             return (
                 "every value is between 0 and 1, but the question's unit is percent and its range runs to "
-                f"{bounds.upper:g}"
+                f"{plain_number(bounds.upper)}"
             )
     return None
 
@@ -798,11 +824,11 @@ def reask_text(problem: tuple[str, str], bounds: Bounds, latest: float | None = 
 
     lines = [
         f"There is a problem with your answer: {problem[1]}.",
-        f"The question's range is {bounds.lower:g} ({side(bounds.open_lower)}) to {bounds.upper:g} "
+        f"The question's range is {plain_number(bounds.lower)} ({side(bounds.open_lower)}) to {plain_number(bounds.upper)} "
         f"({side(bounds.open_upper)})" + (f", in {unit}." if unit else "."),
     ]
     if latest is not None and math.isfinite(latest):
-        lines.append(f"The latest value is {latest:g}.")
+        lines.append(f"The latest value is {plain_number(latest)}.")
     lines.append(
         "Check the unit and the scale, then give your answer again in the same format. "
         "If you still hold your first answer after checking, repeat it."
@@ -894,10 +920,10 @@ def discrete_answer_format(grid: Grid) -> str:
     if bounds.inbound_outcome_count is None or grid.outcomes > PMF_MAX_OUTCOMES:
         raise DistributionError(f"A probability for each outcome is asked for up to {PMF_MAX_OUTCOMES} outcomes only")
     values = grid.outcome_values()
-    lines = [f"Below {values[0]:g}: XX%"] if bounds.open_lower else []
-    lines += [f"{value:g}: XX%" for value in values]
+    lines = [f"Below {plain_number(values[0])}: XX%"] if bounds.open_lower else []
+    lines += [f"{plain_number(value)}: XX%" for value in values]
     if bounds.open_upper:
-        lines.append(f"Above {values[-1]:g}: XX%")
+        lines.append(f"Above {plain_number(values[-1])}: XX%")
     return "\n".join(lines)
 
 
@@ -965,3 +991,130 @@ def mass_at(cdf: Sequence[float], outcome: float | str, grid: Grid) -> float:
     if cell == len(cdf):
         return 1.0 - cdf[-1]
     return cdf[cell] - cdf[cell - 1]
+
+
+# ------------------------------------------------------------ reading a member's answer (P2, part 2)
+
+
+@dataclass(frozen=True)
+class Answer:
+    """
+    A member's answer as read from its own text: stated (percentile to value, in the question's unit), pmf (one
+    probability an outcome, part 4), below and above (the chance beyond an open bound, as a fraction) and problem (a
+    kind from PROBLEM_KINDS and a message holding the model's own numbers, or None). The Unit line is never kept.
+    """
+
+    stated: dict[int, float] | None
+    pmf: list[float] | None
+    below: float | None
+    above: float | None
+    problem: tuple[str, str] | None
+
+
+# Words of scale that must not follow a number: the answer is asked for in the question's own unit.
+_SCALE_WORDS = re.compile(r"\b(thousand|million|billion|trillion|k|m|mn|mm|bn|b|t|tn)\b", re.IGNORECASE)
+# A value: a sign and a currency sign in either order, digits (with thousands commas in groups of 3), decimals, an
+# exponent, then an optional percent sign, then the rest of the line.
+_VALUE = re.compile(
+    r"^(?P<head>[+\-$\u20ac\u00a3\s]*)"
+    r"(?P<digits>\d{1,3}(?:,\d{3})+|\d+)(?P<decimals>\.\d+)?(?P<exponent>[eE][+\-]?\d+)?"
+    r"\s*(?P<percent>%?)(?P<rest>.*)$"
+)
+_PERCENTILE_LINE = re.compile(r"^percentile\s+(\d+)\s*:\s*(.*)$", re.IGNORECASE)
+_TAIL_LINE = re.compile(r"^probability\s+(below|above)\b[^:]*:\s*(.*)$", re.IGNORECASE)
+_UNIT_LINE = re.compile(r"^unit\s*:", re.IGNORECASE)
+_QUOTES = "\"'`\u201c\u201d\u2018\u2019"
+_BULLET = re.compile(r"^[-*\u2022]\s+")
+
+
+def _clean_line(line: str) -> str:
+    """A line without its bullet, its markdown markers and the quote marks or backticks at either end."""
+    s = line.strip().strip(_QUOTES).strip()
+    s = _BULLET.sub("", s)
+    s = s.replace("**", "").replace("__", "")
+    return s.strip().strip(_QUOTES).strip()
+
+
+def _read_value(text: str) -> float | None:
+    """A plain number with nothing after it but words that are not a scale, or None."""
+    found = _VALUE.match(text.strip())
+    if found is None:
+        return None
+    head = found.group("head").replace(" ", "")
+    signs = [c for c in head if c in "+-"]
+    currencies = [c for c in head if c not in "+-"]
+    if len(signs) > 1 or len(currencies) > 1:
+        return None
+    rest = found.group("rest")
+    if any(c.isdigit() for c in rest) or _SCALE_WORDS.search(rest):
+        return None
+    number = found.group("digits").replace(",", "") + (found.group("decimals") or "") + (found.group("exponent") or "")
+    value = float(number)
+    if signs == ["-"]:
+        value = -value
+    return value if math.isfinite(value) else None
+
+
+def _read_percent(text: str) -> tuple[float | None, str | None]:
+    """A probability written as a percent: (the fraction, None), or (None, what is wrong with it)."""
+    found = _VALUE.match(text.strip())
+    if found is None or not found.group("percent"):
+        return None, "give each probability as a percent such as 3%"
+    head = found.group("head").replace(" ", "")
+    rest = found.group("rest")
+    if head not in ("", "+", "-") or any(c.isdigit() for c in rest):
+        return None, "give each probability as a percent such as 3%"
+    value = float(found.group("digits").replace(",", "") + (found.group("decimals") or "") + (found.group("exponent") or ""))
+    if head == "-" and value != 0:
+        return None, "give each probability as a percent such as 3%"
+    if not math.isfinite(value) or value >= 100:
+        return None, "a probability beyond a bound must be under 100%"
+    return value / 100, None
+
+
+def parse_numeric_answer(text: str, bounds: Bounds) -> Answer:
+    """
+    A member's eleven percentiles and its chance beyond each open bound, read from the end of its own text. Each line is
+    cleaned first (_clean_line); labels match in any case; the last line of each kind wins; a percentile not in
+    PERCENTILES and a probability line for a closed bound are ignored; the Unit line is read and dropped. The problem is
+    the first one found, in the order of PERCENTILES, then below, then above. with_tails and member_problem come after
+    (answer_problem).
+    """
+    found: dict[int, str] = {}
+    tails: dict[str, str] = {}
+    for line in str(text).splitlines():
+        s = _clean_line(line)
+        percentile = _PERCENTILE_LINE.match(s)
+        if percentile is not None:
+            p = int(percentile.group(1))
+            if p in PERCENTILES:
+                found[p] = percentile.group(2)
+            continue
+        tail = _TAIL_LINE.match(s)
+        if tail is not None:
+            side = tail.group(1).lower()
+            if (side == "below" and bounds.open_lower) or (side == "above" and bounds.open_upper):
+                tails[side] = tail.group(2)
+            continue
+        if _UNIT_LINE.match(s):
+            continue
+    stated: dict[int, float] = {}
+    for p in PERCENTILES:
+        if p not in found:
+            return Answer(None, None, None, None, ("invalid", f"Percentile {p} is missing"))
+        value = _read_value(found[p])
+        if value is None:
+            return Answer(
+                None, None, None, None,
+                ("invalid", f"Percentile {p} has words after its number; give plain numbers in the question's unit"),
+            )
+        stated[p] = value
+    read: dict[str, float | None] = {"below": None, "above": None}
+    for side in ("below", "above"):
+        if side in tails:
+            value, wrong = _read_percent(tails[side])
+            if wrong is not None:
+                return Answer(None, None, None, None, ("invalid", wrong))
+            read[side] = value
+    return Answer(stated, None, read["below"], read["above"], None)
+

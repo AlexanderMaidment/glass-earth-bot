@@ -229,7 +229,9 @@ def ledger_entry(
     forecasts; `final_forecast` is exactly what Metaculus was sent. A dry run
     writes this line as it is; a live run seals it (sealed_ledger.seal_entry),
     and every field here must be listed in sealed_ledger.RECORD_FIELDS or
-    sealed_ledger.WITHHELD_FIELDS.
+    sealed_ledger.WITHHELD_FIELDS. An optional field
+    (sealed_ledger.OPTIONAL_RECORD_FIELDS) is written only when the context
+    has it, so a line without it is exactly as before.
     """
     server = os.getenv("GITHUB_SERVER_URL")
     repository = os.getenv("GITHUB_REPOSITORY")
@@ -239,7 +241,7 @@ def ledger_entry(
         if server and repository and run_id
         else None
     )
-    return {
+    entry = {
         "ledger_version": LEDGER_VERSION,
         "recorded_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "question_id": question_id,
@@ -268,3 +270,7 @@ def ledger_entry(
         "code_commit": os.getenv("GITHUB_SHA"),
         "run_url": run_url,
     }
+    # P2's note (p2_numeric.question_note), only for a question P2 was asked about.
+    if context.get("p2") is not None:
+        entry["p2"] = context["p2"]
+    return entry

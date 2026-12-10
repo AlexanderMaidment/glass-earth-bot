@@ -65,6 +65,8 @@ ALLOWED_STARTS = (
     "Second lab: ",
     # The connection retry switch (main.connection_retry_text, L4): on or off.
     "Connection retry: ",
+    # The P2 switch (p2_numeric.p2_text): its mode, setting names and a share, no content.
+    "P2 numeric: ",
     "OpenRouter credit left on the bot's key: ",
     # The runway warning (credit.py, L6): amounts and days only.
     "OpenRouter credit runs short: ",

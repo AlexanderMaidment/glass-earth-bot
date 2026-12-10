@@ -28,6 +28,15 @@ of one here by hand. Earlier changes are in the git history and LESSONS.md.
   answer. Found while looking into question
   47348, which got no forecast on 14 December. Prompt text and models
   unchanged.
+- 2026-12-10 (fingerprint 039af4bf9a50): P2 numeric, built behind
+  GLASS_EARTH_P2_NUMERIC and off by default, so every forecast is as before.
+  When it is on, a numeric question asks for eleven percentiles, from the
+  1st to the 99th, and the chance beyond each open bound; the bot reads the
+  answer itself, with no parsing model, and asks once more about an answer
+  it cannot use; the members are combined by their mean, with an even share
+  and at least 2% beyond each open bound; any failure falls back to the
+  six-percentile path. With the value shadow it asks both and posts the
+  six-percentile forecast.
 - 2026-12-08 (fingerprint 51353f0de46f): Phase 0 guards. Every forecast
   prompt (binary, multiple choice, numeric, date) and the research prompt
   now hold the resolution criteria, the fine print and today's date in UTC;

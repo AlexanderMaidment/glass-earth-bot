@@ -99,6 +99,7 @@ KINDS: dict[str, tuple[str, str]] = {
     # GLASS_EARTH_MAX_FAILED_RUNS: a question that failed in that many runs
     # is not tried again.
     "question_given_up": ("error", "Question given up after failing in several runs"),
+    "p2_fell_back": ("warning", "Numeric answer not used and the six percentile path forecast it"),
 }
 
 # Kinds raised at most once per UTC day for the same detail. A season with no

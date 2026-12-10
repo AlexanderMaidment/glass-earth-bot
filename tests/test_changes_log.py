@@ -16,8 +16,9 @@ import check_changes  # noqa: E402
 
 MAIN = (ROOT / "main.py").read_text(encoding="utf-8")
 ROUTING = (ROOT / "routing.py").read_text(encoding="utf-8")
+NUMERIC = (ROOT / "numeric.py").read_text(encoding="utf-8")
 CHANGES = (ROOT / "CHANGES.md").read_text(encoding="utf-8")
-TODAY = check_changes.fingerprint(MAIN, ROUTING)
+TODAY = check_changes.fingerprint(MAIN, ROUTING, NUMERIC)
 
 
 def changed(text: str, old: str, new: str) -> str:
@@ -33,7 +34,7 @@ class ChangeLogTests(unittest.TestCase):
 
     def test_a_changed_prompt_with_no_log_line_fails_and_a_dated_line_passes(self):
         main = changed(MAIN, "You are a professional forecaster.", "You are a careful professional forecaster.")
-        new = check_changes.fingerprint(main, ROUTING)
+        new = check_changes.fingerprint(main, ROUTING, NUMERIC)
         self.assertNotEqual(new, TODAY)
         ok, message = check_changes.check(CHANGES, new)
         self.assertFalse(ok)
@@ -82,8 +83,8 @@ class ChangeLogTests(unittest.TestCase):
         }
         for name, (main, routing) in cases.items():
             with self.subTest(name):
-                self.assertNotEqual(check_changes.fingerprint(main, routing), TODAY)
-                self.assertFalse(check_changes.check(CHANGES, check_changes.fingerprint(main, routing))[0])
+                self.assertNotEqual(check_changes.fingerprint(main, routing, NUMERIC), TODAY)
+                self.assertFalse(check_changes.check(CHANGES, check_changes.fingerprint(main, routing, NUMERIC))[0])
 
     def test_comments_docstrings_line_endings_and_other_code_do_not_count(self):
         cases = {
@@ -102,7 +103,32 @@ class ChangeLogTests(unittest.TestCase):
         for name, main in cases.items():
             with self.subTest(name):
                 self.assertNotEqual(main, MAIN)
-                self.assertEqual(check_changes.fingerprint(main, ROUTING), TODAY)
+                self.assertEqual(check_changes.fingerprint(main, ROUTING, NUMERIC), TODAY)
+
+    def test_a_changed_numeric_prompt_helper_fails_too(self):
+        """numeric.py's text in P2's prompt counts; the rest of numeric.py does not."""
+        for old, new in (
+            ('lines += [f"Percentile {p}: XX" for p in PERCENTILES]', 'lines += [f"Percentile {p}: YY" for p in PERCENTILES]'),
+            ('f"There is a problem with your answer: {problem[1]}."', 'f"There is a problem: {problem[1]}."'),
+            ("PERCENTILES = (1, 5, 10, 20, 35, 50, 65, 80, 90, 95, 99)", "PERCENTILES = (1, 5, 10, 20, 50, 80, 90, 95, 99)"),
+            ("PLAIN_DIGITS = 12", "PLAIN_DIGITS = 15"),
+        ):
+            with self.subTest(old=old):
+                self.assertIn(old, NUMERIC)
+                changed_numeric = NUMERIC.replace(old, new)
+                new_print = check_changes.fingerprint(MAIN, ROUTING, changed_numeric)
+                self.assertNotEqual(new_print, TODAY)
+                self.assertFalse(check_changes.check(CHANGES, new_print)[0])
+        # A change outside the prompt helpers, and a comment, leave it as it is.
+        for old, new in (
+            ("TAIL_FLOOR = 0.02", "TAIL_FLOOR = 0.03"),
+            ("def plain_number(value: float) -> str:", "def plain_number(value: float) -> str:  # a comment"),
+        ):
+            with self.subTest(old=old):
+                self.assertIn(old, NUMERIC)
+                self.assertEqual(check_changes.fingerprint(MAIN, ROUTING, NUMERIC.replace(old, new)), TODAY)
+        names = [name for name, _ in check_changes.prompt_functions(NUMERIC, check_changes.NUMERIC_PROMPT_HELPERS)]
+        self.assertEqual(sorted(names), sorted(check_changes.NUMERIC_PROMPT_HELPERS))
 
     def test_the_prompt_functions_found_include_every_forecast_and_research_prompt(self):
         names = [name for name, _ in check_changes.prompt_functions(MAIN)]

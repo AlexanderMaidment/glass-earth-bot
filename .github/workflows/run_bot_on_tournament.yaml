@@ -155,6 +155,8 @@ jobs:
           # L4: true tries a dropped connection again after 5 and 20 seconds;
           # each failed try is booked at its worst case. Unset or false: off.
           GLASS_EARTH_CONNECTION_RETRY: ${{ vars.GLASS_EARTH_CONNECTION_RETRY }}
+          # P2 numeric: true asks for eleven percentiles, shadow asks beside today's path and never posts. Unset or false: off.
+          GLASS_EARTH_P2_NUMERIC: ${{ vars.GLASS_EARTH_P2_NUMERIC }}
       - name: Commit the forecast ledger and spend record
         # Runs even if the bot step failed, so forecasts submitted and money
         # spent before the failure are still recorded, and so is the day a

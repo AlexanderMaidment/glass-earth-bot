@@ -1,0 +1,308 @@
+"""
+P2 numeric: a numeric question's members asked for eleven percentiles and the chance beyond each open bound, read
+by the bot itself (numeric.parse_numeric_answer, no parsing model), asked once more about an answer it cannot use,
+and submitted as a CDF with P2's floors (numeric.to_submission_p2) instead of the six-percentile path's.
+
+The switch is GLASS_EARTH_P2_NUMERIC: unset, blank or false is off, and nothing here runs; true is on; shadow asks
+P2 beside the six-percentile path and records what it would have sent, never posting it. Any failure on the way
+ends in the six-percentile path's forecast (main.py). This module never imports main.py.
+
+What the ledger gets (question_note) is numbers and fixed words only: never the question's text, its unit or the
+model's text. A problem message holds the model's own numbers and goes into the re-ask only.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from dataclasses import dataclass
+from typing import Any, Awaitable, Callable, Sequence
+
+from forecasting_tools import DateQuestion, DiscreteQuestion, MetaculusQuestion, NumericQuestion, Percentile
+
+import numeric
+from guardrails import P2NumericDistribution, grid_locations
+from spend import SpendCapReached
+
+P2_ENV = "GLASS_EARTH_P2_NUMERIC"
+P2_FLOOR_ENV = "GLASS_EARTH_P2_EVEN_FLOOR"
+MODES = ("off", "on", "shadow")
+NOTE_VERSION = 1
+# A member's result and, when it is not used, why (the ledger note's fixed words).
+RESULTS = ("used", "fell_back", "skipped")
+REASONS = ("invalid", "units", "floors", "check", "call", "empty", "cap", "late", "room", "stood_down")
+
+
+class P2SettingError(ValueError):
+    """A P2 setting holds a value it cannot take."""
+
+
+def p2_mode_from_env(override: str | None = None) -> str:
+    """GLASS_EARTH_P2_NUMERIC as "off", "on" or "shadow": false, true or shadow in any case, spaces trimmed; unset or blank is off."""
+    raw = override if override is not None else os.getenv(P2_ENV)
+    if raw is None or not str(raw).strip():
+        return "off"
+    value = str(raw).strip().lower()
+    if value == "false":
+        return "off"
+    if value == "true":
+        return "on"
+    if value == "shadow":
+        return "shadow"
+    raise P2SettingError(f"{P2_ENV} must be true, false or shadow, but it is {raw!r}. Leave it unset for off.")
+
+
+def _percent(fraction: float) -> str:
+    return f"{round(fraction * 100, 2):g}%"
+
+
+def p2_text(mode: str, even_floor: float | None = None) -> str:
+    """The startup line for the switch."""
+    if mode == "off":
+        return f"P2 numeric: off ({P2_ENV}). Numeric and discrete questions use the six-percentile path, as before."
+    share = numeric.even_share(numeric.EVEN_FLOOR_DEFAULT if even_floor is None else even_floor)
+    if mode == "on":
+        return (
+            f"P2 numeric: on ({P2_ENV}): numeric questions ask for eleven percentiles, with {_percent(share)} "
+            "spread evenly; any failure uses the six-percentile path."
+        )
+    if mode == "shadow":
+        return f"P2 numeric: shadow ({P2_ENV}): P2 is asked beside the six-percentile path and recorded, never posted."
+    raise P2SettingError(f"Unknown P2 mode {mode!r}")
+
+
+def bounds_for(question: MetaculusQuestion) -> tuple[numeric.Bounds | None, str | None]:
+    """
+    The question's range as numeric.Bounds, or None and why: "date" (dates keep their own path), "type" (not a
+    continuous numeric question; discrete is part 4), "grid" (not the 201-point grid) or "bounds" (no valid range).
+    lower_bound and upper_bound are the question's actual bounds, the scale's range_min and range_max.
+    """
+    if isinstance(question, DateQuestion):
+        return None, "date"
+    if not isinstance(question, NumericQuestion) or isinstance(question, DiscreteQuestion):
+        return None, "type"
+    if question.cdf_size != numeric.CONTINUOUS_POINTS:
+        return None, "grid"
+    try:
+        bounds = numeric.Bounds(
+            float(question.lower_bound),
+            float(question.upper_bound),
+            bool(question.open_lower_bound),
+            bool(question.open_upper_bound),
+            zero_point=None if question.zero_point is None else float(question.zero_point),
+            inbound_outcome_count=None,
+        )
+    except (numeric.DistributionError, TypeError, ValueError):
+        return None, "bounds"
+    return bounds, None
+
+
+def percent_unit(text: str | None) -> bool:
+    """Whether a question's unit is percent."""
+    unit = (text or "").strip().lower()
+    return "%" in unit or "percent" in unit
+
+
+def caused_by_cap(error: BaseException) -> bool:
+    """Whether the daily cap's refusal is this error or anywhere in what caused it."""
+    seen = 0
+    item: BaseException | None = error
+    while item is not None and seen < 10:
+        if isinstance(item, SpendCapReached):
+            return True
+        if isinstance(item, BaseExceptionGroup) and any(caused_by_cap(inner) for inner in item.exceptions):
+            return True
+        item, seen = item.__cause__ or item.__context__, seen + 1
+    return False
+
+
+def member_note(
+    member: int,
+    *,
+    result: str,
+    reason: str | None = None,
+    answer: numeric.Answer | None = None,
+    asked_again: bool = False,
+    first_problem: str | None = None,
+) -> dict[str, Any]:
+    """One member's part of the ledger note: the answer as read (numbers only) and what became of it."""
+    if result not in RESULTS or (reason is not None and reason not in REASONS):
+        raise ValueError(f"Unknown result {result!r} or reason {reason!r}")
+    stated = None
+    if answer is not None and answer.stated is not None:
+        stated = [[p, float(v)] for p, v in sorted(answer.stated.items())]
+    return {
+        "member": member,
+        "stated": stated,
+        "pmf": list(answer.pmf) if answer is not None and answer.pmf is not None else None,
+        "below": answer.below if answer is not None else None,
+        "above": answer.above if answer is not None else None,
+        "asked_again": asked_again,
+        "first_problem": first_problem,
+        "result": result,
+        "reason": reason,
+    }
+
+
+@dataclass
+class MemberResult:
+    """
+    One member's P2 forecast. used: whether it stands; heights: its CDF before the floors; submission: its own CDF
+    with the floors; reasoning: the answer that was used; note: its part of the ledger note; stand_down: the type of
+    an error from a call that was not the cap's refusal (P2 stands down for the run), else None.
+    """
+
+    used: bool
+    heights: list[float] | None
+    submission: list[float] | None
+    reasoning: str | None
+    note: dict[str, Any]
+    stand_down: str | None = None
+
+
+def read_answer(
+    text: str, grid: numeric.Grid, *, percent: bool
+) -> tuple[numeric.Answer, dict[float, float] | None, tuple[str, str] | None]:
+    """The answer as read, its points with the stated tails (None when it cannot be used) and its problem."""
+    answer = numeric.parse_numeric_answer(text, grid.bounds)
+    if answer.problem is not None or answer.stated is None:
+        return answer, None, answer.problem
+    points, problem = numeric.answer_problem(
+        answer.stated, grid, below=answer.below, above=answer.above, percent=percent
+    )
+    return answer, points, problem
+
+
+async def ask_member(
+    ask: Callable[[Any], Awaitable[str]],
+    prompt: str,
+    grid: numeric.Grid,
+    *,
+    member: int,
+    even_floor: float,
+    percent: bool,
+    unit_text: str | None,
+    may_reask: Callable[[], bool],
+    stands_down: Callable[[BaseException], bool] = lambda error: not caused_by_cap(error),
+) -> MemberResult:
+    """
+    One member's P2 forecast. The first call's exception propagates (the caller notes it). An answer with a problem
+    is asked about once, when may_reask() allows: the prompt, the first answer and the re-ask, as three messages. An
+    exception from the re-ask counts as an invalid second answer, and stands P2 down when stands_down(error).
+    settle_kinds picks the answer; its CDF gets P2's floors (to_submission_p2), and a refusal there is "floors".
+    """
+    first = await ask(prompt)
+    answer, points, problem = read_answer(first, grid, percent=percent)
+    first_kind = problem[0] if problem is not None else None
+    asked_again = False
+    second_answer: numeric.Answer | None = None
+    second_points: dict[float, float] | None = None
+    second_problem: tuple[str, str] | None = None
+    second_text: str | None = None
+    stand_down: str | None = None
+    if problem is not None and may_reask():
+        asked_again = True
+        reask = numeric.reask_text(problem, grid.bounds, latest=None, unit=unit_text)
+        messages = [
+            {"role": "user", "content": prompt},
+            {"role": "assistant", "content": first},
+            {"role": "user", "content": reask},
+        ]
+        try:
+            second_text = await ask(messages)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            second_problem = ("invalid", "the second answer could not be had")
+            if stands_down(error):
+                stand_down = type(error).__name__
+        else:
+            second_answer, second_points, second_problem = read_answer(second_text, grid, percent=percent)
+    second_kind = second_problem[0] if second_problem is not None else None
+    choice = numeric.settle_kinds(first_kind, second_kind, asked_again)
+    if choice == "drop":
+        why = second_kind if asked_again else first_kind
+        note = member_note(
+            member,
+            result="fell_back",
+            reason=why,
+            answer=second_answer if second_answer is not None else answer,
+            asked_again=asked_again,
+            first_problem=first_kind,
+        )
+        return MemberResult(False, None, None, None, note, stand_down)
+    if choice == "second":
+        answer, points, text = second_answer, second_points, second_text
+    else:
+        text = first
+    try:
+        heights = numeric.cdf_from_percentiles(points, grid)
+        submission = numeric.to_submission_p2(heights, grid, even_floor=even_floor)
+    except numeric.DistributionError:
+        note = member_note(
+            member, result="fell_back", reason="floors", answer=answer, asked_again=asked_again, first_problem=first_kind
+        )
+        return MemberResult(False, None, None, None, note, stand_down)
+    note = member_note(member, result="used", answer=answer, asked_again=asked_again, first_problem=first_kind)
+    return MemberResult(True, heights, submission, text, note, stand_down)
+
+
+def p2_distribution(
+    cdf: Sequence[float],
+    question: NumericQuestion,
+    *,
+    even_floor: float,
+    member_heights: Sequence[float] | None,
+    members: int = 1,
+) -> P2NumericDistribution:
+    """A P2 CDF as the forecast that is submitted, on the question's grid as forecasting-tools lays it out."""
+    size = len(cdf)
+    values = grid_locations(question, size)
+    return P2NumericDistribution(
+        declared_percentiles=[Percentile(percentile=float(h), value=v) for h, v in zip(cdf, values)],
+        open_upper_bound=question.open_upper_bound,
+        open_lower_bound=question.open_lower_bound,
+        upper_bound=question.upper_bound,
+        lower_bound=question.lower_bound,
+        zero_point=question.zero_point,
+        cdf_size=size,
+        standardize_cdf=False,
+        is_date=False,
+        even_floor=numeric.even_share(even_floor),
+        member_heights=None if member_heights is None else [float(h) for h in member_heights],
+        members=members,
+    )
+
+
+def pooled(
+    predictions: Sequence[P2NumericDistribution], question: NumericQuestion, grid: numeric.Grid, even_floor: float
+) -> P2NumericDistribution:
+    """
+    The members' P2 forecasts as one: the mean of their CDFs before the floors, then the floors once
+    (numeric.pooled_submission). With one member this is that member's own submission.
+    """
+    heights = []
+    for prediction in predictions:
+        if not isinstance(prediction, P2NumericDistribution) or prediction.member_heights is None:
+            raise numeric.DistributionError("Only P2 forecasts with their heights can be pooled")
+        heights.append(prediction.member_heights)
+    members = [numeric.Member(list(h), False, None) for h in heights]
+    submission = numeric.pooled_submission(members, grid, even_floor=even_floor)
+    return p2_distribution(
+        submission, question, even_floor=even_floor, member_heights=numeric.mixture(heights), members=len(heights)
+    )
+
+
+def question_note(
+    mode: str, even_floor: float, members: Sequence[dict[str, Any]], *, used: bool, cdf: Sequence[float] | None = None
+) -> dict[str, Any]:
+    """The ledger's "p2" field for one question (version 1): numbers and fixed words only."""
+    return {
+        "version": NOTE_VERSION,
+        "mode": mode,
+        "even_floor": numeric.even_share(even_floor),
+        "answer": "percentiles",
+        "used": used,
+        "cdf": None if cdf is None else [float(v) for v in cdf],
+        "members": sorted((dict(m) for m in members), key=lambda m: m["member"]),
+    }

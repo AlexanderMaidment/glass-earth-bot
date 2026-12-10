@@ -96,6 +96,9 @@ from ledger import (
     payload_for,
 )
 from metered_llm import CONNECTION_RETRY_WAITS, AnswerWatch, MeteredLlm
+import numeric
+import p2_numeric as p2
+from guardrails import P2_TAIL_FLOOR
 from option_parsing import (
     RawPredictedOptionList,
     agreed_reading,
@@ -816,6 +819,7 @@ class GlassEarthBot(ForecastBot):
         read_back: bool | None = None,
         second_lab: bool | None = None,
         connection_retry: bool | None = None,
+        p2_numeric: str | None = None,
         clock: Callable[[], datetime] | None = None,
         parallel_questions: int | None = None,
         max_failed_runs: int | None | str = "from the environment",
@@ -847,6 +851,22 @@ class GlassEarthBot(ForecastBot):
             raise TypeError("connection_retry must be True or False")
         self.connection_retry = connection_retry
         retry_waits = CONNECTION_RETRY_WAITS if connection_retry else ()
+        # P2 numeric (p2_numeric.py): off unless given or set.
+        if p2_numeric is None:
+            p2_numeric = p2.p2_mode_from_env()
+        if not isinstance(p2_numeric, str):
+            raise TypeError("p2_numeric must be 'off', 'on' or 'shadow'")
+        if p2_numeric not in p2.MODES:
+            raise ValueError(f"p2_numeric must be 'off', 'on' or 'shadow', not {p2_numeric!r}")
+        self.p2_numeric = p2_numeric
+        self._p2_even_floor = numeric.EVEN_FLOOR_DEFAULT
+        # Each question's P2 members' notes, by member, for its ledger record.
+        self._p2_notes: dict[int, dict[int, dict[str, Any]]] = {}
+        # Shadow: each question's would-be CDF and whether every member was used.
+        self._p2_shadow: dict[int, tuple[list[float] | None, bool]] = {}
+        # The type of the call failure that stood P2 down for the run, if any.
+        self._p2_stood_down: str | None = None
+        self._p2_shadow_counts = {"asked": 0, "used": 0, "fell_back": 0, "skipped": 0}
         self.pending_comments = PendingComments()
         self._waiting_comments_tried = False
         # (post id, comment text, why it is being tried again)
@@ -1029,6 +1049,22 @@ class GlassEarthBot(ForecastBot):
         self.sealed_boxes_path = SEALED_BOXES_PATH
         self.dry_run_ledger = ForecastLedger(DRY_RUN_LEDGER_PATH)
         self._ledger_contexts: dict[int, dict[str, Any]] = {}
+        # P2's own models: the route's forecaster models with one try each (the
+        # six-percentile path is the retry), kept out of the llms dict so the
+        # comment's LLMs line never shows them. None are made while P2 is off.
+        self._p2_llms: dict[str, MeteredLlm] = {}
+        if self.p2_numeric != "off":
+            for name in ("forecaster_default", "forecaster_high_value"):
+                self._p2_llms[name] = MeteredLlm(
+                    self.get_llm(name, "llm").model,
+                    purpose="p2_forecaster",
+                    meter=spend_meter,
+                    max_tokens=FORECASTER_MAX_TOKENS,
+                    timeout=300,
+                    allowed_tries=1,
+                    watch=self.answer_watch,
+                    retry_waits=retry_waits,
+                )
         self.skipped_not_due: list[str] = []
         if isinstance(self.metaculus_client, LedgerClient):
             self.metaculus_client.on_forecast_accepted = self._record_submitted_forecast
@@ -1156,6 +1192,34 @@ class GlassEarthBot(ForecastBot):
                 exception_group,
                 "Error while running research and predictions",
             )
+        if self.p2_numeric == "on" and all(
+            isinstance(p.prediction_value, p2.P2NumericDistribution) for p in valid_predictions
+        ):
+            try:
+                self._p2_pool(question, [p.prediction_value for p in valid_predictions])
+            except Exception as error:
+                # Not expected: each member's own floors passed. Each member
+                # runs today's ladder afresh, and today's combination follows.
+                logger.warning(f"P2 could not pool the members of {question.page_url}: {error.__class__.__name__}")
+                for note in self._p2_notes.get(question.id_of_question, {}).values():
+                    if note["result"] == "used":
+                        note.update(result="fell_back", reason="floors")
+                self._alert("p2_fell_back", question, "the members could not be pooled (floors)")
+                tasks = [
+                    self._make_prediction_with(member, question, research_to_use, p2_first=False)
+                    for member in range(1, self.ensemble_size + 1)
+                ]
+                valid_predictions, errors, exception_group = (
+                    await self._gather_results_and_exceptions(tasks)
+                )
+                if len(valid_predictions) == 0:
+                    assert exception_group, "Exception group should not be None"
+                    self._reraise_exception_with_prepended_message(
+                        exception_group,
+                        "Error while running research and predictions",
+                    )
+        if self.p2_numeric == "shadow":
+            await self._p2_shadow_run(question, research_to_use, valid_predictions)
         return ResearchWithPredictions(
             research_report=research,
             summary_report=summary_report,
@@ -1164,7 +1228,7 @@ class GlassEarthBot(ForecastBot):
         )
 
     async def _make_prediction_with(
-        self, member: int, question: MetaculusQuestion, research: str
+        self, member: int, question: MetaculusQuestion, research: str, *, p2_first: bool = True
     ) -> ReasonedPrediction[PredictionTypes]:
         """
         One forecast of the ensemble, on research already paid for. A try
@@ -1179,6 +1243,12 @@ class GlassEarthBot(ForecastBot):
         a second time when the fallback forecaster can take the question.
         """
         _ensemble_member.set(member)
+        # P2 (on only): its first ask takes the place of today's first try;
+        # any failure falls through to today's tries below, unchanged.
+        if self.p2_numeric == "on" and p2_first:
+            made = await self._p2_member(member, question, research)
+            if made is not None:
+                return made
         steps = self._forecast_steps()
         has_fallback = any(kind == "fallback" for _, kind in steps)
         rested = False
@@ -1254,6 +1324,232 @@ class GlassEarthBot(ForecastBot):
             raise EmptyForecast(f"{_model_label(self._ensemble_llm().model)} returned no text")
         return reasoning
 
+    # ------------------------------------------------------------ P2 numeric (p2_numeric.py)
+
+    def _p2_llm(self) -> MeteredLlm:
+        """P2's model for the question's route, as _forecaster_llm picks (P2 never runs on the cheaper path)."""
+        route = _current_route.get()
+        if route is not None and route.tier == "high_value":
+            return self._p2_llms["forecaster_high_value"]
+        return self._p2_llms["forecaster_default"]
+
+    async def _p2_ask(self, prompt: Any) -> str:
+        """One P2 call: a prompt, or the three messages of a re-ask. No text is a failure, said as one."""
+        reasoning = await self._p2_llm().invoke(prompt)
+        if not isinstance(reasoning, str) or not reasoning.strip():
+            raise EmptyForecast(f"{_model_label(self._p2_llm().model)} returned no text")
+        return reasoning
+
+    def _p2_question_bounds(self, question: MetaculusQuestion) -> numeric.Bounds | None:
+        """
+        The question's range when P2 may forecast it, else None: P2 is on or in
+        shadow; the question is numeric, not a date, not part of a conditional
+        and not on the cheaper path; and p2_numeric.bounds_for gives a range.
+        Whether P2 has stood down for the run is _p2_member's to say.
+        """
+        if self.p2_numeric == "off":
+            return None
+        if isinstance(question, DateQuestion) or not isinstance(question, NumericQuestion):
+            return None
+        if getattr(question, "conditional_type", None) is not None or _degraded.get():
+            return None
+        bounds, _ = p2.bounds_for(question)
+        return bounds
+
+    def _p2_late(self) -> bool:
+        return self.run_budget is not None and self.run_budget.no_time_for_another_try()
+
+    def _p2_reask_cost(self, forecaster_model: str, question_tokens: int) -> Decimal:
+        """The worst case of one P2 re-ask: the prompt, the first answer and the re-ask, at the output limit."""
+        research_out = math.ceil(RESEARCH_MAX_TOKENS * 4 / 3)
+        member_out = math.ceil(FORECASTER_MAX_TOKENS * 4 / 3)
+        return worst_case_call_cost(
+            forecaster_model,
+            question_tokens + research_out + FORECAST_TEMPLATE_TOKENS + member_out,
+            FORECASTER_MAX_TOKENS,
+        )
+
+    def _p2_keep_note(self, question: MetaculusQuestion, note: dict[str, Any]) -> None:
+        self._p2_notes.setdefault(question.id_of_question, {})[note["member"]] = note
+
+    def _p2_fell_back(
+        self, question: MetaculusQuestion, note: dict[str, Any], shadow: bool, stood_down: str | None = None
+    ) -> None:
+        """A member P2 did not forecast: its note, and (on only) one alert with a type and a word, never numbers."""
+        self._p2_keep_note(question, note)
+        if shadow:
+            return
+        detail = (
+            f"P2 stood down for the run after a failed call ({stood_down})"
+            if stood_down is not None
+            else f"member {note['member']}: {note['reason']}"
+        )
+        self._alert("p2_fell_back", question, detail)
+
+    async def _p2_member(
+        self, member: int, question: MetaculusQuestion, research: str, *, shadow: bool = False
+    ) -> ReasonedPrediction[PredictionTypes] | None:
+        """
+        One member's P2 forecast, labelled as today's ladder labels it, or None
+        when P2 does not forecast this member: today's ladder then does. It
+        never raises but for a cancellation. A call that fails for a reason
+        other than the cap or an empty answer stands P2 down for the run.
+        """
+        bounds = self._p2_question_bounds(question)
+        if bounds is None:
+            return None
+        if self._p2_stood_down is not None:
+            self._p2_keep_note(question, p2.member_note(member, result="skipped", reason="stood_down"))
+            return None
+        if self._p2_late():
+            self._p2_keep_note(question, p2.member_note(member, result="skipped", reason="late"))
+            return None
+
+        def stands_down(error: BaseException) -> bool:
+            return not (p2.caused_by_cap(error) or _caused_by(error, EmptyForecast))
+
+        stood_down: str | None = None
+        try:
+            prompt = self._p2_forecast_prompt(question, research, bounds)
+            result = await p2.ask_member(
+                self._p2_ask,
+                prompt,
+                numeric.Grid(bounds),
+                member=member,
+                even_floor=self._p2_even_floor,
+                percent=p2.percent_unit(question.unit_of_measure),
+                unit_text=question.unit_of_measure or None,
+                may_reask=lambda: not self._p2_late(),
+                stands_down=stands_down,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            reason = "cap" if p2.caused_by_cap(error) else "empty" if _caused_by(error, EmptyForecast) else "call"
+            if reason == "call":
+                stood_down = self._p2_stood_down = type(error).__name__
+            logger.warning(f"P2 gave no forecast for member {member} of {question.page_url}: {reason}")
+            self._p2_fell_back(question, p2.member_note(member, result="fell_back", reason=reason), shadow, stood_down)
+            return None
+        if result.stand_down is not None:
+            stood_down = self._p2_stood_down = result.stand_down
+        if not result.used:
+            logger.warning(f"P2 gave no forecast for member {member} of {question.page_url}: {result.note['reason']}")
+            self._p2_fell_back(question, result.note, shadow, stood_down)
+            return None
+        try:
+            prediction = p2.p2_distribution(
+                result.submission, question, even_floor=self._p2_even_floor, member_heights=result.heights
+            )
+        except Exception:
+            self._p2_fell_back(question, dict(result.note, result="fell_back", reason="check"), shadow, stood_down)
+            return None
+        self._p2_keep_note(question, result.note)
+        label = _member_label(self._forecaster_llm().model, member, self.ensemble_size)
+        return ReasonedPrediction(
+            prediction_value=prediction, reasoning=f"{_MODEL_MARKER}{label}\n\n{result.reasoning}"
+        )
+
+    def _p2_pool(self, question: MetaculusQuestion, predictions: list[Any]) -> Any:
+        """The members' P2 forecasts as one (p2_numeric.pooled)."""
+        bounds, _ = p2.bounds_for(question)
+        if bounds is None:
+            raise numeric.DistributionError("This question has no range for P2")
+        return p2.pooled(predictions, question, numeric.Grid(bounds), self._p2_even_floor)
+
+    def _p2_shadow_has_room(self, question: MetaculusQuestion) -> bool:
+        """The shadow runs only while the cap keeps a re-ask a member and the next question's reservation free."""
+        question_tokens = estimate_tokens(
+            self._get_research_prompt(question, self.get_llm("researcher"))
+            + (question.background_info or "")
+        )
+        call = self._p2_reask_cost(self._forecaster_llm().model, question_tokens)
+        needed = self.meter.committed + self.ensemble_size * 2 * call + self._question_reservation(question)
+        return needed <= self.meter.cap
+
+    async def _p2_shadow_run(
+        self, question: MetaculusQuestion, research: str, live: list[ReasonedPrediction[PredictionTypes]]
+    ) -> None:
+        """
+        Shadow: after today's members, P2 is asked for each member on the same
+        research and its would-be CDF is kept for the ledger note. Nothing here
+        changes what is posted, and nothing here raises but a cancellation.
+        """
+        try:
+            if self._p2_question_bounds(question) is None:
+                return
+            members = range(1, self.ensemble_size + 1)
+            why = "late" if self._p2_late() else None if self._p2_shadow_has_room(question) else "room"
+            if why is not None:
+                for member in members:
+                    self._p2_keep_note(question, p2.member_note(member, result="skipped", reason=why))
+                self._p2_shadow_counts["skipped"] += self.ensemble_size
+                return
+            made: list[ReasonedPrediction[PredictionTypes] | None] = []
+            for member in members:
+                token = _ensemble_member.set(member)
+                try:
+                    made.append(await self._p2_member(member, question, research, shadow=True))
+                finally:
+                    _ensemble_member.reset(token)
+            notes = self._p2_notes.get(question.id_of_question, {})
+            for member in members:
+                result = notes.get(member, {}).get("result")
+                if result == "skipped":
+                    self._p2_shadow_counts["skipped"] += 1
+                else:
+                    self._p2_shadow_counts["asked"] += 1
+                    self._p2_shadow_counts["used" if result == "used" else "fell_back"] += 1
+            every = all(m is not None for m in made)
+            if every:
+                would_be = self._p2_pool(question, [m.prediction_value for m in made])
+            else:
+                mix = [
+                    (made[i] if made[i] is not None else live[i]).prediction_value
+                    for i in range(min(len(made), len(live)))
+                ]
+                if not mix:
+                    self._p2_shadow[question.id_of_question] = (None, False)
+                    return
+                would_be = await self._aggregate_predictions(mix, question)
+            cdf = [point.percentile for point in would_be.get_cdf()]
+            self._p2_shadow[question.id_of_question] = (cdf, every)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.warning(f"P2 shadow stopped for {question.page_url}: {error.__class__.__name__}")
+
+    def _p2_question_note(self, question: MetaculusQuestion, aggregated: Any) -> dict[str, Any] | None:
+        """The ledger's "p2" field: only for a question P2 was asked about."""
+        if self.p2_numeric == "off":
+            return None
+        members = self._p2_notes.get(question.id_of_question)
+        if not members:
+            return None
+        if self.p2_numeric == "shadow":
+            cdf, used = self._p2_shadow.get(question.id_of_question, (None, False))
+        else:
+            cdf, used = None, isinstance(aggregated, p2.P2NumericDistribution)
+        return p2.question_note(self.p2_numeric, self._p2_even_floor, list(members.values()), used=used, cdf=cdf)
+
+    def _p2_rule_text(self, question: MetaculusQuestion, prediction: Any) -> str:
+        """How a P2 forecast was made, for the comment and the ledger."""
+        model = _model_label(self._forecaster_llm().model)
+        tails = []
+        if question.open_lower_bound:
+            tails.append(f"{_percent(P2_TAIL_FLOOR)} below it")
+        if question.open_upper_bound:
+            tails.append(f"{_percent(P2_TAIL_FLOOR)} above it")
+        tail_text = " and at least " + " and ".join(tails) if tails else ""
+        even = f", with {_percent(prediction.even_floor)} of the probability spread evenly over the range"
+        words = "eleven percentiles" + (" and its chance beyond each open bound" if tails else "")
+        if prediction.members == 1:
+            return f"1 forecast from {model}, from {words}, submitted as its cumulative distribution{even}{tail_text}."
+        return (
+            f"the mean of {prediction.members} independent forecasts from {model} ({words}), "
+            f"taken point by point along their cumulative distributions{even}{tail_text}."
+        )
+
     @classmethod
     def _format_and_expand_research_summary(
         cls,
@@ -1312,6 +1608,12 @@ class GlassEarthBot(ForecastBot):
         predictions: list[PredictionTypes],
         question: MetaculusQuestion,
     ) -> PredictionTypes:
+        if self.p2_numeric == "on" and predictions and all(
+            isinstance(p, p2.P2NumericDistribution) for p in predictions
+        ):
+            # Every member is P2's: their mean, with P2's floors once
+            # (_research_and_make_predictions has shown it can be made).
+            return self._p2_pool(question, predictions)
         if isinstance(question, MultipleChoiceQuestion):
             # The template averages; Glass Earth takes the median, like the
             # other question types (already floored, see the function).
@@ -1330,7 +1632,9 @@ class GlassEarthBot(ForecastBot):
         # what the comment states, the ledger records and Metaculus is sent.
         return apply_guardrails(aggregated)
 
-    def _combination_rule(self, question: MetaculusQuestion) -> str:
+    def _combination_rule(self, question: MetaculusQuestion, prediction: Any = None) -> str:
+        if self.p2_numeric != "off" and isinstance(prediction, p2.P2NumericDistribution):
+            return self._p2_rule_text(question, prediction)
         model = _model_label(self._forecaster_llm().model)
         binary_guardrail = f"held between {_percent(BINARY_MIN)} and {_percent(BINARY_MAX)}"
         option_guardrail = ""
@@ -1518,7 +1822,7 @@ class GlassEarthBot(ForecastBot):
             # SUMMARY
             *Question*: {question_line}
             *Final Prediction*: {final_prediction}
-            *How the final prediction was made*: {self._combination_rule(question)}
+            *How the final prediction was made*: {self._combination_rule(question, aggregated_prediction)}
             *Total Cost*: {cost}
             *Time Spent*: {time_spent}
             *LLMs*: `{llms}`
@@ -1730,7 +2034,21 @@ class GlassEarthBot(ForecastBot):
         parser = parser_calls * worst_case_call_cost(
             HELPER_MODEL, member_out + FORECAST_TEMPLATE_TOKENS, HELPER_MAX_TOKENS
         )
-        return research + summary + members + parser
+        total = research + summary + members + parser
+        # P2 (on only, for a question P2 may forecast, not on the cheaper
+        # path): one re-ask a member, its prompt holding the first answer.
+        # P2's first ask takes the place of today's first try, counted above.
+        if (
+            self.p2_numeric == "on"
+            and research_model == RESEARCH_MODEL
+            and self._p2_question_bounds(question) is not None
+        ):
+            total += (
+                self.ensemble_size
+                * forecasts_per_member
+                * self._p2_reask_cost(forecaster_model, question_tokens)
+            )
+        return total
 
     def _degraded_route(self, question: MetaculusQuestion) -> Route | None:
         """
@@ -1888,6 +2206,12 @@ class GlassEarthBot(ForecastBot):
                     failures=failures,
                     publishing=publishing,
                 )
+            )
+        if self.p2_numeric == "shadow":
+            counts = self._p2_shadow_counts
+            logger.info(
+                f"P2 shadow: {counts['asked']} members asked, {counts['used']} would have been used, "
+                f"{counts['fell_back']} fell back, {counts['skipped']} skipped."
             )
         if self.folder_to_save_reports_to:
             finished = [r for r in reports if not isinstance(r, BaseException)]
@@ -2110,6 +2434,8 @@ class GlassEarthBot(ForecastBot):
             for question_id in _question_ids_submitted_for(question):
                 self._ledger_contexts.pop(question_id, None)
             self._fallback_forecasts.pop(question.id_of_question, None)
+            self._p2_notes.pop(question.id_of_question, None)
+            self._p2_shadow.pop(question.id_of_question, None)
 
     def _create_unified_explanation(
         self,
@@ -2168,7 +2494,7 @@ class GlassEarthBot(ForecastBot):
             made_by = self.fallback_forecaster
         route = _current_route.get()
         cost = self.meter.question_cost(question.id_of_question)
-        return {
+        context = {
             "post_id": question.id_of_post,
             "url": question.page_url,
             "type": getattr(question, "question_type", type(question).__name__),
@@ -2186,7 +2512,7 @@ class GlassEarthBot(ForecastBot):
             "final_forecast_readable": report_type.make_readable_prediction(
                 aggregated_prediction
             ),
-            "combined_by": self._combination_rule(question),
+            "combined_by": self._combination_rule(question, aggregated_prediction),
             "model_forecasts": model_forecasts,
             "models_without_forecast": [
                 label for label in expected_members if label not in models_with_forecast
@@ -2202,6 +2528,11 @@ class GlassEarthBot(ForecastBot):
             "model_calls": cost.calls,
             "prices_retrieved_at_utc": PRICES_RETRIEVED_AT_UTC,
         }
+        # P2's note, only when P2 was asked: an off record keeps its keys.
+        note = self._p2_question_note(question, aggregated_prediction)
+        if note is not None:
+            context["p2"] = note
+        return context
 
     def _record_submitted_forecast(
         self, question_id: int, final_forecast: dict[str, Any]
@@ -2852,6 +3183,60 @@ class GlassEarthBot(ForecastBot):
         )
         return await self._numeric_prompt_to_forecast(question, prompt)
 
+    def _p2_forecast_prompt(self, question: NumericQuestion, research: str, bounds: numeric.Bounds) -> str:
+        """
+        P2's numeric prompt: the live prompt (_run_forecast_on_numeric) with two
+        changes only, its order rule and its answer lines (numeric.answer_format:
+        eleven percentiles and the chance beyond each open bound).
+        """
+        upper_bound_message, lower_bound_message = (
+            self._create_upper_and_lower_bound_messages(question)
+        )
+        prompt = clean_indents(
+            f"""
+            You are a professional forecaster. Your reasoning will be published next to your forecast.
+
+            Your question is:
+            {_question_for_prompt(question)}
+
+            Background:
+            {question.background_info}
+
+            {_criteria_for_prompt(question)}
+
+            Units for answer: {_unit_for_prompt(question)}
+
+            Your research assistant says:
+            {research}
+
+            {_today_for_prompt(self.clock())}
+
+            {lower_bound_message}
+            {upper_bound_message}
+
+            Formatting Instructions:
+            - Please notice the units requested and give your answer in these units (e.g. whether you represent a number as 1,000,000 or 1 million).
+            - Never use scientific notation.
+            - Give a value for each percentile below. A value never falls as the percentile rises; the same value at several percentiles means you expect exactly that value.
+
+            Write your reasoning in these steps, in this order:
+            1. Reference class and base rate. Choose a reference class, such as past values of this quantity or of similar quantities. Say what the class is and what values were typical in it: a middle value and a range, in words, before you consider anything specific to now. Do not use the "Percentile" format here; keep it for your final answer.
+            2. Current evidence. Cover the outcome if nothing changed, the outcome if the current trend continued, and what experts and markets expect. For each, say whether it moves you up or down from the base rate, and roughly how far. If the quantity is a figure a company will report for a period (such as revenue or sales), anchor first on the company's own guidance for that period, then on how that company has usually landed against its guidance, and say both before going further.
+            3. Time left. Say how long until the outcome is known.
+            4. Tails. Briefly describe an unexpected scenario that gives a low outcome and one that gives a high outcome.
+            5. Adjusted forecast. Start from the base rate, apply your adjustments, and say how far you moved and why.
+
+            {self._get_conditional_disclaimer_if_necessary(question)}
+            You remind yourself that good forecasters anchor on the base rate, move only as far as the evidence justifies, and set wide 90/10 confidence intervals to account for unknown unknowns.
+
+            The last thing you write is your final answer, in exactly these lines, with each probability as a percent such as 3%:
+            "
+            {numeric.answer_format(bounds)}
+            "
+            """
+        )
+        return prompt
+
     async def _numeric_prompt_to_forecast(
         self,
         question: NumericQuestion,
@@ -3328,6 +3713,7 @@ def run(
         read_back = read_back_from_env()
         second_lab = second_lab_from_env()
         connection_retry = connection_retry_from_env()
+        p2_mode = p2.p2_mode_from_env()
     except ValueError as error:
         raise SystemExit(f"Stopped before forecasting: {error}") from error
 
@@ -3344,6 +3730,7 @@ def run(
     show(describe_read_back(read_back))
     show(second_lab_text(second_lab))
     show(connection_retry_text(connection_retry))
+    show(p2.p2_text(p2_mode))
     show(describe_season(season, pulse_on))
     # The run's clock starts here, so the budget covers every target.
     run_budget = RunBudget(run_budget_minutes)
@@ -3433,6 +3820,7 @@ def run(
         read_back=read_back,
         second_lab=second_lab,
         connection_retry=connection_retry,
+        p2_numeric=p2_mode,
         research_reports_per_question=1,
         use_research_summary_to_forecast=False,
         publish_reports_to_metaculus=publish_to_metaculus,

@@ -10,6 +10,7 @@ on the time of day, spends or leaves this computer.
 
 import faulthandler
 import json
+from unittest import mock
 
 # First: support refuses the network and keeps .env unread before anything else is imported.
 from support import OfflineTestCase  # isort: skip
@@ -77,6 +78,25 @@ class SwitchOff(OfflineTestCase):
 
     def test_a_bad_floor_value_is_not_read_while_the_switch_is_off(self):
         self.assert_as_golden(run_mix(self, switch=None, floor="junk"))
+
+    def test_with_the_switch_off_no_p2_code_runs(self):
+        """P2's entry points replaced by stand-ins that raise: the off run is still the golden, and no P2 model is made."""
+        import main
+        import p2_numeric
+
+        def refuse(*args, **kwargs):
+            raise AssertionError("P2 code ran with the switch off")
+
+        with (
+            mock.patch.object(p2_numeric, "ask_member", refuse),
+            mock.patch.object(p2_numeric, "pooled", refuse),
+            mock.patch.object(p2_numeric, "p2_distribution", refuse),
+            mock.patch.object(p2_numeric, "bounds_for", refuse),
+            mock.patch.object(p2_numeric, "P2NumericDistribution", refuse),
+            mock.patch.object(main.GlassEarthBot, "_p2_forecast_prompt", refuse),
+        ):
+            self.assert_as_golden(run_mix(self, switch=None))
+        self.assertEqual(self.make_bot(publish=False)._p2_llms, {})
 
 
 class TheMix(OfflineTestCase):
