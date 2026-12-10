@@ -1461,7 +1461,9 @@ def safe_token_estimate(text: str) -> int:
 # a Unicode normal form: a tokenizer that works on those bytes makes at most
 # one token a byte (proven for byte-level BPE and SentencePiece; an estimate
 # for the loop model's own tokenizer, which is not public). Each message adds
-# a framing, and a tool list adds the provider's tool-use prompt.
+# a framing, and a tool list adds the provider's tool-use prompt. After a
+# call, measured_input reads the input count the provider reported, and gives
+# it only when the reported cost shows which tokens it holds.
 
 # (e) The most input tokens one message's framing adds (its role and block markers), over its JSON.
 MESSAGE_FRAMING_TOKENS = 20
@@ -1470,6 +1472,12 @@ MESSAGE_FRAMING_TOKENS = 20
 TOOL_PROMPT_TOKENS = 1000
 # (c) The most UTF-8 bytes one character takes, raw or in a normal form: U+FDFA in NFKD.
 MAX_CHAR_BYTES = 33
+# (c) 1 - 1/1.25 and 1/1.25: reading "iv"'s shares of the cached count and of the cost gap (measured_input).
+UNREPORTED_CACHED_SHARE = Decimal("0.2")
+UNREPORTED_GAP_SHARE = Decimal("0.8")
+# (e) A count under one token for 8 bytes of the request is not a count of it (G3, measured_input). English
+# runs about 4.34 bytes a token on the stand-in tokenizer (m).
+BYTES_PER_TOKEN_FLOOR = 8
 # The Unicode normal forms a text may reach a tokenizer in, besides its raw form.
 FORMS = ("NFC", "NFD", "NFKC", "NFKD")
 
@@ -1538,6 +1546,93 @@ def prompt_bound(prompt: Any) -> int:
     messages = len(prompt) if isinstance(prompt, (list, tuple)) else 1
     text = json.dumps(prompt, ensure_ascii=False, default=str)
     return max_form_bytes(text) + MESSAGE_FRAMING_TOKENS * max(2, messages + 1)
+
+
+def g3_bytes(request: Sequence[Mapping[str, Any]]) -> int:
+    """
+    G3's measure: the UTF-8 bytes ("surrogatepass") of json.dumps of the
+    request's non-assistant messages as sent, the system message and the
+    cache marks included (ensure_ascii=False, default=str).
+    """
+    kept = [message for message in request if message.get("role") != "assistant"]
+    return len(json.dumps(kept, ensure_ascii=False, default=str).encode("utf-8", "surrogatepass"))
+
+
+def _whole(value: Any) -> bool:
+    """A whole number from 0, not a bool."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def measured_input(
+    response: Any, *, model: str, max_tokens: int, request_bytes: int
+) -> tuple[int | None, int, str]:
+    """
+    (input tokens counted or None, reply tokens, reading) for a call that
+    sent max_tokens and whose request's non-assistant messages took
+    request_bytes (g3_bytes).
+
+    P, c, w and C are the reported prompt, cached, cache-write and completion
+    tokens. P may hold the cache reads and writes (OpenRouter's convention),
+    neither, or one of them; the reported cost at list prices (OpenRouter
+    bills list, m) shows which, to half an input token's price (rule):
+    - "i": P holds both, and is the count;
+    - "ii": P holds neither: P + c + w;
+    - "iv": no write count (w 0) but a cached count: P, UNREPORTED_CACHED_SHARE
+      of c, and UNREPORTED_GAP_SHARE of the cost gap in input tokens; at
+      least the count however P holds the reads and writes, at any read
+      price;
+    - "none": no reading fits, or a count or the cost is missing or not a
+      finite number;
+    - "g3": the count is under one token for BYTES_PER_TOKEN_FLOOR bytes of
+      the request (G3).
+    Each reading takes P to count every uncached token, and needs P to hold
+    the reads and the writes or the cached count to be right: when P leaves
+    either out and the cached count is under the truth too, a reading can
+    count low. The reply tokens are C after a count, else max(C, max_tokens),
+    or max_tokens without C: the most the reply can add when it is sent back.
+    """
+    usage = getattr(response, "usage", None)
+    prompt, completion = getattr(usage, "prompt_tokens", None), getattr(usage, "completion_tokens", None)
+    details = getattr(usage, "prompt_tokens_details", None)
+    cached_field = getattr(details, "cached_tokens", None)
+    written_field = getattr(details, "cache_write_tokens", None)
+    cached = 0 if cached_field is None else cached_field
+    written = 0 if written_field is None else written_field
+    reported = usage_from_response(response).reported_cost
+    fallback = max(completion, max_tokens) if _whole(completion) else max_tokens
+    if not all(_whole(n) for n in (prompt, completion, cached, written)) or reported is None:
+        return None, fallback, "none"
+    if not reported.is_finite():
+        return None, fallback, "none"  # a NaN or infinite cost: the sums below would raise on it
+    price = price_for(model)
+    i, o = price.per_token(prompt + cached + written)
+    half = i / 2  # (rule) the tolerance
+    base = Decimal(written) * i * CACHE_WRITE_SHARE + Decimal(completion) * o
+    reads = Decimal(cached) * price.cache_read
+    g_in = reported - (Decimal(prompt - cached - written) * i + base)
+    g_ex = reported - (Decimal(prompt) * i + base)
+    inclusive_fits = prompt >= cached + written
+    readings: list[tuple[int, str]] = []
+    if inclusive_fits and abs(g_in - reads) <= half:
+        readings.append((prompt, "i"))  # P holds the reads and writes
+    if abs(g_ex - reads) <= half:
+        readings.append((prompt + cached + written, "ii"))  # P holds neither
+    # A third reading, "iii" (P + w when the gap from the list cost lies
+    # between -i/2 and 0.5 c i + i/2, for a read price up to half the input
+    # price), is left out: when P holds the reads but not the writes and the
+    # write count is under the truth, it counts low by the writes missing,
+    # with the cost at list and the cached count right (c: P 45,000, c 40,000
+    # and w 1 against 5,000 written gives 45,001 against 50,000). Without it,
+    # such a call gives no count and its next bound stays on bytes.
+    if written == 0 and _whole(cached_field) and g_in >= -half:
+        extra = UNREPORTED_CACHED_SHARE * cached + UNREPORTED_GAP_SHARE * max(g_in, ZERO) / i
+        readings.append((prompt + math.ceil(extra), "iv"))  # writes not reported
+    if not readings:
+        return None, fallback, "none"
+    counted, name = max(readings)
+    if counted * BYTES_PER_TOKEN_FLOOR < request_bytes:
+        return None, fallback, "g3"  # under one token for 8 bytes (e): not a count of this text
+    return counted, completion, name
 
 
 class ShadowSpendMeter(SpendMeter):

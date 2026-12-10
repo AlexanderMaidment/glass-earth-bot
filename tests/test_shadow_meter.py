@@ -7,8 +7,10 @@ every line goes to the shadow's own log with run mode "shadow", never to
 forecasts/spend.jsonl. Amounts and prices are SYNTHETIC unless labelled.
 
 Then the shadow's input bound: the bytes of a text's largest form, at least
-what litellm's bundled stand-in tokenizer counts, and each message, tool list
-and prompt counted in every rendering.
+what litellm's bundled stand-in tokenizer counts; each message, tool list and
+prompt counted in every rendering; and measured_input, which gives the input
+count the provider reported only when the cost shows what it holds, and never
+counts under the true input outside the cases its docstring states.
 """
 
 from support import OfflineTestCase  # isort: skip
@@ -24,13 +26,16 @@ from decimal import Decimal
 from pathlib import Path
 
 import litellm
-from litellm.types.utils import ChatCompletionMessageToolCall, Function
+from litellm import ModelResponse
+from litellm.types.utils import ChatCompletionMessageToolCall, Choices, Function, Message, Usage
 
 from spend import (
+    CACHE_WRITE_SHARE,
     FORMS,
     MAX_CHAR_BYTES,
     MESSAGE_FRAMING_TOKENS,
     TOOL_PROMPT_TOKENS,
+    ZERO,
     CallUsage,
     QuestionCapReached,
     QuestionTag,
@@ -38,8 +43,11 @@ from spend import (
     SpendCapReached,
     char_bound,
     current_question,
+    g3_bytes,
     max_form_bytes,
+    measured_input,
     message_bound,
+    price_for,
     prompt_bound,
     safe_token_estimate,
     tools_bound,
@@ -266,6 +274,13 @@ class ShadowMeter(OfflineTestCase):
 
 # ---------------------------------------------------------------- the input bound
 
+# (rule) Opus list prices a token (spend.MODEL_PRICES): input i, output o, cache read r. A cache write costs
+# CACHE_WRITE_SHARE times i.
+I, O, R = price_for(OPUS).prompt, price_for(OPUS).completion, price_for(OPUS).cache_read
+# What the reported prompt count P may hold besides the uncached tokens: the reads and the writes (OpenRouter's
+# convention), neither, the writes only, or the reads only.
+CONVENTIONS = ("inclusive", "exclusive", "mixed", "reverse")
+
 # Texts a tokenizer may count high on (generated, SYNTHETIC): scripts, symbols, codes and the characters whose
 # normal forms grow most.
 STAND_IN_SAMPLES = {
@@ -287,6 +302,63 @@ STAND_IN_SAMPLES = {
     "spaces": " " * 5000,
     "English": "The SYNTHETIC wheat harvest rose four percent in 2026, and stocks stood at 42 million tonnes. " * 40,
 }
+
+
+def reported_prompt(convention: str, uncached: int, cached: int, written: int) -> int:
+    """P under a convention (CONVENTIONS)."""
+    held = {"inclusive": cached + written, "exclusive": 0, "mixed": written, "reverse": cached}[convention]
+    return uncached + held
+
+
+def list_cost(uncached: int, cached: int, written: int, completion: int, read_price: Decimal = R) -> Decimal:
+    """(c) What OpenRouter bills for these tokens at Opus list prices, the reads at read_price."""
+    return (Decimal(uncached) * I + Decimal(cached) * read_price + Decimal(written) * I * CACHE_WRITE_SHARE
+            + Decimal(completion) * O)
+
+
+def openrouter_response(prompt: int, cached: int | None, written: int | None, completion: int,
+                        cost: Decimal | None) -> ModelResponse:
+    """
+    A response as litellm builds one from OpenRouter's body: Usage(**body["usage"]) with prompt_tokens_details
+    holding cached_tokens and cache_write_tokens (a None leaves the key out, and the field then reads as None;
+    litellm's PromptTokensDetailsWrapper keeps cache_write_tokens and copies it to cache_creation_tokens), and
+    the cost as a float where litellm's OpenRouter transform puts it, _hidden_params["additional_headers"]
+    ["llm_provider-x-litellm-response-cost"], which usage_from_response reads (a None leaves it out).
+    """
+    details = {name: value for name, value in (("cached_tokens", cached), ("cache_write_tokens", written))
+               if value is not None}
+    usage = Usage(prompt_tokens=prompt, completion_tokens=completion, total_tokens=prompt + completion,
+                  prompt_tokens_details=details or None, cost=None if cost is None else float(cost))
+    message = Message(content="SYNTHETIC reply.", role="assistant")
+    response = ModelResponse(id="synthetic", model=OPUS, usage=usage,
+                             choices=[Choices(finish_reason="stop", index=0, message=message)])
+    if cost is not None:
+        response._hidden_params = {"additional_headers": {"llm_provider-x-litellm-response-cost": float(cost)}}
+    return response
+
+
+def read(response: ModelResponse, *, request_bytes: int = 0) -> tuple[int | None, int, str]:
+    """measured_input for an Opus research call, which sends max_tokens 6,000 (e, LoopLimits.research_max_tokens)."""
+    return measured_input(response, model=OPUS, max_tokens=6_000, request_bytes=request_bytes)
+
+
+def reported_fields(exact: dict[str, int]) -> list[dict[str, int | None]]:
+    """P, c, w and C as they may come back: exact; each under the truth or missing; two under at once."""
+    p, cached, written, completion = exact["P"], exact["c"], exact["w"], exact["C"]
+    shorter = {
+        "P": (p - 1, p - 10, p // 2),
+        "c": (cached - 1, cached - 10, cached - 11, cached // 2, 0, cached - 20 * written,
+              cached - round(written / 0.95)),
+        "w": (written - 1, written // 2, 1, 0),
+        "C": (completion // 2, 0),
+    }
+    variants = [dict(exact)]
+    for name, values in shorter.items():
+        variants += [{**exact, name: value} for value in sorted(set(values)) if 0 <= value < exact[name]]
+        variants.append({**exact, name: None})
+    variants.append({**exact, "c": cached // 2, "w": written // 2})
+    variants.append({**exact, "w": written // 2, "C": completion // 2})
+    return variants
 
 
 class ByteBound(OfflineTestCase):
@@ -378,6 +450,150 @@ class ByteBound(OfflineTestCase):
         self.assertEqual(prompt_bound(messages),
                          max_form_bytes(json.dumps(messages, ensure_ascii=False)) + 3 * MESSAGE_FRAMING_TOKENS)
         self.assertGreaterEqual(prompt_bound(messages), sum(message_bound(m) for m in messages))
+
+
+class Readings(OfflineTestCase):
+    """measured_input on responses built as litellm builds OpenRouter's, at Opus list prices (rule)."""
+
+    # (c) SYNTHETIC: 5,000 uncached, 40,000 read and 5,000 written tokens in, 1,000 out: US$0.073 at list.
+    COST = list_cost(5_000, 40_000, 5_000, 1_000)
+
+    def test_reading_i_counts_p_when_p_holds_the_cache(self):
+        self.assertEqual(self.COST, Decimal("0.073"))
+        self.assertEqual(read(openrouter_response(50_000, 40_000, 5_000, 1_000, self.COST)), (50_000, 1_000, "i"))
+
+    def test_reading_ii_counts_the_sum_when_p_leaves_the_cache_out(self):
+        self.assertEqual(read(openrouter_response(5_000, 40_000, 5_000, 1_000, self.COST)), (50_000, 1_000, "ii"))
+
+    def test_an_off_list_read_price_or_a_short_write_count_gives_no_count(self):
+        # The spec's reading "iii" (P + w when the reads cost up to half the input price) is left out
+        # (measured_input), so reads billed at twice the list price (c: US$0.081 in all) give no count, and the
+        # next bound stays on bytes...
+        cost = list_cost(5_000, 40_000, 5_000, 1_000, read_price=2 * R)
+        self.assertEqual(cost, Decimal("0.081"))
+        self.assertEqual(read(openrouter_response(50_000, 40_000, 5_000, 1_000, cost)), (None, 6_000, "none"))
+        # ...and so does the case that kept it out: P 45,000 holds the 40,000 reads but not the 5,000 writes,
+        # whose count comes back as 1, at list (c: "iii" would count 45,001 against 50,000).
+        self.assertEqual(read(openrouter_response(45_000, 40_000, 1, 1_000, self.COST)), (None, 6_000, "none"))
+
+    def test_reading_iv_is_at_least_every_convention_when_writes_are_not_reported(self):
+        # 5,000 tokens written and billed at CACHE_WRITE_SHARE times the input price, with the write count 0 or
+        # left out. At any read price from 0 (list is 0.05 of the input price, rule), "iv" counts at least the
+        # true 50,000 however P holds the reads and writes (c: exactly 50,000 with free reads and P holding
+        # neither).
+        for read_price in (ZERO, R, I / 2):
+            cost = list_cost(5_000, 40_000, 5_000, 1_000, read_price=read_price)
+            for convention in CONVENTIONS:
+                prompt = reported_prompt(convention, 5_000, 40_000, 5_000)
+                for written in (0, None):
+                    with self.subTest(read_price=read_price, convention=convention, written=written):
+                        counted, reply, reading = read(openrouter_response(prompt, 40_000, written, 1_000, cost))
+                        self.assertEqual((reply, reading), (1_000, "iv"))
+                        self.assertGreaterEqual(counted, 50_000)
+
+    def test_reading_iv_needs_a_cached_count(self):
+        # P holds neither (5,000), and neither the writes nor the reads are reported. Were the cached count there
+        # but 0, "iv" would count P + w + 0.04 c (c) against a true P + c + w; without one there is no count, and
+        # the reply counts at max(C, max_tokens).
+        for written in (0, None):
+            self.assertEqual(read(openrouter_response(5_000, None, written, 1_000, self.COST)), (None, 6_000, "none"))
+        longer = openrouter_response(5_000, None, 0, 8_000, list_cost(5_000, 40_000, 5_000, 8_000))
+        self.assertEqual(read(longer), (None, 8_000, "none"))
+
+    def test_no_reading_without_a_matching_cost(self):
+        none = (None, 6_000, "none")
+        # (c) 10% under list: no reading fits, whether P holds the cache or not. The write count is there, so "iv"
+        # cannot fire: it reads any bill as list (OpenRouter bills list, m), and a discount can make it count low.
+        for prompt in (50_000, 5_000):
+            self.assertEqual(read(openrouter_response(prompt, 40_000, 5_000, 1_000, self.COST * Decimal("0.9"))), none)
+        self.assertEqual(read(openrouter_response(50_000, 40_000, 5_000, 1_000, None)), none)
+        # A cost that is not a finite number gives no reading, where the sums would raise on it.
+        for cost in (float("nan"), float("inf"), float("-inf")):
+            for written in (5_000, 0):
+                with self.subTest(cost=cost, written=written):
+                    response = openrouter_response(50_000, 40_000, written, 1_000, self.COST)
+                    response._hidden_params["additional_headers"]["llm_provider-x-litellm-response-cost"] = cost
+                    self.assertEqual(read(response), none)
+        # A count that is not a whole number from 0. litellm's Usage makes a missing count 0 and True 1 when it
+        # is built, so these are set after.
+        for field, value in (("prompt_tokens", None), ("prompt_tokens", -1), ("prompt_tokens", True),
+                             ("completion_tokens", None), ("completion_tokens", -1), ("completion_tokens", True),
+                             ("cached_tokens", -1), ("cached_tokens", True), ("cache_write_tokens", -1),
+                             ("cache_write_tokens", True)):
+            with self.subTest(field=field, value=value):
+                response = openrouter_response(50_000, 40_000, 5_000, 1_000, self.COST)
+                details = response.usage.prompt_tokens_details
+                setattr(details if field.startswith("cache") else response.usage, field, value)
+                self.assertEqual(getattr(details if field.startswith("cache") else response.usage, field), value)
+                self.assertEqual(read(response), none)
+
+    def test_g3_drops_a_count_under_one_token_for_8_bytes(self):
+        response = openrouter_response(50_000, 40_000, 5_000, 1_000, self.COST)
+        # (c) 50,000 tokens at 8 bytes a token: 400,000 bytes. The count stands up to that, not a byte past it.
+        self.assertEqual(read(response, request_bytes=400_000), (50_000, 1_000, "i"))
+        self.assertEqual(read(response, request_bytes=400_001), (None, 6_000, "g3"))
+        mark = {"type": "ephemeral"}
+        request = [
+            {"role": "system", "content": [{"type": "text", "text": "SYNTHETIC rules.", "cache_control": mark}]},
+            {"role": "user", "content": "SYNTHETIC brief: \u5408\u6210\u7684\u95ee\u9898"},
+            {"role": "assistant", "content": "SYNTHETIC notes. " * 500, "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "search_web", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "call_1",
+             "content": [{"type": "text", "text": "SYNTHETIC result \ufdfa", "cache_control": mark}]},
+        ]
+        # Every message but the assistant's, as sent, in UTF-8.
+        sent = json.dumps([request[0], request[1], request[3]], ensure_ascii=False)
+        self.assertEqual(g3_bytes(request), len(sent.encode("utf-8")))
+        # A prompt count of 0, what litellm's Usage makes of a missing one, stands for no real request.
+        empty = openrouter_response(0, 0, 0, 1_000, list_cost(0, 0, 0, 1_000))
+        self.assertEqual(read(empty, request_bytes=g3_bytes(request)), (None, 6_000, "g3"))
+
+    def test_measured_input_never_counts_under_the_true_input(self):
+        # The true input is the uncached, read and written tokens, billed at list (OpenRouter bills list, m). P
+        # follows one of the four conventions, and P, c, w and C each come back exact, under the truth or missing
+        # (two at once in some cases). Whenever measured_input gives a count, it is at least the true input, but
+        # in two kinds of case, which no reading claims (c, from measured_input's sums):
+        # - the cached count under the truth (missing counts as 0) while P leaves out the reads or the writes:
+        #   the reads missing from every field cost 0.05 of the input price each (rule), so they can hide in the
+        #   tolerance, or offset another field (under "mixed", a cached count 20 w short passes reading "ii" and
+        #   counts 19 w short). P holding the reads and the writes, OpenRouter's convention, or a right cached
+        #   count rules it out;
+        # - P under even its own convention's count: tokens in no field, which "iv" takes for writes at
+        #   CACHE_WRITE_SHARE times the input price, so it can count up to a fifth of them short.
+        # The spec's reading "iii" would add a third, a write count under the truth while P leaves out the writes
+        # only; measured_input leaves it out (test_an_off_list_read_price_or_a_short_write_count_gives_no_count).
+        cases = counted_cases = 0
+        low = []
+        grid = [(u, c, w, completion) for u in (0, 7, 5_000) for c in (0, 10, 1_000, 40_000)
+                for w in (0, 50, 950, 5_000) for completion in (0, 1_000)]
+        for uncached, cached, written, completion in grid:
+            true = uncached + cached + written
+            cost = list_cost(uncached, cached, written, completion)
+            for convention in CONVENTIONS:
+                exact = {"P": reported_prompt(convention, uncached, cached, written), "c": cached, "w": written,
+                         "C": completion}
+                for fields in reported_fields(exact):
+                    response = openrouter_response(fields["P"] or 0, fields["c"], fields["w"], fields["C"] or 0, cost)
+                    if fields["P"] is None:
+                        response.usage.prompt_tokens = None
+                    if fields["C"] is None:
+                        response.usage.completion_tokens = None
+                    counted, reply, reading = read(response)
+                    cases += 1
+                    counted_cases += counted is not None
+                    if fields["P"] is None or fields["C"] is None:
+                        self.assertIsNone(counted)
+                    if fields == exact and written > 0 and convention in ("inclusive", "exclusive"):
+                        self.assertEqual((counted, reading), (true, "i" if convention == "inclusive" else "ii"))
+                    p_short = fields["P"] is not None and fields["P"] < exact["P"]
+                    c_short = (fields["c"] or 0) < cached
+                    stated = p_short or (c_short and convention != "inclusive")
+                    if counted is not None and counted < true and not stated:
+                        low.append((convention, fields, true, counted, reading))
+                self.assertIsNone(read(openrouter_response(exact["P"], cached, written, completion, None))[0])
+        self.assertGreater(cases, 5_000)
+        self.assertGreater(counted_cases, 2_000)
+        self.assertEqual(low, [])
 
 
 if __name__ == "__main__":
