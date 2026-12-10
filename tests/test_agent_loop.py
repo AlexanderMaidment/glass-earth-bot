@@ -676,6 +676,72 @@ class Money(LoopCase):
         self.assertEqual(text, live_answer(LIVE_PROMPT))
         self.assertEqual(self.spend_lines("call_refused"), [])
 
+    def test_the_forecasts_reserve_and_a_turns_worst_case_from_their_parts(self):
+        """
+        T1: the forecast's reserve is the first final's worst case on B + L, its parse, and for each further final
+        of a conditional extra_final_usd and a parse; a research turn's worst case is B and 6,000 output tokens.
+        (c) (B + L) x US$0.000004 x 1.25 in, 10,000 x US$0.00002 out, US$0.02 a parse and US$0.15 a further final
+        (rule: the price list and LoopLimits).
+        """
+        limits = LoopLimits()
+        expected = {
+            (0, 0, 1): "0.22", (0, 0, 4): "0.73", (0, 12_000, 1): "0.28", (0, 12_000, 4): "0.79",
+            (20_000, 0, 1): "0.32", (20_000, 0, 4): "0.83", (20_000, 12_000, 1): "0.38", (20_000, 12_000, 4): "0.89",
+        }
+        for (bound, live, finals), usd in expected.items():
+            with self.subTest(bound=bound, live=live, finals=finals):
+                self.assertEqual(final_reserve_usd(bound, live, finals, limits), Decimal(usd))
+        # (c) 20,000 x US$0.000005 + 6,000 x US$0.00002, and 6,000 x US$0.00002 with no input.
+        self.assertEqual(worst_turn_usd(20_000, limits.research_max_tokens), Decimal("0.22"))
+        self.assertEqual(worst_turn_usd(0, limits.research_max_tokens), Decimal("0.12"))
+
+    def test_long_question_text_with_research_at_its_worst_case_keeps_the_forecast(self):
+        """
+        T1: a binary question with 4 text fields of 7,400 characters (SYNTHETIC), each research call billed its
+        whole worst case on its byte bound. Every research call starts with room for its turn and for the
+        forecast's reserve, both on its bound (plan P0); nothing is rolled back or refused, and the forecast is made.
+        """
+        def field_of(sentence):
+            return (sentence * (7400 // len(sentence) + 1))[:7400]
+
+        question = binary_question().model_copy(update={
+            "question_text": field_of("Will the SYNTHETIC agency's winter report show a larger harvest? "),
+            "background_info": field_of("SYNTHETIC background sentence about the agency and its reports. "),
+            "resolution_criteria": field_of("SYNTHETIC criteria sentence that says how the question resolves. "),
+            "fine_print": field_of("SYNTHETIC fine print sentence with one more condition. "),
+        })
+
+        class WorstModel(ScriptedModel):
+            """Bills each research call its whole worst case on the request's byte bound (expected_bound)."""
+
+            def response(self, reply, kwargs):
+                if not self.is_final(kwargs):
+                    reply.cost = str(worst_case_cached_call_cost(LOOP_MODEL, expected_bound(kwargs),
+                                                                 kwargs["max_tokens"]))
+                return super().response(reply, kwargs)
+
+        rooms = []
+        reserve = self.meter.reserve_call
+
+        def recording_reserve(amount, model, purpose):
+            if purpose == "shadow_research":
+                rooms.append(self.meter.question_room())
+            return reserve(amount, model, purpose)
+
+        self.meter.reserve_call = recording_reserve
+        run = self.forecast(question, WorstModel(then=lambda n: Reply(calls=[fetch(f"https://example.org/{n}")])))
+        self.assertIsNotNone(run.answer)
+        self.assertEqual((run.state.stop_reason, run.state.rolled_back), ("money", 0))
+        self.assertEqual(self.spend_lines("call_refused"), [])
+        live = live_prompt_bound_for(question, run.brief)
+        limits = LoopLimits()
+        bounds = [call["bound"] for call in run.state.calls if call["purpose"] == "shadow_research"]
+        self.assertGreaterEqual(len(bounds), 2)
+        self.assertEqual(len(rooms), len(bounds))
+        for room, bound in zip(rooms, bounds):
+            self.assertGreaterEqual(room, worst_turn_usd(bound, limits.research_max_tokens)
+                                    + final_reserve_usd(bound, live, 1, limits))
+
     def test_the_conditional_keeps_room_for_four_finals(self):
         model = ScriptedModel(then=lambda n: Reply(calls=[fetch(f"https://example.org/{n}")], cost="0.12"))
         _, one, *_ = self.research_then_final(model, final=False)
