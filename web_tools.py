@@ -745,7 +745,8 @@ class _PageParser(HTMLParser):
     Tags break lines; a new line in the source is a soft break, and one inside pre or textarea is a
     break as <br> is. A table row or a term with its description is one line (_CELL_TAGS). Inside a
     cell, a block element at the cell's start or end gives nothing, and one between two runs of text
-    is a soft break.
+    is a soft break. Text after a cell's end tag but outside any cell starts with CELL_SEPARATOR, so it
+    is not glued to the cell's last word.
     """
 
     def __init__(self) -> None:
@@ -763,6 +764,8 @@ class _PageParser(HTMLParser):
         self._cells_on_line = 0
         self._cell_text = False
         self._cell_break = False
+        # Whether a cell's end tag came after the last cell, row or break tag (W-3).
+        self._after_cell = False
 
     def _break(self) -> None:
         if self._in_cell:
@@ -796,6 +799,8 @@ class _PageParser(HTMLParser):
             self.handle_starttag(tag, attrs)
 
     def _note(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in _CELL_TAGS or tag in _ROW_TAGS or tag in _BREAK_TAGS:
+            self._after_cell = False
         if tag in _ROW_TAGS or tag == "dt":
             self._in_cell = False
         if tag in _CELL_TAGS:
@@ -823,14 +828,22 @@ class _PageParser(HTMLParser):
             self._hidden_depth -= 1
             if self._hidden_depth == 0:
                 self._hidden_tag = None
+        if tag in _CELL_TAGS and self._in_cell:
+            self._after_cell = True
         if tag in _CELL_TAGS or tag in _ROW_TAGS:
             self._in_cell = False
         if tag in _BREAK_TAGS:
             self._break()
+        if tag in _ROW_TAGS or tag in _BREAK_TAGS:
+            self._after_cell = False
 
     def handle_data(self, data: str) -> None:
         if self._skipping or self._hidden_tag is not None:
             return
+        if self._after_cell and not self._in_cell and data.strip():
+            # Text a page puts after a cell, outside any cell: a line or role label there starts its own part.
+            self.parts.append(CELL_SEPARATOR)
+            self._after_cell = False
         data = data.replace("\r\n", "\n").replace("\r", "\n")
         for number, run in enumerate(data.split("\n")):
             if number and self._pre:
