@@ -188,7 +188,8 @@ def read_answer(
     """
     The answer as read, what its CDF is built from (None when it cannot be used) and its problem: for percentiles,
     the points with the stated tails; for one probability an outcome (numeric.answer_kind), the answer itself. unit is
-    the question's unit ("" for none, None when not known), which the answer's Unit line is checked against.
+    the question's unit ("" for none, None when not known), which the answer's Unit line is checked against. Values
+    with a % sign after each one (Answer.marked) are percents as written: the percent rule does not read them as shares.
     """
     if numeric.answer_kind(grid.bounds) == "pmf":
         answer = numeric.parse_discrete_answer(text, grid)
@@ -202,7 +203,7 @@ def read_answer(
     if answer.problem is not None or answer.stated is None:
         return answer, None, answer.problem
     points, problem = numeric.answer_problem(
-        answer.stated, grid, below=answer.below, above=answer.above, percent=percent
+        answer.stated, grid, below=answer.below, above=answer.above, percent=percent and not answer.marked
     )
     return answer, points, problem
 
@@ -226,7 +227,10 @@ async def ask_member(
     that raises while it is read is invalid too (never a failed call). settle_kinds picks the answer; its CDF gets P2's
     floors (to_submission_p2). When the floors refuse the re-ask's answer, a first answer whose only problem was range
     is used instead; a refusal of every usable answer is "floors". When the re-ask's answer is used, the reasoning
-    published is the first answer followed by the second.
+    published is the first answer followed by the second. On a question in percent, a first answer whose values all
+    lie between 0 and 1 can be shares of 1 or a right answer under 1% where the range holds both
+    (numeric.unsure_percent_median): its re-ask names both readings, and a second answer without a % sign after each
+    value is a units problem, so that P2 never picks a reading for the model.
     """
     question_unit = unit_text or ""
 
@@ -239,6 +243,10 @@ async def ask_member(
     first = await ask(prompt)
     answer, points, problem = read(first)
     first_kind = problem[0] if problem is not None else None
+    # R3-2 on 0 to 100: the percent rule's slip, and a right answer under 1%, look the same (the median as written).
+    unsure: float | None = None
+    if percent and first_kind == "units" and answer.problem is None and answer.stated is not None and not answer.marked:
+        unsure = numeric.unsure_percent_median(answer.stated, grid.bounds)
     asked_again = False
     second_answer: numeric.Answer | None = None
     second_points: dict[float, float] | None = None
@@ -247,7 +255,7 @@ async def ask_member(
     stand_down: str | None = None
     if problem is not None and may_reask():
         asked_again = True
-        reask = numeric.reask_text(problem, grid.bounds, latest=None, unit=unit_text)
+        reask = numeric.reask_text(problem, grid.bounds, latest=None, unit=unit_text, percent_median=unsure)
         messages = [
             {"role": "user", "content": prompt},
             {"role": "assistant", "content": first},
@@ -263,6 +271,13 @@ async def ask_member(
                 stand_down = type(error).__name__
         else:
             second_answer, second_points, second_problem = read(second_text)
+            usable = second_problem is None or second_problem[0] == "range"
+            if unsure is not None and usable and second_answer.stated is not None and not second_answer.marked:
+                # Asked which reading it means, the model did not say: a reading P2 picked could be wrong by 100 times.
+                second_points = None
+                second_problem = (
+                    "units", "the values have no % sign after each, so which reading they take is not known"
+                )
     second_kind = second_problem[0] if second_problem is not None else None
     choice = numeric.settle_kinds(first_kind, second_kind, asked_again)
     if choice == "drop":

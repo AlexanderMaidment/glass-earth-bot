@@ -143,6 +143,100 @@ class R3_2_ARightAnswerUnderOnePercentIsNotASlip(Case):
         self.assertEqual(found[0], "units")
 
 
+class R3_2_OnZeroToHundredTheReaskAsksWhichReading(Case):
+    """
+    R3-2's sub-case (fix round 2). On a percent question whose range holds the values both as written and times 100 (0
+    to 100), values all between 0 and 1 are a right answer under 1% or shares of 1 written for percents, and the two
+    look the same. The re-ask names both readings and asks for a % sign after each value; only an answer with one after
+    each value is used. So a model that follows the old message and multiplies, unmarked, is not posted.
+    """
+
+    PERCENT_0_TO_100 = numeric.Bounds(0.0, 100.0, False, False)
+    UNDER_1 = [0.02, 0.05, 0.08, 0.12, 0.18, 0.25, 0.32, 0.45, 0.6, 0.75, 0.9]
+    # The most a posted CDF can hold at 1% on 0 to 100: two cells, each at most P2's largest step, 0.95 x 0.2 (c: 0.38).
+    MOST_AT_ONE = 2 * numeric.OUR_MAX_STEP / (numeric.CONTINUOUS_POINTS - 1)
+
+    def at_one(self, result):
+        """The posted CDF at the value 1 (%): grid point 2 of 201 on 0 to 100."""
+        grid = numeric.Grid(self.PERCENT_0_TO_100)
+        return result.submission[round(grid.location(1.0) * (len(result.submission) - 1))]
+
+    def run_member(self, texts, bounds=None):
+        return member(bounds or self.PERCENT_0_TO_100, texts, percent=True, unit="%")
+
+    def test_a_model_that_follows_the_reask_unmarked_is_not_posted_clean(self):
+        # The reviewer's test (review question 3, R3-2), then what becomes of the member.
+        followed = lines([100 * v for v in self.UNDER_1], unit="%")
+        result, calls = self.run_member([lines(self.UNDER_1, unit="%"), followed])
+        self.assertEqual(len(calls), 2)
+        if result.used:
+            self.assertGreater(self.at_one(result), 0.5, "posted shares of 1 for a forecaster who said under 0.9%")
+        self.assertFalse(result.used)
+        self.assertEqual(result.note["reason"], "units")
+
+    def test_the_reask_names_both_readings_and_asks_for_a_percent_sign_after_each_value(self):
+        _, calls = self.run_member([lines(self.UNDER_1, unit="%")])
+        reask = calls[1][-1]["content"]
+        self.assertIn("As percents, your median of 0.25 is 0.25%; as shares of 1, it is 25%.", reask)
+        self.assertIn("with a % sign after each value", reask)
+        self.assertNotIn("repeat it", reask)
+
+    def test_a_repeated_unmarked_answer_falls_back(self):
+        result, calls = self.run_member([lines(self.UNDER_1, unit="%")])
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(result.used)
+        self.assertEqual(result.note["reason"], "units")
+
+    def test_a_right_answer_under_1_percent_marked_on_the_reask_is_used_as_it_is(self):
+        marked = lines(self.UNDER_1, unit="%", after="%")
+        result, calls = self.run_member([lines(self.UNDER_1, unit="%"), marked])
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(result.used, result.note)
+        self.assertAlmostEqual(self.MOST_AT_ONE, 0.38, places=9)
+        self.assertGreaterEqual(self.at_one(result), self.MOST_AT_ONE - 1e-9)
+
+    def test_shares_of_1_marked_as_percents_on_the_reask_are_used(self):
+        for after in ("%", " %", " percent"):
+            with self.subTest(after=after):
+                fixed = lines([100 * v for v in self.UNDER_1], unit="%", after=after)
+                result, _ = self.run_member([lines(self.UNDER_1, unit="%"), fixed])
+                self.assertTrue(result.used, result.note)
+                self.assertLess(self.at_one(result), 0.05)
+
+    def test_a_sign_after_some_values_only_is_not_used(self):
+        values = [numeric.plain_number(100 * v) for v in self.UNDER_1]
+        mixed = lines([], unit="%") + "\n" + "\n".join(
+            f"Percentile {p}: {v}{'' if p == 99 else '%'}" for p, v in zip(numeric.PERCENTILES, values)
+        )
+        result, _ = self.run_member([lines(self.UNDER_1, unit="%"), mixed])
+        self.assertFalse(result.used)
+        self.assertEqual(result.note["reason"], "units")
+
+    def test_a_first_answer_with_a_percent_sign_after_each_value_is_taken_as_written(self):
+        text = lines(self.UNDER_1, unit="%", after="%")
+        self.assertIsNone(problem(text, self.PERCENT_0_TO_100, percent=True))
+        result, calls = self.run_member([text])
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(result.used, result.note)
+        self.assertGreaterEqual(self.at_one(result), self.MOST_AT_ONE - 1e-9)
+
+    def test_where_the_range_cannot_hold_the_values_as_written_the_plain_reask_stands(self):
+        # Closed at 5%: values under 1 cannot be right as written, so they are a slip, and its fix is used unmarked.
+        five_up = numeric.Bounds(5.0, 100.0, False, False)
+        fractions = [0.06, 0.1, 0.14, 0.2, 0.26, 0.31, 0.36, 0.43, 0.5, 0.56, 0.65]
+        fixed = lines([100 * v for v in fractions], unit="%")
+        result, calls = self.run_member([lines(fractions, unit="%"), fixed], bounds=five_up)
+        self.assertIn("Check the unit and the scale", calls[1][-1]["content"])
+        self.assertTrue(result.used, result.note)
+
+    def test_the_parser_says_whether_every_value_has_a_percent_sign(self):
+        for after, marked in (("%", True), (" %", True), (" percent", True), (" per cent", True), ("", False)):
+            with self.subTest(after=after):
+                answer = numeric.parse_numeric_answer(lines(self.UNDER_1, unit="%", after=after), self.PERCENT_0_TO_100, "%")
+                self.assertIsNone(answer.problem)
+                self.assertEqual(answer.marked, marked)
+
+
 class R3_3_ASlipOfAThousandOnALogScale(Case):
     """On a log scale a median ten times the upper bound or more is a units slip: asked once, then dropped."""
 

@@ -796,15 +796,41 @@ def units_slip(
                 f"the median {plain_number(median)} is under a tenth of the question's lower bound, "
                 f"{plain_number(bounds.lower)}"
             )
-    low, high = _named_ends(bounds)
-    if percent and values is not None and low >= 0 and high >= PERCENT_RANGE_LEAST and low <= 100 * median <= high:
-        numbers = [float(v) for v in values]
-        if numbers and all(0.0 <= v <= 1.0 for v in numbers):
-            return (
-                "every value is between 0 and 1, but the question's unit is percent and its range runs to "
-                f"{plain_number(high)}"
-            )
+    if percent and values is not None and _fractions_for_percents(median, values, bounds):
+        return (
+            "every value is between 0 and 1, but the question's unit is percent and its range runs to "
+            f"{plain_number(_named_ends(bounds)[1])}"
+        )
     return None
+
+
+def _fractions_for_percents(median: float, values: Sequence[float], bounds: Bounds) -> bool:
+    """
+    The percent rule of units_slip, on a question in percent: its range, as the prompt names it, runs from 0 or more to
+    PERCENT_RANGE_LEAST or more, every value lies between 0 and 1, and the median times 100 lies inside the range.
+    """
+    low, high = _named_ends(bounds)
+    if not (low >= 0 and high >= PERCENT_RANGE_LEAST and low <= 100 * median <= high):
+        return False
+    numbers = [float(v) for v in values]
+    return bool(numbers) and all(0.0 <= v <= 1.0 for v in numbers)
+
+
+def unsure_percent_median(stated: Mapping[float, float], bounds: Bounds) -> float | None:
+    """
+    R3-2, on 0 to 100. On a question in percent: when the percent rule takes stated values for shares of 1 written for
+    percents and the range holds them as written too (their median is not under its lower end), they can as well be a
+    right answer under 1%, and the two look the same. Then the median as written, for a re-ask that names both readings
+    (reask_text) and asks for a % sign after each value; else None. A range that cannot hold the values as written (5
+    to 100, say) leaves only the slip, and its plain re-ask.
+    """
+    try:
+        median = _median_of(stated)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+    if not math.isfinite(median) or not _fractions_for_percents(median, list(stated.values()), bounds):
+        return None
+    return median if _named_ends(bounds)[0] <= median else None
 
 
 def _times(ratio: float) -> str:
@@ -877,23 +903,43 @@ def answer_problem(
     return points, problem
 
 
-def reask_text(problem: tuple[str, str], bounds: Bounds, latest: float | None = None, unit: str | None = None) -> str:
-    """What to show the model in its one re-ask: the mismatch, the range and the latest value."""
+def reask_text(
+    problem: tuple[str, str],
+    bounds: Bounds,
+    latest: float | None = None,
+    unit: str | None = None,
+    *,
+    percent_median: float | None = None,
+) -> str:
+    """
+    What to show the model in its one re-ask: the mismatch, the range and the latest value. With percent_median (the
+    median as written of an answer unsure_percent_median finds unsure), the re-ask names both readings of it and asks
+    for the answer again with a % sign after each value, instead of asking the model to check and repeat.
+    """
     def side(is_open: bool) -> str:
         return "open: the answer can lie beyond it" if is_open else "closed: the answer cannot lie beyond it"
 
     low, high = _named_ends(bounds)
-    lines = [
-        f"There is a problem with your answer: {problem[1]}.",
+    lines = [f"There is a problem with your answer: {problem[1]}."]
+    if percent_median is not None:
+        written, shares = plain_number(percent_median), plain_number(100 * percent_median)
+        lines.append(f"As percents, your median of {written} is {written}%; as shares of 1, it is {shares}%.")
+    lines.append(
         f"The question's range is {plain_number(low)} ({side(bounds.open_lower)}) to {plain_number(high)} "
-        f"({side(bounds.open_upper)})" + (f", in {unit}." if unit else "."),
-    ]
+        f"({side(bounds.open_upper)})" + (f", in {unit}." if unit else ".")
+    )
     if latest is not None and math.isfinite(latest):
         lines.append(f"The latest value is {plain_number(latest)}.")
-    lines.append(
-        "Check the unit and the scale, then give your answer again in the same format. "
-        "If you still hold your first answer after checking, repeat it."
-    )
+    if percent_median is not None:
+        lines.append(
+            "Say which you mean: give your answer again in the same format, with a % sign after each value, such as "
+            f"{written}% for percents as you wrote them or {shares}% for shares of 1."
+        )
+    else:
+        lines.append(
+            "Check the unit and the scale, then give your answer again in the same format. "
+            "If you still hold your first answer after checking, repeat it."
+        )
     return "\n".join(lines)
 
 
@@ -1062,7 +1108,9 @@ class Answer:
     """
     A member's answer as read from its own text: stated (percentile to value, in the question's unit), pmf (one
     probability an outcome, part 4), below and above (the chance beyond an open bound, as a fraction) and problem (a
-    kind from PROBLEM_KINDS and a message holding the model's own numbers, or None). The Unit line is never kept.
+    kind from PROBLEM_KINDS and a message holding the model's own numbers, or None). marked: every stated value has a
+    % sign, or the word percent, right after its number (_percent_marked), so on a question in percent the values are
+    percents as written. The Unit line is never kept.
     """
 
     stated: dict[int, float] | None
@@ -1070,6 +1118,7 @@ class Answer:
     below: float | None
     above: float | None
     problem: tuple[str, str] | None
+    marked: bool = False
 
 
 # Words of scale that must not follow a number, unless they are the unit itself: the answer is asked for in the
@@ -1151,6 +1200,14 @@ def _read_value(text: str, units: Sequence[str | None] = ()) -> float | None:
     return value if math.isfinite(value) else None
 
 
+def _percent_marked(text: str) -> bool:
+    """Whether a value is written with a % sign, or the word percent (or per cent), right after its number."""
+    found = _VALUE.match(text.strip())
+    if found is None:
+        return False
+    return bool(found.group("percent")) or _plain_words(found.group("rest")).startswith(("percent", "per cent"))
+
+
 def _read_percent(text: str, *, at_most_100: bool = False) -> tuple[float | None, str | None]:
     """A probability written as a percent: (the fraction, None), or (None, what is wrong with it)."""
     found = _VALUE.match(text.strip())
@@ -1220,6 +1277,7 @@ def parse_numeric_answer(text: str, bounds: Bounds, unit: str | None = None) -> 
             if wrong is not None:
                 return Answer(None, None, None, None, ("invalid", wrong))
             read[side] = value
+    marked = all(_percent_marked(found[p]) for p in PERCENTILES)
     if unit is not None and stated_unit is not None:
         named, own = _scales(stated_unit), _scales(unit)
         extra = [word for scale, word in sorted(named.items()) if scale not in own]
@@ -1227,8 +1285,9 @@ def parse_numeric_answer(text: str, bounds: Bounds, unit: str | None = None) -> 
             return Answer(
                 stated, None, read["below"], read["above"],
                 ("units", f"the Unit line names a scale ({', '.join(extra)}) that the question's unit does not have"),
+                marked,
             )
-    return Answer(stated, None, read["below"], read["above"], None)
+    return Answer(stated, None, read["below"], read["above"], None, marked)
 
 
 # ------------------------------------------------------------ a discrete answer, one probability an outcome (P2, part 4)

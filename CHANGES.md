@@ -28,7 +28,7 @@ of one here by hand. Earlier changes are in the git history and LESSONS.md.
   answer. Found while looking into question
   47348, which got no forecast on 14 December. Prompt text and models
   unchanged.
-- 2026-12-10 (fingerprint 6330f15cfcb2): P2 numeric, built behind
+- 2026-12-10 (fingerprint 14a73f5c6e06): P2 numeric, built behind
   GLASS_EARTH_P2_NUMERIC and off by default, so every forecast is as before.
   When it is on, a numeric question asks for eleven percentiles, from the
   1st to the 99th, and the chance beyond each open bound, and a discrete
