@@ -1686,6 +1686,30 @@ class Bounds(LoopCase):
                         _, state, *_ = self.research_then_final(model)
                     self.assertEqual((state.stop_reason, state.errors), ("done", []))
 
+    def test_a_stray_final_count_over_its_bound_logs_bound_broken(self):
+        """
+        T8: the final's first reply is a stray tool call whose count, at its list cost, is its byte bound and 500
+        (SYNTHETIC). The final turn logs BoundBroken once, with no number, and the forecast is still made.
+        """
+        toolbox = FakeToolBox(self.meter)
+        schemas = toolbox.schemas()
+        model = ScriptedModel([Reply(calls=[search()]), Reply(text="SYNTHETIC notes.")])
+
+        def final(prompt, n):
+            if n == 1:
+                sent = [unmarked(message) for message in model.requests[-1]["messages"]]
+                return Reply(calls=[search()], usage=(expected_bound({"messages": sent, "tools": schemas}) + 500,
+                                                      0, 0, 400))
+            return Reply(text=live_answer(prompt))
+
+        model.final = final
+        with self.assertLogs("agent_loop", level="ERROR") as logs:
+            _, _, text, *_ = self.research_then_final(model, toolbox)
+        self.assertEqual(logs.output, ["ERROR:agent_loop:A loop call counted more input tokens than its bound "
+                                       "(BoundBroken)"])
+        self.assertFalse(any(character.isdigit() for line in logs.output for character in line))
+        self.assertEqual(text, live_answer(LIVE_PROMPT))
+
     def test_every_reservation_is_at_least_the_stand_in_count(self):
         """
         Each loop call's reserved input bound is at least what litellm's bundled stand-in tokenizer counts for
