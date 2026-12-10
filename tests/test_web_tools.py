@@ -766,6 +766,69 @@ class CrowdAndSecrets(WebCase):
         for number in (1, 30):
             self.assertIn(f"SYNTHETIC headline {number:02d} on the harvest", result.text)
 
+    def test_a_crowd_label_keeps_its_number_after_a_sentence_in_its_cell(self):
+        # N2-1: a sentence in a cell ends its line (N1-3), but not while the line names the crowd before
+        # that sentence's block, so a number in a later block goes with its label in layer 9.
+        pages = {
+            "a note block, then the number": (
+                "<table><tr><td>Metaculus community prediction</td><td><p>Updated daily.</p><p>81%</p></td></tr>"
+                "<tr><td>SYNTHETIC poll</td><td><p>Updated weekly.</p><p>52%</p></td></tr></table>"
+            ),
+            "a term list": (
+                "<dl><dt>Community forecast</dt><dd><p>As of 8 December.</p><p>81%</p></dd>"
+                "<dt>SYNTHETIC poll</dt><dd><p>As of 1 December.</p><p>52%</p></dd></dl>"
+            ),
+            "a question block": (
+                "<table><tr><td>Community prediction</td><td><div>Will it happen?</div><div>81%</div></td></tr>"
+                "<tr><td>SYNTHETIC poll</td><td>52%</td></tr></table>"
+            ),
+            "the label a block of the number's cell": (
+                "<table><tr><td>Source</td><td><p>Metaculus community prediction</p><p>Updated daily.</p>"
+                "<p>81%</p></td></tr><tr><td>SYNTHETIC poll</td><td>52%</td></tr></table>"
+            ),
+            "the label over source lines and a tag": (
+                "<table>\n<tr>\n<td>Metaculus <b>community</b>\nprediction</td>\n<td>\n<p>Updated daily.</p>\n"
+                "<p>81%</p>\n</td>\n</tr>\n<tr>\n<td>SYNTHETIC poll</td>\n<td>52%</td>\n</tr>\n</table>\n"
+            ),
+            "two notes and a line break": (
+                "<table><tr><td>Community forecast</td><td><p>Updated daily.</p>From 1,200 forecasters.<br>81%"
+                "</td></tr><tr><td>SYNTHETIC poll</td><td>52%</td></tr></table>"
+            ),
+            "a look-alike letter in the label": (
+                "<table><tr><td>Community f" + chr(0x043E) + "recast</td><td><p>Updated daily.</p><p>81%</p>"
+                "</td></tr><tr><td>SYNTHETIC poll</td><td>52%</td></tr></table>"
+            ),
+        }
+        for name, body in pages.items():
+            with self.subTest(name):
+                result, _, _ = self.fetch("https://www.example.org/s", {"www.example.org/s": page(body)})
+                self.assertTrue(result.ok, result.text)
+                self.assertNotIn("81", result.text)
+                self.assertIn("52%", result.text)
+        # A row that names no crowd still breaks after a sentence, and the number first goes with its row as before.
+        self.assertIn("SYNTHETIC poll | Updated weekly.\n52%", html_to_text(pages["a note block, then the number"]))
+        control = (
+            "<table><tr><td>Metaculus community prediction</td><td><p>81%</p><p>Updated daily.</p></td></tr></table>"
+        )
+        self.assertEqual(without_crowd_sentences(html_to_text(control)), ("", 1))
+        # A sentence that names the crowd is not a label: a page laid out in a table still loses only that
+        # sentence, with a cell after it in the row (N1-3).
+        for where in ("first", "in the middle"):
+            with self.subTest(where):
+                report = (
+                    "<table><tr><td>Home</td><td>"
+                    + ("<p>SYNTHETIC wheat output rose 4% in 2026.</p>" if where == "in the middle" else "")
+                    + "<p>A forecasting site's community prediction for the event is 81%.</p>"
+                    "<p>SYNTHETIC stocks stood at 42 million tonnes.</p><p>SYNTHETIC exports fell 3% in November.</p>"
+                    "</td><td>SYNTHETIC sidebar links</td></tr></table>"
+                )
+                result, _, _ = self.fetch("https://www.example.org/r", {"www.example.org/r": page(report)})
+                self.assertTrue(result.ok, result.text)
+                self.assertNotIn("81%", result.text)
+                for kept in ("42 million tonnes.", "fell 3% in November.", "SYNTHETIC sidebar links"):
+                    self.assertIn(kept, result.text)
+                self.assertIn("[1 sentence(s) that named", result.text)
+
     def test_outgoing_secret_refused(self):
         secret = "SYNTHETIC-secret-value-1234"
         key_like = "sk-" + "SYNTHETIC" + "x" * 16

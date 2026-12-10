@@ -29,7 +29,8 @@ Metaculus is refused in layers (rule: the job's point 4):
  9. sentences that name Metaculus or a community prediction or forecast, in any spelling, are
     dropped. Only tags break a page's lines, not the new lines of its source, and a table row, or a
     term with its description, is read as one line and goes whole. A block inside a cell starts a
-    new line after a full sentence (_settled), so a page laid out in a table loses only that sentence;
+    new line after a full sentence (_settled), so a page laid out in a table loses only that sentence,
+    unless the line names the crowd before that sentence's block, so a crowd label keeps its number;
 10. a search hit whose address fails a layer, whose title names either, or whose summary holds a
     refused address, is dropped; each result keeps its own fields, whatever their order, and an
     answer with no fields loses each paragraph that names either or holds a refused address.
@@ -657,7 +658,8 @@ CELL_SEPARATOR = " | "
 # Elements whose text keeps its new lines, as a browser shows them.
 _PRE_TAGS = frozenset({"pre", "textarea"})
 # (e) Inside a cell, a block element starts a new line once the line holds this many characters,
-# so a cell of text with no full stops (a list of headlines, say) is not read as one long line.
+# so a cell of text with no full stops (a list of headlines, say) is not read as one long line,
+# and a crowd label holds the blocks after it (_settled) on no longer a line than this.
 CELL_LINE_CHARS = 300
 _ENDS_SENTENCE = re.compile("[.!?][\"'’”)\\]]*$")
 # Elements with no content: a hidden one hides nothing.
@@ -818,8 +820,10 @@ def _settled(parts: Sequence[str | _SoftBreak]) -> str:
     The parser's parts as text, each soft break a space or a new line. It is a new line when the
     text after it starts with a role label (_STARTS_WITH_ROLE_LABEL, read as as_data reads it), so
     as_data marks that line as it did when the line stood alone in the source; and, in a cell, when
-    the text before it ends a sentence or its line already holds CELL_LINE_CHARS characters. Joining
-    lines hides nothing else from as_data: its other patterns match anywhere in a line.
+    its line already holds CELL_LINE_CHARS characters, or when the text before it ends a sentence and
+    the line names no crowd (_names_crowd) before the block that sentence ends: a crowd label keeps
+    the blocks after it, so its number goes with it in layer 9. Joining lines hides nothing else
+    from as_data: its other patterns match anywhere in a line.
     """
     runs: list[list[str]] = [[]]
     marks: list[_SoftBreak] = []
@@ -831,23 +835,35 @@ def _settled(parts: Sequence[str | _SoftBreak]) -> str:
             runs[-1].append(part)
     texts = ["".join(run) for run in runs]
     out = [texts[0]]
-    # The line being built: its length with white space closed up, and its last text.
+    # The line being built: its length with white space closed up and its last text; while it holds
+    # fewer than CELL_LINE_CHARS characters, its text before the block being read (earlier) and that
+    # block's text; and whether it names the crowd before that block (held, read once a line).
     line = texts[0].rsplit("\n", 1)[-1]
-    length, last = len(" ".join(line.split())), line.rstrip()
+    block = " ".join(line.split())
+    length, last, earlier, held = len(block), line.rstrip(), "", False
     for number, mark in enumerate(marks):
         after = texts[number + 1]
         # The text after the break, to the end of its second line: a label can be split from its colon.
         lead = after if "\n" in after or number + 2 >= len(texts) else after + " " + texts[number + 2]
         head = " ".join(" ".join(lead.split("\n", 2)[:2]).split())
+        ends = mark.in_cell and length < CELL_LINE_CHARS and _ENDS_SENTENCE.search(last) is not None
+        if ends and not held:
+            # A block starts after a cell separator too, so a label cell counts as before the sentence.
+            held = _names_crowd(earlier + " " + block.rpartition(CELL_SEPARATOR)[0])
         new_line = _STARTS_WITH_ROLE_LABEL.match(_folded(_plain(head))) is not None or (
-            mark.in_cell and (_ENDS_SENTENCE.search(last) is not None or length >= CELL_LINE_CHARS)
+            mark.in_cell and (length >= CELL_LINE_CHARS or (ends and not held))
         )
         out.append("\n" if new_line else " ")
         out.append(after)
         if new_line or "\n" in after:
-            length, last = 0, ""
+            length, last, earlier, block, held = 0, "", "", "", False
+        elif mark.in_cell and length < CELL_LINE_CHARS:
+            earlier, block = earlier + " " + block, ""
         tail = after.rsplit("\n", 1)[-1]
-        length += len(" ".join(tail.split())) + 1
+        closed = " ".join(tail.split())
+        if length < CELL_LINE_CHARS:
+            block += " " + closed
+        length += len(closed) + 1
         if tail.strip():
             last = tail.rstrip()
     return "".join(out)
