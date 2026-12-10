@@ -657,14 +657,23 @@ def range_check(cdf: Sequence[float]) -> str | None:
 PROBLEM_KINDS = ("invalid", "units", "range")
 
 
+def _named_ends(bounds: Bounds) -> tuple[float, float]:
+    """The ends a prompt names: the bounds, or on a discrete grid its first and last outcomes (0, not -0.5)."""
+    if bounds.inbound_outcome_count is not None:
+        values = Grid(bounds).outcome_values()
+        return values[0], values[-1]
+    return bounds.lower, bounds.upper
+
+
 def answer_format(bounds: Bounds) -> str:
     """The lines a member's answer must end with: its unit, eleven percentiles, the probability beyond each open bound."""
+    low, high = _named_ends(bounds)
     lines = ["Unit: (the unit your numbers are in, as the question states it)"]
     lines += [f"Percentile {p}: XX" for p in PERCENTILES]
     if bounds.open_lower:
-        lines.append(f"Probability below {plain_number(bounds.lower)}: XX%")
+        lines.append(f"Probability below {plain_number(low)}: XX%")
     if bounds.open_upper:
-        lines.append(f"Probability above {plain_number(bounds.upper)}: XX%")
+        lines.append(f"Probability above {plain_number(high)}: XX%")
     return "\n".join(lines)
 
 
@@ -685,6 +694,8 @@ def with_tails(
     """
     out = {float(p): float(v) for p, v in stated.items()}
     grid = Grid(bounds)
+    # The bound as the answer lines name it: on a discrete grid, its first or last outcome (_named_ends).
+    named = dict(zip(("below", "above"), _named_ends(bounds)))
     sides = (
         ("below", below, bounds.open_lower, float(bounds.lower), False),
         ("above", above, bounds.open_upper, float(bounds.upper), True),
@@ -703,7 +714,9 @@ def with_tails(
             continue
         p = same[0]
         if not abs(grid.location(out[p]) - grid.location(bound)) <= 0.01:
-            raise DistributionError(f"The stated probability {side} {plain_number(bound)} contradicts the stated {plain_number(p)}th percentile")
+            raise DistributionError(
+                f"The stated probability {side} {plain_number(named[side])} contradicts the stated {plain_number(p)}th percentile"
+            )
         out[p] = bound
     return out
 
@@ -824,9 +837,10 @@ def reask_text(problem: tuple[str, str], bounds: Bounds, latest: float | None = 
     def side(is_open: bool) -> str:
         return "open: the answer can lie beyond it" if is_open else "closed: the answer cannot lie beyond it"
 
+    low, high = _named_ends(bounds)
     lines = [
         f"There is a problem with your answer: {problem[1]}.",
-        f"The question's range is {plain_number(bounds.lower)} ({side(bounds.open_lower)}) to {plain_number(bounds.upper)} "
+        f"The question's range is {plain_number(low)} ({side(bounds.open_lower)}) to {plain_number(high)} "
         f"({side(bounds.open_upper)})" + (f", in {unit}." if unit else "."),
     ]
     if latest is not None and math.isfinite(latest):
@@ -1057,7 +1071,7 @@ def _read_value(text: str) -> float | None:
     return value if math.isfinite(value) else None
 
 
-def _read_percent(text: str) -> tuple[float | None, str | None]:
+def _read_percent(text: str, *, at_most_100: bool = False) -> tuple[float | None, str | None]:
     """A probability written as a percent: (the fraction, None), or (None, what is wrong with it)."""
     found = _VALUE.match(text.strip())
     if found is None or not found.group("percent"):
@@ -1069,7 +1083,10 @@ def _read_percent(text: str) -> tuple[float | None, str | None]:
     value = float(found.group("digits").replace(",", "") + (found.group("decimals") or "") + (found.group("exponent") or ""))
     if head == "-" and value != 0:
         return None, "give each probability as a percent such as 3%"
-    if not math.isfinite(value) or value >= 100:
+    if at_most_100:
+        if not math.isfinite(value) or value > 100:
+            return None, "a probability must be at most 100%"
+    elif not math.isfinite(value) or value >= 100:
         return None, "a probability beyond a bound must be under 100%"
     return value / 100, None
 
@@ -1120,3 +1137,79 @@ def parse_numeric_answer(text: str, bounds: Bounds) -> Answer:
             read[side] = value
     return Answer(stated, None, read["below"], read["above"], None)
 
+
+# ------------------------------------------------------------ a discrete answer, one probability an outcome (P2, part 4)
+
+_OUTCOME_LINE = re.compile(r"^(?:(below|above)\s+)?([+\-$€£]?\s*\d[\d,]*(?:\.\d+)?)\s*:\s*(.*)$", re.IGNORECASE)
+
+
+def answer_kind(bounds: Bounds) -> str:
+    """How a member answers: "pmf" (one probability an outcome) up to PMF_MAX_OUTCOMES outcomes, else "percentiles"."""
+    count = bounds.inbound_outcome_count
+    return "pmf" if count is not None and count <= PMF_MAX_OUTCOMES else "percentiles"
+
+
+def _outcome_index(label: float, grid: Grid) -> int | None:
+    """The outcome whose cell middle lies within a quarter cell of the label's place, or None."""
+    n = grid.outcomes
+    location = grid.location(label)
+    if not math.isfinite(location):
+        return None
+    index = round(location * n - 0.5)
+    if 0 <= index < n and abs(location - (index + 0.5) / n) <= 0.25 / n:
+        return index
+    return None
+
+
+def parse_discrete_answer(text: str, grid: Grid) -> Answer:
+    """
+    One probability for each outcome of a discrete question of up to PMF_MAX_OUTCOMES outcomes, and for beyond each open
+    bound, read from the member's own text. Lines are cleaned as for parse_numeric_answer. "<number>: <percent>" is an
+    outcome, mapped by place (_outcome_index); "Below <number>: <percent>" and "Above <number>: <percent>" are read at
+    an open bound only. A line whose value holds no % is not an answer line. The last line for an outcome wins, and only
+    that line is read; a missing outcome reads 0. A clean percent on a number that is no outcome is invalid. The
+    probabilities must sum to within 10 points of 100% (cdf_from_pmf's sum_tolerance), and some must lie inside the
+    range.
+    """
+    n = grid.outcomes
+    outcome_text: dict[int, str] = {}
+    tail_text: dict[str, str] = {}
+    for line in str(text).splitlines():
+        matched = _OUTCOME_LINE.match(_clean_line(line))
+        if matched is None:
+            continue
+        side, label_text, value_text = matched.group(1), matched.group(2), matched.group(3)
+        if "%" not in value_text:
+            # Not an answer line: the reasoning can hold "2026: ..." too.
+            continue
+        label = _read_value(label_text)
+        if label is None:
+            continue
+        if side is not None:
+            side = side.lower()
+            if (side == "below" and grid.bounds.open_lower) or (side == "above" and grid.bounds.open_upper):
+                tail_text[side] = value_text
+            continue
+        index = _outcome_index(label, grid)
+        if index is not None:
+            outcome_text[index] = value_text
+        elif _read_percent(value_text, at_most_100=True)[1] is None:
+            return Answer(None, None, None, None, ("invalid", f"{plain_number(label)} is not one of the outcomes"))
+    pmf = [0.0] * n
+    for index, value_text in outcome_text.items():
+        value, wrong = _read_percent(value_text, at_most_100=True)
+        if wrong is not None:
+            return Answer(None, None, None, None, ("invalid", wrong))
+        pmf[index] = value
+    tails: dict[str, float] = {}
+    for side, value_text in tail_text.items():
+        value, wrong = _read_percent(value_text)
+        if wrong is not None:
+            return Answer(None, None, None, None, ("invalid", wrong))
+        tails[side] = value
+    total = sum(pmf) + sum(tails.values())
+    if abs(total - 1.0) > 0.10:
+        return Answer(None, None, None, None, ("invalid", f"the probabilities sum to {plain_number(round(total * 100, 2))}%"))
+    if sum(pmf) <= 0:
+        return Answer(None, None, None, None, ("invalid", "no probability is inside the question's range"))
+    return Answer(None, pmf, tails.get("below"), tails.get("above"), None)

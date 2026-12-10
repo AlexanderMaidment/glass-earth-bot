@@ -1540,7 +1540,11 @@ class GlassEarthBot(ForecastBot):
             cdf, used = self._p2_shadow.get(question.id_of_question, (None, False))
         else:
             cdf, used = None, isinstance(aggregated, p2.P2NumericDistribution)
-        return p2.question_note(self.p2_numeric, self._p2_even_floor, list(members.values()), used=used, cdf=cdf)
+        bounds, _ = p2.bounds_for(question)
+        kind = numeric.answer_kind(bounds) if bounds is not None else "percentiles"
+        return p2.question_note(
+            self.p2_numeric, self._p2_even_floor, list(members.values()), used=used, cdf=cdf, answer=kind
+        )
 
     def _p2_rule_text(self, question: MetaculusQuestion, prediction: Any) -> str:
         """How a P2 forecast was made, for the comment and the ledger."""
@@ -1552,7 +1556,11 @@ class GlassEarthBot(ForecastBot):
             tails.append(f"{_percent(P2_TAIL_FLOOR)} above it")
         tail_text = " and at least " + " and ".join(tails) if tails else ""
         even = f", with {_percent(prediction.even_floor)} of the probability spread evenly over the range"
-        words = "eleven percentiles" + (" and its chance beyond each open bound" if tails else "")
+        bounds, _ = p2.bounds_for(question)
+        pmf = bounds is not None and numeric.answer_kind(bounds) == "pmf"
+        words = ("a probability for each outcome" if pmf else "eleven percentiles") + (
+            " and its chance beyond each open bound" if tails else ""
+        )
         if prediction.members == 1:
             return f"1 forecast from {model}, from {words}, submitted as its cumulative distribution{even}{tail_text}."
         return (
@@ -3197,8 +3205,23 @@ class GlassEarthBot(ForecastBot):
         """
         P2's numeric prompt: the live prompt (_run_forecast_on_numeric) with two
         changes only, its order rule and its answer lines (numeric.answer_format:
-        eleven percentiles and the chance beyond each open bound).
+        eleven percentiles and the chance beyond each open bound; for a discrete
+        question of up to 40 outcomes, numeric.discrete_answer_format: one
+        probability an outcome).
         """
+        if numeric.answer_kind(bounds) == "pmf":
+            order_rule = (
+                "Give one probability for each outcome below, as a percent such as 3%; together they sum to 100%."
+            )
+            reasoning_rule = "Do not write outcome lines here; keep them for your final answer."
+            answer_lines = numeric.discrete_answer_format(numeric.Grid(bounds))
+        else:
+            order_rule = (
+                "Give a value for each percentile below. A value never falls as the percentile rises; "
+                "the same value at several percentiles means you expect exactly that value."
+            )
+            reasoning_rule = 'Do not use the "Percentile" format here; keep it for your final answer.'
+            answer_lines = numeric.answer_format(bounds)
         upper_bound_message, lower_bound_message = (
             self._create_upper_and_lower_bound_messages(question)
         )
@@ -3227,10 +3250,10 @@ class GlassEarthBot(ForecastBot):
             Formatting Instructions:
             - Please notice the units requested and give your answer in these units (e.g. whether you represent a number as 1,000,000 or 1 million).
             - Never use scientific notation.
-            - Give a value for each percentile below. A value never falls as the percentile rises; the same value at several percentiles means you expect exactly that value.
+            - {order_rule}
 
             Write your reasoning in these steps, in this order:
-            1. Reference class and base rate. Choose a reference class, such as past values of this quantity or of similar quantities. Say what the class is and what values were typical in it: a middle value and a range, in words, before you consider anything specific to now. Do not use the "Percentile" format here; keep it for your final answer.
+            1. Reference class and base rate. Choose a reference class, such as past values of this quantity or of similar quantities. Say what the class is and what values were typical in it: a middle value and a range, in words, before you consider anything specific to now. {reasoning_rule}
             2. Current evidence. Cover the outcome if nothing changed, the outcome if the current trend continued, and what experts and markets expect. For each, say whether it moves you up or down from the base rate, and roughly how far. If the quantity is a figure a company will report for a period (such as revenue or sales), anchor first on the company's own guidance for that period, then on how that company has usually landed against its guidance, and say both before going further.
             3. Time left. Say how long until the outcome is known.
             4. Tails. Briefly describe an unexpected scenario that gives a low outcome and one that gives a high outcome.
@@ -3241,7 +3264,7 @@ class GlassEarthBot(ForecastBot):
 
             The last thing you write is your final answer, in exactly these lines, with each probability as a percent such as 3%:
             "
-            {numeric.answer_format(bounds)}
+            {answer_lines}
             "
             """
         )

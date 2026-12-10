@@ -50,7 +50,7 @@ PROMPT_HELPERS = (
 # Module-level names whose values go into a prompt or decide what reaches one.
 PROMPT_CONSTANTS = ("NOT_STATED", "_METACULUS_ADDRESS", "_SENTENCE_END")
 # numeric.py's functions and constants that write into P2's prompt (p2_numeric.py).
-NUMERIC_PROMPT_HELPERS = ("answer_format", "discrete_answer_format", "reask_text", "plain_number")
+NUMERIC_PROMPT_HELPERS = ("answer_format", "discrete_answer_format", "reask_text", "plain_number", "_named_ends")
 NUMERIC_PROMPT_CONSTANTS = ("PERCENTILES", "PLAIN_DIGITS")
 MODEL_ID = re.compile(r"""["'](openrouter/[^"'\s]+)["']""")
 FINGERPRINT_CHARS = 12

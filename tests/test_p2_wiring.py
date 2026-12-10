@@ -108,7 +108,8 @@ class Script:
     def __call__(self, model, prompt, n):
         import main
 
-        kind = "again" if "There is a problem with your answer:" in prompt else "first" if "Percentile 99:" in prompt else "live"
+        first = "Percentile 99:" in prompt or "Give one probability for each outcome below" in prompt
+        kind = "again" if "There is a problem with your answer:" in prompt else "first" if first else "live"
         member = main._ensemble_member.get()
         self.calls.append((kind, member))
         answer = self.answers[kind]
@@ -213,8 +214,9 @@ class SettingTests(P2Case):
         )
         self.assertEqual(
             p2_numeric.p2_text("on"),
-            "P2 numeric: on (GLASS_EARTH_P2_NUMERIC): numeric questions ask for eleven percentiles, with 5% spread "
-            "evenly (GLASS_EARTH_P2_EVEN_FLOOR); any failure uses the six-percentile path.",
+            "P2 numeric: on (GLASS_EARTH_P2_NUMERIC): numeric and discrete questions ask for eleven percentiles or "
+            "one probability an outcome, with 5% spread evenly (GLASS_EARTH_P2_EVEN_FLOOR); any failure uses the "
+            "six-percentile path.",
         )
         self.assertEqual(
             p2_numeric.p2_text("shadow"),
@@ -368,7 +370,10 @@ class AdapterTests(P2Case):
         bounds, why = p2_numeric.bounds_for(numeric_question(low=1.0, high=1000.0, zero_point=0.0))
         self.assertEqual((bounds.lower, bounds.upper, bounds.zero_point, why), (1.0, 1000.0, 0.0, None))
         self.assertEqual(p2_numeric.bounds_for(numeric_question(cdf_size=101)), (None, "grid"))
-        self.assertEqual(p2_numeric.bounds_for(numeric_question(kind=DiscreteQuestion, cdf_size=12, low=-0.5, high=10.5)), (None, "type"))
+        self.assertEqual(
+            p2_numeric.bounds_for(numeric_question(kind=DiscreteQuestion, cdf_size=12, low=-0.5, high=10.5)),
+            (numeric.Bounds(-0.5, 10.5, True, True, None, 11), None),
+        )
         self.assertEqual(p2_numeric.bounds_for(numeric_question(low=1.0, high=100.0, zero_point=5.0)), (None, "bounds"))
         date = DateQuestion(
             question_text="When will the SYNTHETIC event happen?", id_of_post=1, id_of_question=2,

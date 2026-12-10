@@ -1,5 +1,6 @@
 """
-P2 numeric: a numeric question's members asked for eleven percentiles and the chance beyond each open bound, read
+P2 numeric: a numeric question's members asked for eleven percentiles and the chance beyond each open bound (a
+discrete question of up to 40 outcomes: one probability an outcome, numeric.parse_discrete_answer), read
 by the bot itself (numeric.parse_numeric_answer, no parsing model), asked once more about an answer it cannot use,
 and submitted as a CDF with P2's floors (numeric.to_submission_p2) instead of the six-percentile path's.
 
@@ -80,8 +81,8 @@ def p2_text(mode: str, even_floor: float | None = None) -> str:
     share = numeric.even_share(numeric.EVEN_FLOOR_DEFAULT if even_floor is None else even_floor)
     if mode == "on":
         return (
-            f"P2 numeric: on ({P2_ENV}): numeric questions ask for eleven percentiles, with {_percent(share)} "
-            f"spread evenly ({P2_FLOOR_ENV}); any failure uses the six-percentile path."
+            f"P2 numeric: on ({P2_ENV}): numeric and discrete questions ask for eleven percentiles or one probability "
+            f"an outcome, with {_percent(share)} spread evenly ({P2_FLOOR_ENV}); any failure uses the six-percentile path."
         )
     if mode == "shadow":
         return f"P2 numeric: shadow ({P2_ENV}): P2 is asked beside the six-percentile path and recorded, never posted."
@@ -91,14 +92,18 @@ def p2_text(mode: str, even_floor: float | None = None) -> str:
 def bounds_for(question: MetaculusQuestion) -> tuple[numeric.Bounds | None, str | None]:
     """
     The question's range as numeric.Bounds, or None and why: "date" (dates keep their own path), "type" (not a
-    continuous numeric question; discrete is part 4), "grid" (not the 201-point grid) or "bounds" (no valid range).
-    lower_bound and upper_bound are the question's actual bounds, the scale's range_min and range_max.
+    numeric or discrete question), "grid" (a continuous question not on the 201-point grid) or "bounds" (no valid
+    range). lower_bound and upper_bound are the question's actual bounds, the scale's range_min and range_max; a
+    discrete question's are the half-step range (outcomes 0 to 10 on -0.5 to 10.5), with cdf_size - 1 outcomes.
     """
     if isinstance(question, DateQuestion):
         return None, "date"
-    if not isinstance(question, NumericQuestion) or isinstance(question, DiscreteQuestion):
+    if not isinstance(question, NumericQuestion):
         return None, "type"
-    if question.cdf_size != numeric.CONTINUOUS_POINTS:
+    discrete = isinstance(question, DiscreteQuestion)
+    if not discrete and question.cdf_size != numeric.CONTINUOUS_POINTS:
+        return None, "grid"
+    if discrete and (not isinstance(question.cdf_size, int) or question.cdf_size < 2):
         return None, "grid"
     try:
         bounds = numeric.Bounds(
@@ -107,7 +112,7 @@ def bounds_for(question: MetaculusQuestion) -> tuple[numeric.Bounds | None, str 
             bool(question.open_lower_bound),
             bool(question.open_upper_bound),
             zero_point=None if question.zero_point is None else float(question.zero_point),
-            inbound_outcome_count=None,
+            inbound_outcome_count=question.cdf_size - 1 if discrete else None,
         )
     except (numeric.DistributionError, TypeError, ValueError):
         return None, "bounds"
@@ -179,8 +184,19 @@ class MemberResult:
 
 def read_answer(
     text: str, grid: numeric.Grid, *, percent: bool
-) -> tuple[numeric.Answer, dict[float, float] | None, tuple[str, str] | None]:
-    """The answer as read, its points with the stated tails (None when it cannot be used) and its problem."""
+) -> tuple[numeric.Answer, Any, tuple[str, str] | None]:
+    """
+    The answer as read, what its CDF is built from (None when it cannot be used) and its problem: for percentiles,
+    the points with the stated tails; for one probability an outcome (numeric.answer_kind), the answer itself.
+    """
+    if numeric.answer_kind(grid.bounds) == "pmf":
+        answer = numeric.parse_discrete_answer(text, grid)
+        if answer.problem is not None or answer.pmf is None:
+            return answer, None, answer.problem
+        problem = numeric.discrete_problem(answer.pmf, grid, below=answer.below or 0.0, above=answer.above or 0.0)
+        if problem is not None and problem[0] != "range":
+            return answer, None, problem
+        return answer, answer, problem
     answer = numeric.parse_numeric_answer(text, grid.bounds)
     if answer.problem is not None or answer.stated is None:
         return answer, None, answer.problem
@@ -253,7 +269,10 @@ async def ask_member(
     else:
         text = first
     try:
-        heights = numeric.cdf_from_percentiles(points, grid)
+        if isinstance(points, numeric.Answer):
+            heights = numeric.cdf_from_pmf(points.pmf, grid, below=points.below or 0.0, above=points.above or 0.0)
+        else:
+            heights = numeric.cdf_from_percentiles(points, grid)
         submission = numeric.to_submission_p2(heights, grid, even_floor=even_floor)
     except numeric.DistributionError:
         note = member_note(
@@ -311,14 +330,20 @@ def pooled(
 
 
 def question_note(
-    mode: str, even_floor: float, members: Sequence[dict[str, Any]], *, used: bool, cdf: Sequence[float] | None = None
+    mode: str,
+    even_floor: float,
+    members: Sequence[dict[str, Any]],
+    *,
+    used: bool,
+    cdf: Sequence[float] | None = None,
+    answer: str = "percentiles",
 ) -> dict[str, Any]:
     """The ledger's "p2" field for one question (version 1): numbers and fixed words only."""
     return {
         "version": NOTE_VERSION,
         "mode": mode,
         "even_floor": numeric.even_share(even_floor),
-        "answer": "percentiles",
+        "answer": answer,
         "used": used,
         "cdf": None if cdf is None else [float(v) for v in cdf],
         "members": sorted((dict(m) for m in members), key=lambda m: m["member"]),

@@ -190,11 +190,24 @@ class FloorSettingTests(P2Case):
     def test_the_startup_line_states_the_floor(self):
         self.assertEqual(
             p2_numeric.p2_text("on", 0.02),
-            "P2 numeric: on (GLASS_EARTH_P2_NUMERIC): numeric questions ask for eleven percentiles, with 2% spread "
-            "evenly (GLASS_EARTH_P2_EVEN_FLOOR); any failure uses the six-percentile path.",
+            "P2 numeric: on (GLASS_EARTH_P2_NUMERIC): numeric and discrete questions ask for eleven percentiles or "
+            "one probability an outcome, with 2% spread evenly (GLASS_EARTH_P2_EVEN_FLOOR); any failure uses the "
+            "six-percentile path.",
         )
         self.assertIn("with 5% spread evenly", p2_numeric.p2_text("on"))
         self.assertIn("with 1.01% spread evenly", p2_numeric.p2_text("on", 0.01))
+
+    def test_one_percent_runs_as_one_point_zero_one(self):
+        # A 1% floor runs as 1.01%, so every step clears the site's least step (0.01 / outcomes) whatever the
+        # rounding, with 1% of it to spare (c).
+        self.assertEqual(numeric.even_share(0.01), 0.0101)
+        self.set_env(GLASS_EARTH_P2_EVEN_FLOOR="1")
+        _, report, [forecast], [comment] = self.run_one("true", Script(first=FINE), numeric_question())
+        self.assertEqual(report.prediction.even_floor, 0.0101)
+        self.assertIn("with 1.01% of the probability spread evenly over the range", self.rule_line(comment))
+        cdf = forecast["continuous_cdf"]
+        least = round(0.01 / 200, 10)
+        self.assertGreaterEqual(min(round(b - a, 10) for a, b in zip(cdf, cdf[1:])), round(1.01 * least, 10) - 1e-10)
 
     def test_the_comment_states_the_share_used(self):
         for raw, words, share in (("1", "with 1.01% of the probability", 0.0101), ("2", "with 2% of the probability", 0.02),
