@@ -1516,12 +1516,14 @@ class Bounds(LoopCase):
     def test_every_reservation_is_at_least_the_stand_in_count(self):
         """
         Each loop call's reserved input bound is at least what litellm's bundled stand-in tokenizer counts for
-        its request, through research and the final, with pages of CJK, emoji, base64 and U+FDFA text. The
-        fake model reports that count, all of it as cache writes, at its list cost, so later bounds start from
-        earlier counts. It counts
-        a request as design 2's harness does (e): 346 tokens of tool-use prompt, the tool list, each message's
-        text and 7 tokens of framing, and each reply sent back at its 1,000 output tokens, 10 more and 20 a
-        tool call. The stand-in is the tokenizer of earlier Claude models; the loop model's own is not public.
+        its request, through research and the final, with pages of CJK, emoji, base64 and U+FDFA text and a
+        run_python call of about 12,000 characters of code (SYNTHETIC). The fake model reports that count, all
+        of it as cache writes, at its list cost, so later bounds start from earlier counts. It counts a request
+        as design 2's harness does (e): 346 tokens of tool-use prompt, the tool list, each message's text and 7
+        tokens of framing; and each reply sent back at its tool calls' JSON (raw or ASCII-escaped, whichever
+        counts more), its text, its reasoning's text and its thinking (its 1,000 output tokens), 10 more and 20
+        a tool call (M6). The stand-in is the tokenizer of earlier Claude models; the loop model's own is not
+        public.
         """
         from tokenizers import Tokenizer
 
@@ -1534,16 +1536,28 @@ class Bounds(LoopCase):
             "https://example.org/base64": base64.b64encode(bytes((i * 37 + 11) % 256 for i in range(12000))).decode(),
             "https://example.org/fdfa": "ﷺ" * 2000,
         }
-        counted = []
+        code = "".join(f"rows_{i} = [r for r in data if r['year'] == {1990 + i % 30}]\n" for i in range(250))
+        counted, thinking = [], {}
+
+        def tokens(text):
+            return len(tokenizer.encode(text).ids)
 
         class StandInModel(ScriptedModel):
             def response(self, reply, kwargs):
-                count = 346 + len(tokenizer.encode(json.dumps(kwargs["tools"], ensure_ascii=False)).ids)
+                count = 346 + tokens(json.dumps(kwargs["tools"], ensure_ascii=False))
                 for message in kwargs["messages"]:
                     if message.get("role") == "assistant":
-                        count += 1000 + 10 + 20 * len(message.get("tool_calls") or [])
+                        calls = message.get("tool_calls") or []
+                        count += max(tokens(json.dumps(calls, ensure_ascii=ascii, default=str)) for ascii in (False, True))
+                        count += tokens(message.get("content") or "") + 10 + 20 * len(calls)
+                        for detail in message.get("reasoning_details") or []:
+                            count += tokens(detail.get("text", "")) + thinking[detail["signature"]]
                     else:
-                        count += len(tokenizer.encode(text_of(message)).ids) + 7
+                        count += tokens(text_of(message)) + 7
+                signature = f"SYNTHETIC-{len(thinking):04d}-" + "s" * 40
+                thinking[signature] = 1000
+                reply.reasoning_details = [{"type": "reasoning.text", "text": "SYNTHETIC summary of the reasoning.",
+                                            "signature": signature, "format": "anthropic-claude-v1", "index": 0}]
                 counted.append(count)
                 reply.usage = (count, 0, count, 1000)
                 return super().response(reply, kwargs)
@@ -1551,14 +1565,16 @@ class Bounds(LoopCase):
         class PageBox(FakeToolBox):
             async def run(self, call, *, deadline):
                 await super().run(call, deadline=deadline)
+                if call.name == "run_python":
+                    return ToolResult(text="SYNTHETIC: 42 rows.", ok=True, kind="run_python")
                 return ToolResult(text=pages[call.arguments["url"]], ok=True, kind="fetch_page")
 
-        model = StandInModel([Reply(calls=[fetch(url) for url in pages]), Reply(calls=[fetch(url) for url in pages]),
-                              Reply(text="SYNTHETIC notes.")],
+        model = StandInModel([Reply(calls=[("run_python", {"code": code})]), Reply(calls=[fetch(url) for url in pages]),
+                              Reply(calls=[fetch(url) for url in pages]), Reply(text="SYNTHETIC notes.")],
                              final=lambda prompt, n: (Reply(calls=[fetch(next(iter(pages)))]) if n == 1
                                                       else Reply(text=live_answer(prompt))))
         question = binary_question()
-        toolbox = PageBox(self.meter)
+        toolbox = PageBox(self.meter, names=("search_web", "fetch_page", "read_document", "run_python"))
         brief = build_brief(question, now=NOW)
         limits = LoopLimits()
 
@@ -1576,8 +1592,9 @@ class Bounds(LoopCase):
 
         state, text = run_virtual(go(), VirtualTimeLoop(start=START))
         self.assertEqual(text, live_answer(LIVE_PROMPT))
-        self.assertEqual((state.stop_reason, state.errors, state.rolled_back, len(toolbox.runs)), ("done", [], 0, 8))
-        self.assertEqual([call["purpose"] for call in state.calls], ["shadow_research"] * 3 + ["shadow_final"] * 2)
+        self.assertEqual((state.stop_reason, state.errors, state.rolled_back, len(toolbox.runs)), ("done", [], 0, 9))
+        self.assertEqual([call["purpose"] for call in state.calls], ["shadow_research"] * 4 + ["shadow_final"] * 2)
+        self.assertGreater(len(code), 12_000)
         self.assertEqual(len(counted), len(state.calls))
         for call, count in zip(state.calls, counted):
             self.assertGreaterEqual(call["bound"], count)
