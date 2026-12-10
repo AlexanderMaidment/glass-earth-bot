@@ -213,8 +213,8 @@ class SettingTests(P2Case):
         )
         self.assertEqual(
             p2_numeric.p2_text("on"),
-            "P2 numeric: on (GLASS_EARTH_P2_NUMERIC): numeric questions ask for eleven percentiles, with 1.01% spread "
-            "evenly; any failure uses the six-percentile path.",
+            "P2 numeric: on (GLASS_EARTH_P2_NUMERIC): numeric questions ask for eleven percentiles, with 5% spread "
+            "evenly (GLASS_EARTH_P2_EVEN_FLOOR); any failure uses the six-percentile path.",
         )
         self.assertEqual(
             p2_numeric.p2_text("shadow"),
@@ -607,13 +607,13 @@ class CombinationTests(P2Case):
         self.assertRegex(
             self.rule_line(comment),
             r"^\*How the final prediction was made\*: 1 forecast from \S+, from eleven percentiles and its chance "
-            r"beyond each open bound, submitted as its cumulative distribution, with 1\.01% of the probability spread "
+            r"beyond each open bound, submitted as its cumulative distribution, with 5% of the probability spread "
             r"evenly over the range and at least 2% below it and 2% above it\.$",
         )
         closed = numeric_question(91003, open_lower=False, open_upper=False)
         _, _, _, [comment] = self.run_one("true", Script(first=p2_answer(FINE_VALUES[1:-1] + [100, 100], below=None, above=None).replace("Percentile 1: 2", "Percentile 1: 0")), closed)
         self.assertTrue(self.rule_line(comment).endswith(
-            "from eleven percentiles, submitted as its cumulative distribution, with 1.01% of the probability spread "
+            "from eleven percentiles, submitted as its cumulative distribution, with 5% of the probability spread "
             "evenly over the range."), self.rule_line(comment))
         _, _, _, [off_comment] = self.run_one(None, Script(first=None))
         _, _, _, [fell_back] = self.run_one("true", Script(first=EQUAL, again=EQUAL))
@@ -634,7 +634,7 @@ class LedgerTests(P2Case):
         self.assertEqual(set(note), {"version", "mode", "even_floor", "answer", "used", "cdf", "members"})
         self.assertEqual((note["version"], note["mode"], note["answer"], note["used"], note["cdf"]),
                          (1, "on", "percentiles", True, None))
-        self.assertEqual(note["even_floor"], numeric.even_share(0.01))
+        self.assertEqual(note["even_floor"], 0.05)
         [member] = note["members"]
         self.assertEqual(set(member), {"member", "stated", "pmf", "below", "above", "asked_again", "first_problem",
                                        "result", "reason"})

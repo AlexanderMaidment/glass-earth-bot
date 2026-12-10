@@ -27,6 +27,8 @@ from spend import SpendCapReached
 P2_ENV = "GLASS_EARTH_P2_NUMERIC"
 P2_FLOOR_ENV = "GLASS_EARTH_P2_EVEN_FLOOR"
 MODES = ("off", "on", "shadow")
+# GLASS_EARTH_P2_EVEN_FLOOR: the even share, in percent, and the floor each gives.
+EVEN_FLOORS = {"1": 0.01, "2": 0.02, "5": 0.05}
 NOTE_VERSION = 1
 # A member's result and, when it is not used, why (the ledger note's fixed words).
 RESULTS = ("used", "fell_back", "skipped")
@@ -52,6 +54,21 @@ def p2_mode_from_env(override: str | None = None) -> str:
     raise P2SettingError(f"{P2_ENV} must be true, false or shadow, but it is {raw!r}. Leave it unset for off.")
 
 
+def p2_even_floor_from_env(override: str | None = None) -> float:
+    """GLASS_EARTH_P2_EVEN_FLOOR as 0.01, 0.02 or 0.05: 1, 2 or 5, optionally followed by %; unset or blank is 5."""
+    raw = override if override is not None else os.getenv(P2_FLOOR_ENV)
+    if raw is None or not str(raw).strip():
+        return EVEN_FLOORS["5"]
+    value = str(raw).strip()
+    if value.endswith("%"):
+        value = value[:-1].strip()
+    if value not in EVEN_FLOORS:
+        raise P2SettingError(
+            f"{P2_FLOOR_ENV} must be 1, 2 or 5 (percent), but it is {raw!r}. Leave it unset for 5."
+        )
+    return EVEN_FLOORS[value]
+
+
 def _percent(fraction: float) -> str:
     return f"{round(fraction * 100, 2):g}%"
 
@@ -64,7 +81,7 @@ def p2_text(mode: str, even_floor: float | None = None) -> str:
     if mode == "on":
         return (
             f"P2 numeric: on ({P2_ENV}): numeric questions ask for eleven percentiles, with {_percent(share)} "
-            "spread evenly; any failure uses the six-percentile path."
+            f"spread evenly ({P2_FLOOR_ENV}); any failure uses the six-percentile path."
         )
     if mode == "shadow":
         return f"P2 numeric: shadow ({P2_ENV}): P2 is asked beside the six-percentile path and recorded, never posted."

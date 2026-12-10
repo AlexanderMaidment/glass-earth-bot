@@ -36,7 +36,8 @@ of one here by hand. Earlier changes are in the git history and LESSONS.md.
   it cannot use; the members are combined by their mean, with an even share
   and at least 2% beyond each open bound; any failure falls back to the
   six-percentile path. With the value shadow it asks both and posts the
-  six-percentile forecast.
+  six-percentile forecast. The even share is GLASS_EARTH_P2_EVEN_FLOOR: 1, 2
+  or 5%, 5% by default.
 - 2026-12-08 (fingerprint 51353f0de46f): Phase 0 guards. Every forecast
   prompt (binary, multiple choice, numeric, date) and the research prompt
   now hold the resolution criteria, the fine print and today's date in UTC;

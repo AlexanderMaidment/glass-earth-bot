@@ -227,15 +227,16 @@ class FloorsAndLimitsTests(unittest.TestCase):
 
     def test_there_is_no_blanket_widening(self):
         # A narrow forecast keeps its width: the only even share is the
-        # floor, here the site's smallest step with its spare (1.01%), against
-        # the live guardrail's 5%. Every step but the forecaster's own holds
-        # exactly that share / outcomes.
+        # floor, by default 5% (N1), the live guardrail's share but with no
+        # other widening. Every step but the forecaster's own holds exactly
+        # that share / outcomes. At 1% the share runs as 1.01%.
         bounds = Bounds(0, 100, False, False)
         narrow = [0.0] * 100 + [1.0] * 101
-        floored = floor_cdf(narrow, bounds, even_floor=0.01)
-        self.assertGreater(floored[100] - floored[99], 0.98)
-        share = numeric.even_share(0.01)
-        self.assertAlmostEqual(share, 0.0101, places=12)
+        floored = floor_cdf(narrow, bounds)
+        self.assertGreater(floored[100] - floored[99], 0.95)
+        share = numeric.even_share()
+        self.assertEqual(share, 0.05)
+        self.assertAlmostEqual(numeric.even_share(0.01), 0.0101, places=12)
         for i, step in enumerate(steps_of(floored)):
             if i != 99:
                 self.assertAlmostEqual(step, share / 200, delta=2e-10)
@@ -500,7 +501,7 @@ class DiscreteMemberTests(unittest.TestCase):
         kept = numeric.settle_discrete_member(self.MOSTLY_ABOVE, self.TOO_FEW, grid)
         self.assertEqual((kept.dropped, kept.asked_again, kept.kind), (False, True, "range"))
         self.assertEqual(kept.cdf, cdf_from_pmf(self.MOSTLY_ABOVE[0], grid, above=self.MOSTLY_ABOVE[2]))
-        cdf = numeric.pooled_submission([fine, fixed, gone], grid)
+        cdf = numeric.pooled_submission([fine, fixed, gone], grid, even_floor=0.01)
         check_site_limits(cdf, grid.bounds)
         self.assertEqual(len(cdf), 12)
         self.assertEqual(cdf[0], 0.0)
@@ -531,16 +532,18 @@ class WholePathSweepTests(unittest.TestCase):
 
     def test_the_live_guardrails_check_is_stricter_than_the_site_and_refuses_a_p2_forecast(self):
         # A fact for the wiring. guardrails.check_cdf, which main.py runs today, also demands the live guardrail's
-        # own floor: every step at least 5% / outcomes (its even spread). Plan 1.7 keeps only the site's
-        # 0.01 / outcomes, so a sharp P2 forecast fails the live check while the site would take it. P2 forecasts
-        # need check_site_limits as their last check; spring-bot's to_submission, which keeps the 5%, passes both.
+        # own floor: every step at least 5% / outcomes (its even spread). At a 1% floor (N1's lowest setting) P2
+        # keeps only the site's 0.01 / outcomes and its spare, so a sharp P2 forecast fails the live check while the
+        # site would take it. P2 forecasts need check_p2_cdf and check_site_limits as their last checks. At the 5%
+        # default, and in spring-bot's to_submission, which keeps the 5%, a forecast passes both.
         grid = GRIDS["open"]
         sharp = {1: 40, 5: 44, 10: 46, 20: 48, 35: 49, 50: 50, 65: 51, 80: 52, 90: 54, 95: 56, 99: 60}
         raw = cdf_from_percentiles(sharp, grid)
-        p2 = to_submission_p2(raw, grid)
+        p2 = to_submission_p2(raw, grid, even_floor=0.01)
         self.assert_the_site_would_accept(p2, grid.bounds)
         with self.assertRaises(ValueError):
             guardrails.check_cdf(p2, open_lower=True, open_upper=True)
+        guardrails.check_cdf(to_submission_p2(raw, grid), open_lower=True, open_upper=True)
         guardrails.check_cdf(to_submission(raw, grid), open_lower=True, open_upper=True)
 
     def test_every_pooled_forecast_meets_the_sites_limits(self):

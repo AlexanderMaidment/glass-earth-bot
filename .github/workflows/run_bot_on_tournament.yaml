@@ -157,6 +157,8 @@ jobs:
           GLASS_EARTH_CONNECTION_RETRY: ${{ vars.GLASS_EARTH_CONNECTION_RETRY }}
           # P2 numeric: true asks for eleven percentiles, shadow asks beside today's path and never posts. Unset or false: off.
           GLASS_EARTH_P2_NUMERIC: ${{ vars.GLASS_EARTH_P2_NUMERIC }}
+          # P2's even share of the probability: 1, 2 or 5 (percent). Unset: 5. Read only while P2 is on or in shadow.
+          GLASS_EARTH_P2_EVEN_FLOOR: ${{ vars.GLASS_EARTH_P2_EVEN_FLOOR }}
       - name: Commit the forecast ledger and spend record
         # Runs even if the bot step failed, so forecasts submitted and money
         # spent before the failure are still recorded, and so is the day a

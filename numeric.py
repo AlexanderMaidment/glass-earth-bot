@@ -73,9 +73,10 @@ RANGE_SHARE = 0.5
 # P2 (finding 12): the even share is never under this many times the site's smallest step, so that every step clears
 # the site's least by 1% of it whatever the rounding.
 EVEN_SPARE = 1.01
-# P2: the even floor when none is given, a share of all the probability: the site's smallest step, which runs as
-# EVEN_SPARE times it (1.01%).
-EVEN_FLOOR_DEFAULT = MIN_STEP
+# P2 (N1): the even floor when none is given, a share of all the probability: 5%, the live guardrail's share.
+# GLASS_EARTH_P2_EVEN_FLOOR (p2_numeric.py) chooses 1, 2 or 5%; 1% runs as EVEN_SPARE times the site's smallest step
+# (1.01%).
+EVEN_FLOOR_DEFAULT = 0.05
 
 
 class DistributionError(ValueError):
@@ -591,7 +592,8 @@ def to_submission_p2(
 ) -> list[float]:
     """
     P2. The CDF as plan 1.7 would send it: the floors (floor_cdf, at this even floor and tail floor), no step above
-    38 / outcomes, then the site's own limits and the tail floor checked. Not used by the live bot yet.
+    38 / outcomes, then the site's own limits and the tail floor checked. Used only behind GLASS_EARTH_P2_NUMERIC
+    (p2_numeric.py).
     """
     if len(cdf) != grid.points:
         raise DistributionError(f"{len(cdf)} points on a grid of {grid.points}")

@@ -820,6 +820,7 @@ class GlassEarthBot(ForecastBot):
         second_lab: bool | None = None,
         connection_retry: bool | None = None,
         p2_numeric: str | None = None,
+        p2_even_floor: float | None = None,
         clock: Callable[[], datetime] | None = None,
         parallel_questions: int | None = None,
         max_failed_runs: int | None | str = "from the environment",
@@ -859,7 +860,16 @@ class GlassEarthBot(ForecastBot):
         if p2_numeric not in p2.MODES:
             raise ValueError(f"p2_numeric must be 'off', 'on' or 'shadow', not {p2_numeric!r}")
         self.p2_numeric = p2_numeric
-        self._p2_even_floor = numeric.EVEN_FLOOR_DEFAULT
+        # The even floor (GLASS_EARTH_P2_EVEN_FLOOR), read only when P2 is on or in shadow.
+        if p2_numeric == "off":
+            p2_even_floor = numeric.EVEN_FLOOR_DEFAULT
+        elif p2_even_floor is None:
+            p2_even_floor = p2.p2_even_floor_from_env()
+        if isinstance(p2_even_floor, bool) or not isinstance(p2_even_floor, float):
+            raise TypeError("p2_even_floor must be 0.01, 0.02 or 0.05")
+        if p2_even_floor not in p2.EVEN_FLOORS.values():
+            raise ValueError(f"p2_even_floor must be 0.01, 0.02 or 0.05, not {p2_even_floor!r}")
+        self._p2_even_floor = p2_even_floor
         # Each question's P2 members' notes, by member, for its ledger record.
         self._p2_notes: dict[int, dict[int, dict[str, Any]]] = {}
         # Shadow: each question's would-be CDF and whether every member was used.
@@ -3714,6 +3724,7 @@ def run(
         second_lab = second_lab_from_env()
         connection_retry = connection_retry_from_env()
         p2_mode = p2.p2_mode_from_env()
+        p2_floor = p2.p2_even_floor_from_env() if p2_mode != "off" else None
     except ValueError as error:
         raise SystemExit(f"Stopped before forecasting: {error}") from error
 
@@ -3730,7 +3741,7 @@ def run(
     show(describe_read_back(read_back))
     show(second_lab_text(second_lab))
     show(connection_retry_text(connection_retry))
-    show(p2.p2_text(p2_mode))
+    show(p2.p2_text(p2_mode, p2_floor))
     show(describe_season(season, pulse_on))
     # The run's clock starts here, so the budget covers every target.
     run_budget = RunBudget(run_budget_minutes)
@@ -3821,6 +3832,7 @@ def run(
         second_lab=second_lab,
         connection_retry=connection_retry,
         p2_numeric=p2_mode,
+        p2_even_floor=p2_floor,
         research_reports_per_question=1,
         use_research_summary_to_forecast=False,
         publish_reports_to_metaculus=publish_to_metaculus,
