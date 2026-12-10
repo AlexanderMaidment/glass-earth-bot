@@ -655,18 +655,20 @@ def final_max_tokens_for(bound: int, room: Decimal, limits: LoopLimits) -> int:
     The max_tokens a final turn is sent with, on its input bound and the
     question's room. It is final_max_tokens (10,000, m) when that worst case
     fits the room less a parse (parse_reserve_usd, e). Else it is the largest
-    max_tokens from final_floor_tokens (6,000, e) whose worst case fits; and
-    when not even the floor's does, final_max_tokens again, so the meter
-    refuses the call as before. Whatever it returns, the call reserves the
-    true worst case of the max_tokens it sends. The research's plan holds the
-    first final's whole worst case on the live prompt's bound L
-    (final_reserve_usd), so a final goes out with less only when less is left
-    than the plan held: in practice a conditional's later part, or a later try.
+    max_tokens from final_floor_tokens (6,000, e; a floor under 1 counts as 1)
+    whose worst case fits; and when not even the floor's does,
+    final_max_tokens again, as before this rule. With the default floor the
+    meter then refuses the call (c: 4,000 more output tokens add US$0.08, more
+    than the parse's US$0.02). Whatever it returns, the call reserves the true
+    worst case of the max_tokens it sends. The research's plan holds the first
+    final's whole worst case on the live prompt's bound L (final_reserve_usd),
+    so a final goes out with less only when less is left than the plan held:
+    in practice a conditional's later part, or a later try.
     """
     budget = room - limits.parse_reserve_usd
     if worst_case_cached_call_cost(LOOP_MODEL, bound, limits.final_max_tokens) <= budget:
         return limits.final_max_tokens
-    low, high = limits.final_floor_tokens, limits.final_max_tokens - 1
+    low, high = max(limits.final_floor_tokens, 1), limits.final_max_tokens - 1
     if low > high or worst_case_cached_call_cost(LOOP_MODEL, bound, low) > budget:
         return limits.final_max_tokens
     # The worst case rises with max_tokens, so the largest that fits is found by halving [low, high].

@@ -744,7 +744,8 @@ class Money(LoopCase):
         US$0.00002 an output token), and a parse is planned at US$0.02 (e). So a final goes out with 10,000 when
         the room holds US$0.32; with the largest max_tokens that fits the room less the parse when the room is
         short by up to US$0.08 (c: 4,000 x US$0.00002); and with 10,000 again, which the meter refuses, when it is
-        short by more. Over a grid of bounds and rooms, what it sends is always one of those three.
+        short by more. A floor under 1 counts as 1, so no final goes out with max_tokens under 1. Over a grid of
+        bounds and rooms, what it sends is always one of those three.
         """
         limits = LoopLimits()
         expected = {"0.5": 10_000, "0.32": 10_000, "0.31": 9_500, "0.3099999": 9_499, "0.24": 6_000,
@@ -754,6 +755,11 @@ class Money(LoopCase):
                 self.assertEqual(final_max_tokens_for(20_000, Decimal(room), limits), tokens)
         # A floor above final_max_tokens leaves nothing to lower to.
         self.assertEqual(final_max_tokens_for(20_000, Decimal("0.31"), LoopLimits(final_floor_tokens=12_000)), 10_000)
+        # A floor of 0 counts as 1 (c: US$0.10 of input and a parse leave room for 1 output token at US$0.12002, and
+        # for 0 at US$0.12001, so that room sends 10,000, which the meter refuses).
+        no_floor = LoopLimits(final_floor_tokens=0)
+        self.assertEqual(final_max_tokens_for(20_000, Decimal("0.12002"), no_floor), 1)
+        self.assertEqual(final_max_tokens_for(20_000, Decimal("0.12001"), no_floor), 10_000)
 
         def worst(bound, tokens):
             return worst_case_cached_call_cost(LOOP_MODEL, bound, tokens)
@@ -1209,6 +1215,41 @@ class Bounds(LoopCase):
         finals = [amount for amount, purpose in reserved if purpose == "shadow_final"]
         self.assertEqual(finals[1], worst_case_cached_call_cost(LOOP_MODEL, on_bytes, 10_000))
 
+    def test_a_stray_reply_on_a_shorter_final_goes_back_at_the_max_tokens_it_was_sent_with(self):
+        """
+        C1: with a SYNTHETIC cap that holds no research turn, the final's attempt 1 goes out with 9,000 max_tokens
+        of 10,000, calls a tool and reports a count that is not taken (as in T2). Its reply then goes back at the
+        max_tokens it was sent with (spend.measured_input: max(C, max_tokens), C = 100), not at 10,000, so
+        attempt 2 reserves on its request's bytes with the stray reply at 9,000 tokens (c), at its own max_tokens.
+        """
+        def final(prompt, n):
+            return Reply(calls=[search()], usage=(40, 0, 30, 100)) if n == 1 else Reply(text=live_answer(prompt))
+
+        schemas = FakeToolBox(self.meter).schemas()
+        # A dry run under a cap that holds no research turn (c) gives attempt 1's bound, on bytes.
+        self.meter = shadow_meter(log_path="out/dry.jsonl")
+        self.meter.question_cap = Decimal("0.30")
+        dry = ScriptedModel([])
+        self.research_then_final(dry)
+        bound_1 = expected_bound({**dry.final_requests[0], "tools": schemas})
+        # The real run's cap: attempt 1's worst case at 9,000 output tokens, and a parse (c).
+        limits = LoopLimits()
+        self.meter = shadow_meter(log_path="out/final.jsonl")
+        self.meter.question_cap = worst_case_cached_call_cost(LOOP_MODEL, bound_1, 9000) + limits.parse_reserve_usd
+        reserved = self.recording()
+        model = ScriptedModel([], final=final)
+        conv, state, text, *_ = self.research_then_final(model)
+        self.assertEqual((state.stop_reason, state.turns, text), ("money", 0, live_answer(LIVE_PROMPT)))
+        first, second = model.final_requests
+        self.assertEqual(expected_bound({**first, "tools": schemas}), bound_1)
+        self.assertEqual(first["max_tokens"], 9000)
+        self.assertTrue(limits.final_floor_tokens <= second["max_tokens"] < 9000, second["max_tokens"])
+        # expected_bound counts the stray reply at 6,000; it goes back at 9,000 (c: 3,000 more).
+        bound_2 = expected_bound({**second, "tools": schemas}) + 3000
+        finals = [amount for amount, purpose in reserved if purpose == "shadow_final"]
+        self.assertEqual(finals, [worst_case_cached_call_cost(LOOP_MODEL, bound_1, 9000),
+                                  worst_case_cached_call_cost(LOOP_MODEL, bound_2, second["max_tokens"])])
+
     def caching_run(self, model, size):
         """
         run_research against a CachingModel, with fetch_page pages of `size` characters (SizedPages), as the
@@ -1556,7 +1597,8 @@ class Bounds(LoopCase):
         reservation is at least the worst case on its true input (c: attempt 1's count, the stray reply and its
         answer) at the max_tokens it is sent with, and the question's booked total stays under its cap: with a
         short stray reply, and with a 1,000-token one followed by an uncached attempt 2 that writes its whole
-        max_tokens (10,000, or less when the room holds less: C1).
+        max_tokens (10,000, or less when the room holds less: C1). The SYNTHETIC prompt's bound passes the live
+        prompt's bound L, which no live prompt does, so here attempt 1 also goes out with less than 10,000 (C1).
         """
         for name, completion, read_on_2, output_2 in (("short", 300, True, 300), ("long", 1_000, False, None)):
             with self.subTest(name):
@@ -1597,6 +1639,8 @@ class Bounds(LoopCase):
                     pass
                 finals = [amount for amount, purpose in reserved if purpose == "shadow_final"]
                 self.assertEqual(len(finals), 2)
+                # tokens[-2:] are the final's two attempts (the research calls come first).
+                self.assertTrue(limits.final_floor_tokens <= tokens[-2] < limits.final_max_tokens, tokens)
                 self.assertTrue(limits.final_floor_tokens <= tokens[-1] <= limits.final_max_tokens, tokens)
                 self.assertGreaterEqual(finals[1], worst_case_cached_call_cost(LOOP_MODEL, counts[2], tokens[-1]))
                 booked = self.meter.question_cost(main._question_tag(question).question_id).cap_basis
