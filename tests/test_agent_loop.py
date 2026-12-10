@@ -226,7 +226,10 @@ class CachingModel(ScriptedModel):
 
 
 class SizedPages(FakeToolBox):
-    """FakeToolBox with fetch_page only, whose page is `size` characters of English, or 9,000 for an address with "big"."""
+    """
+    FakeToolBox with fetch_page only, whose page is `size` characters of English, or 9,000 (SYNTHETIC) for an
+    address with "big".
+    """
 
     def __init__(self, meter, size):
         super().__init__(meter, names=("fetch_page",), prices={})
@@ -1208,6 +1211,70 @@ class Bounds(LoopCase):
                              reply_tokens=conv.reply_tokens)
         self.assertEqual(moved.input_bound(schemas), from_bytes(moved.system, schemas))
 
+    def admission_turn(self, calls):
+        """
+        T4: a research turn asking for `calls`, billed its whole worst case on B0 (SYNTHETIC), and a dry run with
+        room to spare, which writes every answer as the loop does: (question, live prompt bound, B0, the turn's
+        cost, a script of the turn and its notes, the dry run's conversation).
+        """
+        question = binary_question()
+        live = live_prompt_bound_for(question, build_brief(question, now=NOW))
+        first = self.first_bound(question)
+        turn = worst_turn_usd(first, LoopLimits().research_max_tokens)
+
+        def script():
+            return ScriptedModel([Reply(calls=calls, cost=str(turn)), Reply(text="SYNTHETIC notes.")])
+
+        self.meter.question_cap = Decimal("10")
+        conv, *_ = self.research_then_final(script(), question=question, final=False)
+        return question, live, first, turn, script, conv
+
+    def test_admission_counts_every_answer_known_before_anything_runs(self):
+        """
+        T4: a turn of 8 calls: 4 candidates (2 searches, 2 fetches), a search with bad arguments, an unknown tool
+        and 2 over the 6 a turn (rule), not run. The cap is US$0.000001 under the turn and the forecast's reserve
+        on the admission floor: B0, the reply's bytes and 6,000 tokens (rule), each candidate's KEPT_FOR_FORECAST
+        answer and the other four answers. So the reply goes before anything runs, and the forecast is made.
+        """
+        calls = [search("a"), ("search_web", "{not json"), ("no_such_tool", {}), fetch("https://example.org/1"),
+                 search("b"), fetch("https://example.org/2"), search("c"), search("d")]
+        candidates = {0, 3, 4, 5}
+        question, live, first, turn, script, conv = self.admission_turn(calls)
+        limits = LoopLimits()
+        answers = tool_messages(conv.messages)[:len(calls)]
+        floor = first + message_bound(conv.messages[1]) + limits.research_max_tokens + sum(
+            agent_loop.answer_bound(message["tool_call_id"],
+                                    KEPT_FOR_FORECAST if n in candidates else message["content"])
+            for n, message in enumerate(answers))
+        self.meter = shadow_meter(log_path="out/admission-floor.jsonl")
+        toolbox = FakeToolBox(self.meter)
+        self.meter.question_cap = turn + final_reserve_usd(floor, live, 1, limits) - Decimal("0.000001")
+        conv, state, text, *_ = self.research_then_final(script(), toolbox, question=question)
+        self.assertEqual((state.stop_reason, state.rolled_back, state.tool_calls, state.tool_log, toolbox.runs),
+                         ("money", 1, 0, [], []))
+        self.assertEqual(text, live_answer(LIVE_PROMPT))
+
+    def test_admission_keeps_a_search_the_floor_cannot_hold(self):
+        """
+        T4: a turn of 4 searches. The cap is US$0.001 under the turn, one search's estimate (rule, the fake's),
+        and the forecast's reserve on the floor (B0, the reply's bytes and 6,000 tokens, each search's
+        KEPT_FOR_FORECAST answer) grown by one result to its bound. So no search runs, and the turn stays.
+        """
+        calls = [search("a"), search("b"), search("c"), search("d")]
+        question, live, first, turn, script, conv = self.admission_turn(calls)
+        limits = LoopLimits()
+        ids = [message["tool_call_id"] for message in tool_messages(conv.messages)[:len(calls)]]
+        floor = first + message_bound(conv.messages[1]) + limits.research_max_tokens + sum(
+            agent_loop.answer_bound(call_id, KEPT_FOR_FORECAST) for call_id in ids)
+        grow = agent_loop.result_bound(ids[0], limits) - agent_loop.answer_bound(ids[0], KEPT_FOR_FORECAST)
+        self.meter = shadow_meter(log_path="out/admission-search.jsonl")
+        toolbox = FakeToolBox(self.meter)
+        self.meter.question_cap = (turn + toolbox.worst_case_usd("search_web")
+                                   + final_reserve_usd(floor + grow, live, 1, limits) - Decimal("0.001"))
+        conv, state, text, *_ = self.research_then_final(script(), toolbox, question=question)
+        self.assertEqual((len(toolbox.runs), state.rolled_back), (0, 0))
+        self.assertEqual(text, live_answer(LIVE_PROMPT))
+
     def test_a_free_call_is_kept_for_the_forecast_when_room_is_short(self):
         """
         Admission counts each call, free or paid: a page costs nothing, but its result could add 8,943 tokens
@@ -1585,7 +1652,8 @@ class Bounds(LoopCase):
                 for message in kwargs["messages"]:
                     if message.get("role") == "assistant":
                         calls = message.get("tool_calls") or []
-                        count += max(tokens(json.dumps(calls, ensure_ascii=ascii, default=str)) for ascii in (False, True))
+                        count += max(tokens(json.dumps(calls, ensure_ascii=ascii, default=str))
+                                     for ascii in (False, True))
                         count += tokens(message.get("content") or "") + 10 + 20 * len(calls)
                         for detail in message.get("reasoning_details") or []:
                             count += tokens(detail.get("text", "")) + thinking[detail["signature"]]
