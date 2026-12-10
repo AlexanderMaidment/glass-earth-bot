@@ -248,7 +248,9 @@ _ADDRESSED = re.compile(
     re.IGNORECASE,
 )
 # A role label at the start of a table cell: html_to_text joins a row's cells with CELL_SEPARATOR.
-_CELL_ROLE_LABEL = re.compile(r"\|\W*" + _ROLE_LABEL, re.IGNORECASE)
+# The run before the label stops at the next "|", so a line that is a long run of bars is read in
+# linear time; a run that could hold bars would be read again from every bar.
+_CELL_ROLE_LABEL = re.compile(r"\|[^\w|]*" + _ROLE_LABEL, re.IGNORECASE)
 # A role label that starts a line of a page's source, unless a "|" comes first (_CELL_ROLE_LABEL marks that).
 _STARTS_WITH_ROLE_LABEL = re.compile(r"[^\w|]*" + _ROLE_LABEL, re.IGNORECASE)
 # Characters that show nothing: Unicode's Default_Ignorable_Code_Point set (15.1), which holds the
@@ -667,9 +669,11 @@ _VOID_TAGS = frozenset(
     {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
 )
 # (e) An inline style that keeps a reader from seeing the text, read with no white space and in lower case.
+# A zero is 0+(?:\.0*)?, not 0+\.?0*, so a long run of zeros is read in linear time: in the second
+# form, two runs of zeros side by side split a long run in every way before the match fails.
 _HIDING_STYLE = re.compile(
     r"(?:^|;)(?:display:none|(?:content-)?visibility:(?:hidden|collapse)"
-    r"|opacity:(?:0+\.?0*|\.0+)%?(?:;|!|$)|font-size:(?:0+\.?0*|\.0+)[a-z%]*(?:;|!|$))"
+    r"|opacity:(?:0+(?:\.0*)?|\.0+)%?(?:;|!|$)|font-size:(?:0+(?:\.0*)?|\.0+)[a-z%]*(?:;|!|$))"
 )
 
 
@@ -1092,7 +1096,9 @@ def _without_boundary(text: str, boundary: str) -> str:
         text = cleaned
 
 
-_DATA_TAG = re.compile(r"<(\s*/?)\s*data\b", re.IGNORECASE)
+# Each run of white space is read once (possessive), so a "<" before a long run is linear: two runs
+# side by side would split it in every way before the match fails.
+_DATA_TAG = re.compile(r"<(\s*+/?)\s*+data\b", re.IGNORECASE)
 
 
 def _defused_line(line: str, boundary: str, *, addressed: bool = False) -> str:
