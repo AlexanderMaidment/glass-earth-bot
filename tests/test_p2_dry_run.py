@@ -1,9 +1,12 @@
 """
-The P2 dry run (P2 design, section 9), switch off: the 60 SYNTHETIC questions
+The P2 dry run (P2 design, section 9). Switch off: the 60 SYNTHETIC questions
 of tests/fixtures/p2_mix/ run through the whole path (tests/p2_mix.py), and
 with GLASS_EARTH_P2_NUMERIC unset or false every payload, comment, sealed
 record, prompt, worst case, reservation and spend line equals the golden
-recorded from today's path (golden_off.json), byte for byte. Fake models, a
+recorded from today's path (golden_off.json), byte for byte. Switch on, at
+each even floor, and in shadow: every question posts, P2's payloads meet the
+site's limits, the other types and the fallbacks post as the golden, and the
+shadow posts exactly the golden's forecasts. Fake models, a
 fake Metaculus and a virtual clock: nothing waits on the real clock, depends
 on the time of day, spends or leaves this computer.
 """
@@ -15,9 +18,13 @@ from unittest import mock
 # First: support refuses the network and keeps .env unread before anything else is imported.
 from support import OfflineTestCase  # isort: skip
 
+import numeric
+import p2_numeric
 from p2_mix import (
     GOLDEN_FILE,
+    QUESTIONS_FILE,
     MixAnswers,
+    canonical,
     file_sha256,
     golden_differences,
     golden_view,
@@ -159,3 +166,218 @@ class TheMix(OfflineTestCase):
             cdf[-1] = 1.0
             found = site_problems(cdf, open_lower=False, open_upper=False, outcomes=n)
             self.assertEqual(found == [], allowed, (first, found))
+
+
+# ------------------------------------------------------------ switch on and shadow (part 5)
+
+# P2's scripted cases (P2 design, section 9): the questions asked again, and the two that fall back.
+REASKED = {95034, 95036, 95039, 95043, 95044, 95056}
+FALLBACKS = {95043, 95044}
+# The runs with the switch on: each floor one question at a time, and the default floor (5%) eight at once.
+ON_RUNS = (("1", 1), ("2", 1), ("5", 1), (None, 8))
+SHARE_WORDS = {"1": "1.01%", "2": "2%", "5": "5%", None: "5%"}
+RULE = "*How the final prediction was made*"
+COST = "*Total Cost*"
+# A record's fields that count the shadow's calls too, as they should.
+COST_FIELDS = {"cost_usd", "cost_usd_cap_basis", "cost_by_model_usd", "model_calls"}
+# What a P2 note may hold besides numbers (p2_numeric.question_note and member_note).
+NOTE_KEYS = {
+    "version", "mode", "even_floor", "answer", "used", "cdf", "members",
+    "member", "stated", "pmf", "below", "above", "asked_again", "first_problem", "result", "reason",
+}
+NOTE_WORDS = {
+    *p2_numeric.MODES, "percentiles", "pmf", *p2_numeric.RESULTS, *p2_numeric.REASONS, *numeric.PROBLEM_KINDS,
+}
+# Each run is made once and kept for the tests that read it; none changes it.
+_RUNS = {}
+
+
+def fixture_questions():
+    return {q["id"]: q for q in json.loads(QUESTIONS_FILE.read_text(encoding="utf-8"))["questions"]}
+
+
+def rule_line(comment):
+    return next(line for line in comment.splitlines() if line.startswith(RULE))
+
+
+def without_cost(comment):
+    return [line for line in comment.splitlines() if not line.startswith(COST)]
+
+
+def outcomes_of(question):
+    return question["outcomes"] if question["type"] == "discrete" else 200
+
+
+def note_problems(value, path="p2"):
+    """Where a P2 note holds anything but numbers, fixed keys and fixed words: paths only, never the contents."""
+    if isinstance(value, dict):
+        found = [f"{path}: a key that is not fixed" for key in value if key not in NOTE_KEYS]
+        for key, item in value.items():
+            found += note_problems(item, f"{path}.{key}" if key in NOTE_KEYS else path)
+        return found
+    if isinstance(value, list):
+        return [problem for i, item in enumerate(value) for problem in note_problems(item, f"{path}[{i}]")]
+    if isinstance(value, str):
+        return [] if value in NOTE_WORDS else [f"{path}: a word that is not fixed"]
+    if value is None or isinstance(value, (bool, int, float)):
+        return []
+    return [f"{path}: a {type(value).__name__}"]
+
+
+class SwitchOn(OfflineTestCase):
+    """The mix with GLASS_EARTH_P2_NUMERIC true at each floor, and in shadow (P2 design, section 9)."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.golden = load_golden()
+        cls.questions = fixture_questions()
+        cls.p2_ids = {qid for qid, q in cls.questions.items() if q["type"] in ("numeric", "discrete")}
+        cls.other_ids = set(cls.questions) - cls.p2_ids
+
+    def setUp(self):
+        super().setUp()
+        faulthandler.dump_traceback_later(HARD_LIMIT_SECONDS, exit=True)
+        self.addCleanup(faulthandler.cancel_dump_traceback_later)
+
+    def mix(self, switch, floor=None, at_once=1):
+        key = (switch, floor, at_once)
+        if key not in _RUNS:
+            _RUNS[key] = run_mix(self, switch=switch, floor=floor, at_once=at_once)
+        return _RUNS[key]
+
+    def golden_comment(self, qid):
+        return self.golden["questions"][str(qid)]["comment"]
+
+    def test_with_the_switch_on_every_question_posts_a_forecast(self):
+        for floor, at_once in ON_RUNS:
+            with self.subTest(floor=floor, at_once=at_once):
+                result = self.mix("true", floor, at_once)
+                self.assertEqual(result.exceptions, [])
+                self.assertEqual(result.posted_twice, [])
+                self.assertEqual(sorted(result.forecasts), sorted(self.questions))
+
+    def test_every_numeric_and_discrete_payload_passes_the_sites_limits(self):
+        for floor, at_once in ON_RUNS:
+            with self.subTest(floor=floor, at_once=at_once):
+                result = self.mix("true", floor, at_once)
+                for qid in sorted(self.p2_ids):
+                    q = self.questions[qid]
+                    cdf = result.forecasts[qid]["continuous_cdf"]
+                    problems = site_problems(
+                        cdf, open_lower=q["open_lower"], open_upper=q["open_upper"], outcomes=outcomes_of(q)
+                    )
+                    self.assertEqual(problems, [], qid)
+
+    def test_p2_leaves_other_types_byte_for_byte(self):
+        fields = {"forecast", "comment", "record", "calls", "worst_case_usd", "reservation_usd"}
+        for floor, at_once in ON_RUNS:
+            with self.subTest(floor=floor, at_once=at_once):
+                view = golden_view(self.mix("true", floor, at_once))
+                self.assertEqual(golden_differences(view, self.golden, ids=self.other_ids, fields=fields), [])
+
+    def test_the_two_fallbacks_post_the_switch_off_forecast(self):
+        for floor, at_once in ON_RUNS:
+            with self.subTest(floor=floor, at_once=at_once):
+                result = self.mix("true", floor, at_once)
+                view = golden_view(result)
+                self.assertEqual(golden_differences(view, self.golden, ids=FALLBACKS, fields={"forecast"}), [])
+                for qid in sorted(FALLBACKS):
+                    self.assertEqual(rule_line(result.comments[qid]), rule_line(self.golden_comment(qid)))
+                    self.assertEqual(result.kinds[qid], ["p2_first", "p2_again", "live"])
+                    note = result.records[qid]["p2"]
+                    self.assertFalse(note["used"])
+                    self.assertEqual([m["result"] for m in note["members"]], ["fell_back"])
+
+    def test_each_p2_comment_states_the_floor_used(self):
+        for floor, at_once in ON_RUNS:
+            with self.subTest(floor=floor, at_once=at_once):
+                result = self.mix("true", floor, at_once)
+                for qid in sorted(self.p2_ids - FALLBACKS):
+                    q = self.questions[qid]
+                    pmf = q["type"] == "discrete" and q["outcomes"] <= 40
+                    line = rule_line(result.comments[qid])
+                    self.assertIn("from a probability for each outcome" if pmf else "from eleven percentiles", line)
+                    self.assertIn(f"with {SHARE_WORDS[floor]} of the probability spread evenly over the range", line)
+                    note = result.records[qid]["p2"]
+                    self.assertEqual((note["used"], note["answer"]), (True, "pmf" if pmf else "percentiles"))
+                    self.assertEqual(result.records[qid]["combined_by"], line[len(RULE) + 2:])
+
+    def test_at_most_one_reask_a_member(self):
+        for floor, at_once in ON_RUNS:
+            with self.subTest(floor=floor, at_once=at_once):
+                result = self.mix("true", floor, at_once)
+                kinds = {qid: result.kinds.get(qid, []) for qid in self.questions}
+                self.assertEqual({qid for qid, k in kinds.items() if "p2_again" in k}, REASKED)
+                self.assertEqual(sum(k.count("p2_again") for k in kinds.values()), 6)
+                for qid, k in sorted(kinds.items()):
+                    self.assertEqual(k.count("p2_first"), 1 if qid in self.p2_ids else 0, qid)
+                    self.assertLessEqual(k.count("p2_again"), 1, qid)
+                    self.assertEqual("live" in k, qid not in self.p2_ids or qid in FALLBACKS, qid)
+
+    def test_a_held_lower_bound_and_the_widest_grid_keep_their_limits(self):
+        # 95040 holds 30% at its closed lower bound: the bound stays 0 and the first cell is capped at 38 / 200 (c).
+        for floor, at_once in ON_RUNS:
+            with self.subTest(floor=floor, at_once=at_once):
+                cdf = self.mix("true", floor, at_once).forecasts[95040]["continuous_cdf"]
+                self.assertEqual(cdf[0], 0.0)
+                self.assertAlmostEqual(cdf[1] - cdf[0], 0.19, delta=1e-9)
+        # 95055, 170 outcomes, at a 1% floor: every step clears the site's least step with 1% to spare (c).
+        cdf = self.mix("true", "1", 1).forecasts[95055]["continuous_cdf"]
+        least = round(0.01 / 170, 10)
+        self.assertGreaterEqual(min(round(b - a, 10) for a, b in zip(cdf, cdf[1:])), round(1.01 * least, 10) - 1e-10)
+
+    def test_no_site_text_reaches_a_record(self):
+        texts = {q["text"] for q in self.questions.values()}
+        # Units and option labels long enough to be told apart from the record's own words.
+        names = {
+            word
+            for q in self.questions.values()
+            for word in (q.get("unit"), *(q.get("options") or []))
+            if word and len(word) >= 5 and word not in NOTE_WORDS
+        }
+        for floor, at_once in ON_RUNS:
+            with self.subTest(floor=floor, at_once=at_once):
+                result = self.mix("true", floor, at_once)
+                for qid, record in sorted(result.records.items()):
+                    text = json.dumps({k: v for k, v in record.items() if k != "url"}, ensure_ascii=False)
+                    self.assertFalse(any(word in text for word in texts | names), qid)
+                    if qid in self.p2_ids:
+                        self.assertEqual((record["p2"]["version"], record["p2"]["mode"]), (1, "on"))
+                        self.assertEqual(note_problems(record["p2"]), [], qid)
+                    else:
+                        self.assertNotIn("p2", record)
+
+    def test_shadow_posts_exactly_the_switch_off_forecasts(self):
+        result = self.mix("shadow")
+        self.assertEqual(result.exceptions, [])
+        self.assertEqual(result.posted_twice, [])
+        view = golden_view(result)
+        self.assertEqual(golden_differences(view, self.golden, fields={"forecast"}), [])
+        for qid in sorted(self.questions):
+            with self.subTest(question=qid):
+                self.assertEqual(without_cost(result.comments[qid]), without_cost(self.golden_comment(qid)))
+                want = {k: v for k, v in self.golden["questions"][str(qid)]["record"].items() if k not in COST_FIELDS}
+                got = {k: v for k, v in view["questions"][str(qid)]["record"].items() if k not in COST_FIELDS | {"p2"}}
+                self.assertEqual(canonical(got), canonical(want))
+        # The shadow asked P2 on every numeric and discrete question, and on nothing else.
+        self.assertEqual({qid for qid, kinds in result.kinds.items() if "p2_first" in kinds}, self.p2_ids)
+
+    def test_shadow_notes_hold_the_would_be_cdf(self):
+        result = self.mix("shadow")
+        switched_on = self.mix("true", "5", 1)
+        for qid in sorted(self.p2_ids):
+            with self.subTest(question=qid):
+                q = self.questions[qid]
+                note = result.records[qid]["p2"]
+                self.assertEqual((note["version"], note["mode"], note["used"]), (1, "shadow", qid not in FALLBACKS))
+                self.assertEqual(note_problems(note), [])
+                cdf = note["cdf"]
+                self.assertEqual(
+                    site_problems(cdf, open_lower=q["open_lower"], open_upper=q["open_upper"], outcomes=outcomes_of(q)),
+                    [],
+                )
+                # Used: the CDF the switch on posts. One member fallen back: the live forecast itself (section 8).
+                expected = (result if qid in FALLBACKS else switched_on).forecasts[qid]["continuous_cdf"]
+                self.assertEqual(len(cdf), len(expected))
+                self.assertLessEqual(max(abs(a - b) for a, b in zip(cdf, expected)), 1e-9)
