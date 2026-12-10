@@ -49,7 +49,6 @@ from spend import (
     message_bound,
     price_for,
     prompt_bound,
-    safe_token_estimate,
     tools_bound,
     worst_case_cached_call_cost,
 )
@@ -189,16 +188,6 @@ class ShadowMeter(OfflineTestCase):
         # A search model adds its searches.
         with_searches = worst_case_cached_call_cost(SEARCH, 1_000, 1_000, max_searches=5)
         self.assertGreater(with_searches, worst_case_cached_call_cost(SEARCH, 1_000, 1_000))
-
-    def test_safe_token_estimate_over_estimates(self):
-        english = "SYNTHETIC research notes about a resolution source and its latest value. " * 40
-        # English runs near 4 characters a token; the estimate counts 3.
-        self.assertGreaterEqual(safe_token_estimate(english), len(english) // 3 + 50)
-        self.assertGreater(safe_token_estimate(english), len(english) // 4)
-        # Every character outside ASCII counts as a whole token.
-        other = "合成的研究笔记" * 100
-        self.assertEqual(safe_token_estimate(other), len(other) + 50)
-        self.assertEqual(safe_token_estimate(""), 50)
 
     def test_settle_fixed_books_the_price(self):
         meter = self.meter("12.00")

@@ -1443,16 +1443,6 @@ def worst_case_cached_call_cost(
     return cost
 
 
-def safe_token_estimate(text: str) -> int:
-    """
-    A token count that errs high on any script: a third of the ASCII
-    characters (English runs near four to a token), one for every other
-    character, and 50 for the message framing.
-    """
-    ascii_characters = sum(1 for character in text if ord(character) < 128)
-    return math.ceil(ascii_characters / 3) + (len(text) - ascii_characters) + 50
-
-
 # ------------------------------------------------------------------ the shadow's input bound
 #
 # A true bound of the input tokens a shadow model call sends, for its
