@@ -1649,6 +1649,21 @@ class Bounds(LoopCase):
                                  message_bound({"role": "user", "content": brief}) + one_list
                                  + agent_loop.LIVE_TEMPLATE_BYTES)
 
+    def test_a_reply_with_no_count_adds_the_most_a_reply_can_add(self):
+        """
+        T6: an assistant message with no reply count recorded adds its bytes and UNKNOWN_REPLY_TOKENS, the largest
+        max_tokens of any loop call (rule: main.FORECASTER_MAX_TOKENS, 10,000).
+        """
+        schemas = FakeToolBox(self.meter).schemas()
+        brief = {"role": "user", "content": "SYNTHETIC brief"}
+        reply = {"role": "assistant", "content": "SYNTHETIC reply with no count recorded."}
+        bare = Conversation(system="SYNTHETIC system prompt", messages=[brief]).input_bound(schemas)
+        conv = Conversation(system="SYNTHETIC system prompt", messages=[brief, reply])
+        self.assertEqual(conv.input_bound(schemas) - bare, message_bound(reply) + main.FORECASTER_MAX_TOKENS)
+        limits = LoopLimits()
+        self.assertGreaterEqual(agent_loop.UNKNOWN_REPLY_TOKENS, max(limits.research_max_tokens,
+                                                                     limits.final_max_tokens))
+
     def test_every_reservation_is_at_least_the_stand_in_count(self):
         """
         Each loop call's reserved input bound is at least what litellm's bundled stand-in tokenizer counts for
