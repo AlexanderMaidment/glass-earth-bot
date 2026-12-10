@@ -823,12 +823,18 @@ class SpendMeter:
         allowance (ShadowAllowance): it is read for its day only, so the
         lines that cannot be read around it are still placed, and then left
         out of the total, both parts, the failed share, the rests and the
-        dearest call. What such lines booked today is kept apart, for the
-        run's lines only (self.shadow_booked_today).
+        dearest call. What P2's shadow booked today is kept apart, for the
+        run's lines only, counted as its book counts it: its lines, plus
+        each counted lost line as the dearest shadow call on record, at
+        least UNREADABLE_LINE_COUNTS_AS_USD (self.shadow_booked_today). How
+        many of today's lines are its own is kept too
+        (self.shadow_lines_today): a lost line alone says nothing of P2.
         """
         total = ZERO
         in_part = ZERO
         shadow = ZERO
+        shadow_lines = 0
+        dearest_shadow = ZERO
         self.unreadable_lines = []
         # The dearest worst case of one call on record, on any day.
         dearest_call = ZERO
@@ -872,6 +878,9 @@ class SpendMeter:
                 if event == SHADOW_CALL_EVENT:
                     # P2's shadow, on its own allowance: its day only.
                     shadow += booked
+                    dearest_shadow = max(dearest_shadow, _amount_or_zero(worst_case))
+                    if day == self.day:
+                        shadow_lines += 1
                     if isinstance(day, str):
                         days.append((line_number, day))
                     continue
@@ -912,8 +921,10 @@ class SpendMeter:
         lost = counted * self.unreadable_line_counts_as
         # What runs of this run's kind had booked today before this run.
         self.part_before_run = in_part + lost
-        # P2's shadow today, on its own allowance: never counted above.
-        self.shadow_booked_today = shadow
+        # P2's shadow today, on its own allowance: never counted above. Its
+        # book counts each counted lost line too, at its own dearest call.
+        self.shadow_lines_today = shadow_lines
+        self.shadow_booked_today = shadow + counted * max(UNREADABLE_LINE_COUNTS_AS_USD, dearest_shadow)
         return total + lost
 
     def refresh_day(self) -> None:
@@ -1430,6 +1441,12 @@ class ShadowAllowance:
     rests no model and holds no question: those are the daily cap's.
     MeteredLlm uses it as it uses the meter (ensure_affordable, reserve_call,
     settle and settle_failed).
+
+    If a log cannot be read when the UTC day turns during the run, the new
+    day's spending is unknown (self.day_unknown): the book keeps the totals
+    it has, which err high, refuses every later call, and never raises for
+    it, so a call already made still writes its line and keeps its own
+    answer or error, and the run's lines are still said.
     """
 
     def __init__(
@@ -1460,6 +1477,8 @@ class ShadowAllowance:
         # This run's calls: booked (made, failed or cut off) and refused.
         self.calls = 0
         self.refused = 0
+        # Why today's spending is unknown (a log could not be read when the UTC day turned), or None.
+        self.day_unknown: str | None = None
         self._lock = threading.RLock()
         self.spent_before_run = self._read_spent_today()
 
@@ -1521,10 +1540,22 @@ class ShadowAllowance:
         return total + counted * self.unreadable_line_counts_as
 
     def refresh_day(self) -> None:
+        """
+        At the UTC day's turn, the new day's shadow lines are read. If a log
+        cannot be read then, the totals stay as they are (they err high),
+        self.day_unknown says why, and every later call is refused; this
+        never raises.
+        """
         today = utc_day(self.clock())
         if today != self.day:
             self.day = today
-            self.spent_before_run = self._read_spent_today()
+            try:
+                spent_before_run = self._read_spent_today()
+            except SpendRecordUnreadable as error:
+                self.day_unknown = str(error)
+                logger.warning(f"P2 shadow: {error} It calls nothing more in this run.")
+                return
+            self.spent_before_run = spent_before_run
             self.spent_this_run = ZERO
 
     # ------------------------------------------------------------ totals
@@ -1534,9 +1565,11 @@ class ShadowAllowance:
         return self.spent_before_run + self.spent_this_run
 
     def remaining(self) -> Decimal:
-        """What is left of today's allowance, after what is booked and what is in flight."""
+        """What is left of today's allowance, after what is booked and what is in flight (none when unknown)."""
         with self._lock:
             self.refresh_day()
+            if self.day_unknown is not None:
+                return ZERO
             return self.allowance - self.spent_today - self.in_flight
 
     def can_hold(self, amount: Decimal) -> bool:
@@ -1553,6 +1586,12 @@ class ShadowAllowance:
 
     def _ensure_affordable(self, amount: Decimal, model: str, purpose: str) -> None:
         self.refresh_day()
+        if self.day_unknown is not None:
+            self.refused += 1
+            raise ShadowAllowanceReached(
+                f"Refused a {purpose} call to {price_key(model)}: {self.day_unknown} P2's shadow calls nothing "
+                f"more in this run ({SHADOW_ALLOWANCE_ENV})."
+            )
         if self.spent_today + self.in_flight + amount <= self.allowance:
             return
         self.refused += 1
@@ -1641,27 +1680,34 @@ class ShadowAllowance:
 
     # ------------------------------------------------------------ summary
 
-    def day_line(self) -> str:
-        """Today's shadow spending against its allowance, for the run log."""
+    def day_line(self, *, before_pass: bool = False) -> str:
+        """
+        Today's shadow spending against its allowance, for the run log; before_pass when the run's shadow pass
+        is still to come (main.run, at the end of the run's live work).
+        """
         with self._lock:
             self.refresh_day()
-            return shadow_day_text(self.spent_today, self.allowance)
+            if self.day_unknown is not None:
+                return f"P2 shadow ({SHADOW_ALLOWANCE_ENV}): {self.day_unknown} It calls nothing more in this run."
+            return shadow_day_text(self.spent_today, self.allowance, before_pass=before_pass)
 
 
-def shadow_day_text(spent: Decimal, allowance: Decimal | None = None) -> str:
+def shadow_day_text(spent: Decimal, allowance: Decimal | None = None, *, before_pass: bool = False) -> str:
     """
     P2's shadow part of a UTC day, said beside the daily cap's line: with its
     allowance when it is known (the switch at shadow), else what its lines
-    booked today.
+    booked today. before_pass: said before the run's shadow pass, whose own
+    line gives the day's total after it.
     """
     if allowance is None:
         return (
             f"P2 shadow ({SHADOW_CALL_EVENT} lines): US${money_display(spent)} spent today on its own "
             f"allowance ({SHADOW_ALLOWANCE_ENV}), apart from the daily cap above."
         )
+    when = " before this run's pass" if before_pass else ""
     return (
         f"P2 shadow ({SHADOW_ALLOWANCE_ENV}): US${money_display(spent)} of its US${money_display(allowance)} "
-        "allowance spent today, apart from the daily cap above."
+        f"allowance spent today{when}, apart from the daily cap above."
     )
 
 

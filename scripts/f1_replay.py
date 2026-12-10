@@ -10,6 +10,16 @@ Two commands, from the top of the repository:
     python scripts/f1_replay.py score --ledger forecasts/ledger.jsonl --resolutions PATH
         [--seed 20261210] [--draws 4000] [--details PATH]
 
+With P2's switch at shadow the ledger holds no P2 notes: they are sealed in
+forecasts/p2_shadow.jsonl, beside the live record of each question P2's pass
+asked about. Then take R1 and R3 from the ledger, as above, and R2 and R4
+from the shadow file, scored with the same resolutions:
+
+    python scripts/f1_replay.py score --ledger forecasts/p2_shadow.jsonl --resolutions PATH
+
+Its R1 and R3 cover only the questions the pass asked about, so read them from
+the ledger's run.
+
 fetch makes Metaculus requests. Of each ledger line it reads three public
 fields (question_id, url and post_id), never a record, a forecast or a box. It
 asks for each post once (GET /posts/<id>/) through the learning loop's
@@ -45,11 +55,12 @@ The rows, each printed with its rule (paraphrased) and the reading used (e):
        floor with the highest sum of gains against 5% wins, and a tie keeps 5%.
        The same on discrete questions prints for information.
   R1b  the same on the answers in P2's own notes, for information.
-  R2   P2 against the live CDF (N2), on numeric questions with a shadow note.
+  R2   P2 against the live CDF (N2), on numeric questions with a shadow note
+       (at shadow, in forecasts/p2_shadow.jsonl).
   R3   the 2% tail floor against the site's least, 0.1% (rule), on R1's
        questions with an open bound. R3b: the same on P2's own answers, for
        information.
-  R4   P2 against the live CDF on discrete questions (N4).
+  R4   P2 against the live CDF on discrete questions (N4), as R2.
 R1, R1b and R3 need numeric.to_submission_p2 to take even_floor and
 tail_floor; until it does, those rows print NOT AVAILABLE.
 

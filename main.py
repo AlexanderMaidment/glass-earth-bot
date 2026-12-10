@@ -738,7 +738,8 @@ class _ShadowItem:
     One question handed over to P2's shadow pass (GlassEarthBot._p2_hand_off):
     its research, today's members' forecasts and the context it ran in (its
     route, the cheaper path or not, its spend tag), then its live record's
-    context and payload once the live forecast is recorded (_p2_capture).
+    context, payload and time once the live forecast is recorded
+    (_p2_capture).
     """
 
     question: MetaculusQuestion
@@ -747,6 +748,7 @@ class _ShadowItem:
     context: Context
     record_context: dict | None = None
     payload: dict | None = None
+    recorded_at: str | None = None
 
 
 def _utc_now() -> datetime:
@@ -1621,17 +1623,25 @@ class GlassEarthBot(ForecastBot):
         except Exception as error:
             logger.warning(f"P2 shadow: {question.page_url} was not handed over ({type(error).__name__})")
 
-    def _p2_capture(self, question_id: int, context: dict[str, Any], final_forecast: dict[str, Any]) -> None:
+    def _p2_capture(
+        self,
+        question_id: int,
+        context: dict[str, Any],
+        final_forecast: dict[str, Any],
+        recorded_at: Any = None,
+    ) -> None:
         """
-        Shadow: the live record's context and payload, once the live forecast
-        is recorded, for P2's record apart (_p2_record_shadow). A question
-        whose live forecast is not recorded is not asked. Never raises.
+        Shadow: the live record's context, payload and time (its
+        recorded_at_utc), once the live forecast is recorded, for P2's record
+        apart (_p2_record_shadow). A question whose live forecast is not
+        recorded is not asked. Never raises.
         """
         try:
             item = self._p2_items.get(question_id)
             if item is not None:
                 item.record_context = copy.deepcopy(dict(context))
                 item.payload = copy.deepcopy(dict(final_forecast))
+                item.recorded_at = recorded_at if isinstance(recorded_at, str) else None
         except Exception as error:
             logger.warning(f"P2 shadow: the live record of question {question_id} was not kept ({type(error).__name__})")
 
@@ -1804,7 +1814,10 @@ class GlassEarthBot(ForecastBot):
         own (ledger.SHADOW_LEDGER_PATH), never in the ledger. A publishing run
         seals it as _record_submitted_forecast seals the ledger, its box first
         (ledger.SHADOW_BOXES_PATH), so a sealed line never exists without its
-        box; a dry run writes it unsealed (ledger.DRY_RUN_SHADOW_PATH).
+        box; a dry run writes it unsealed (ledger.DRY_RUN_SHADOW_PATH). It
+        keeps the live record's time: P2 was asked on that forecast's
+        research, and F1 takes the forecast standing at a question's close,
+        so a question that closes before the pass keeps its note.
         """
         if item.payload is None or item.record_context is None:
             raise ValueError("A shadow record needs the live record")
@@ -1814,6 +1827,8 @@ class GlassEarthBot(ForecastBot):
             context=dict(item.record_context, p2=note),
             run_mode=self.run_mode,
         )
+        if item.recorded_at is not None:
+            entry["recorded_at_utc"] = item.recorded_at
         if not self.publish_reports_to_metaculus:
             entry["dry_run"] = True
             append_json_line(self.dry_run_shadow_path, entry)
@@ -1834,12 +1849,16 @@ class GlassEarthBot(ForecastBot):
             why = " (" + ", ".join(f"{reason}: {n}" for reason, n in sorted(self._p2_shadow_skips.items())) + ")"
         stop = ", stopped at its hard stop" if stopped else ""
         book.refresh_day()
+        today = (
+            f"US${money_display(book.spent_today)} of its US${money_display(book.allowance)} allowance spent today"
+            if book.day_unknown is None
+            else "what it spent today is unknown, as a spend log could not be read when the UTC day turned"
+        )
         return (
             f"P2 shadow: {counts['asked']} member(s) asked, {counts['used']} would have been used, "
             f"{counts['fell_back']} fell back, {counts['skipped']} skipped{why}; {counts['recorded']} of {questions} "
             f"question(s) recorded in {self._p2_shadow_path().as_posix()}{stop}. US${money_display(booked)} booked "
-            f"in this run; US${money_display(book.spent_today)} of its US${money_display(book.allowance)} allowance "
-            f"spent today ({SHADOW_ALLOWANCE_ENV}), apart from the daily cap."
+            f"in this run; {today} ({SHADOW_ALLOWANCE_ENV}), apart from the daily cap."
         )
 
     def _p2_question_note(self, question: MetaculusQuestion, aggregated: Any) -> dict[str, Any] | None:
@@ -2892,7 +2911,7 @@ class GlassEarthBot(ForecastBot):
             f"(seal {sealed.line['seal_sha256'][:12]})"
         )
         if self.p2_numeric == "shadow":
-            self._p2_capture(question_id, context, final_forecast)
+            self._p2_capture(question_id, context, final_forecast, sealed.line.get("recorded_at_utc"))
 
     ############################ COMMENTS AND READ-BACK ############################
 
@@ -3154,7 +3173,9 @@ class GlassEarthBot(ForecastBot):
         entry["dry_run"] = True
         self.dry_run_ledger.append(entry)
         if self.p2_numeric == "shadow":
-            self._p2_capture(question_id, self._ledger_contexts.get(question_id, {}), final_forecast)
+            self._p2_capture(
+                question_id, self._ledger_contexts.get(question_id, {}), final_forecast, entry.get("recorded_at_utc")
+            )
 
     ##################################### RESEARCH #####################################
 
@@ -4210,8 +4231,9 @@ def run(
     show(reservation_text(question_reservation, ensemble_size))
     show(meter.summary_line().replace(" in this run", " so far, before this run"))
     # P2's shadow, apart from the daily cap: said beside it at shadow, or when
-    # today has shadow lines (the switch turned since).
-    if p2_mode == "shadow" or meter.shadow_booked_today > 0:
+    # today has shadow lines (the switch turned since), counted as its book
+    # counts it.
+    if p2_mode == "shadow" or meter.shadow_lines_today > 0:
         show(shadow_day_text(meter.shadow_booked_today, p2_allowance))
     # Every skip, failure and fallback of this run is an alert (alerts.py).
     alert_book = AlertBook(
@@ -4383,10 +4405,17 @@ def run(
         tournament_url=tournament_url(run_mode, season),
     )
     show(meter.summary_line())
-    if bot.p2_book is not None:
-        show(bot.p2_book.day_line())
-    elif p2_mode == "shadow" or meter.shadow_booked_today > 0:
-        show(shadow_day_text(meter.shadow_booked_today, p2_allowance))
+    # P2's shadow beside it: at shadow, its book before this run's pass, whose
+    # own line gives the day's total after it. A failure here is said and the
+    # run ends as it would have (house rule 4).
+    try:
+        if bot.p2_book is not None:
+            show(bot.p2_book.day_line(before_pass=True))
+        elif p2_mode == "shadow" or meter.shadow_lines_today > 0:
+            show(shadow_day_text(meter.shadow_booked_today, p2_allowance))
+    except Exception as error:
+        logger.warning(f"P2 shadow: its day line could not be made ({error_kind(error)})")
+        show(f"P2 shadow: its day line could not be made ({error_kind(error)}); every live forecast of this run stands.")
     if bot.skipped_not_due:
         show(f"{len(bot.skipped_not_due)} Market Pulse question(s) were not due for a new forecast.")
     # With all forecasting done: on GitHub, a publishing run with low credit

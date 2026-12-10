@@ -44,8 +44,8 @@ def tearDownModule():
 
 def stop_text(raw: str) -> str:
     return (
-        f"{NAME} must be an amount in US dollars, 0 or more, such as 3.00, but it is {raw!r}. "
-        "Leave it unset for 0: P2's shadow then asks nothing."
+        f"{NAME} must be an amount in US dollars, 0 or more, in the digits 0 to 9 with at most 4 decimal places, "
+        f"such as 3.00, but it is {raw!r}. Leave it unset for 0: P2's shadow then asks nothing."
     )
 
 

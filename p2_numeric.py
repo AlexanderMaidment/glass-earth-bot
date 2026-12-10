@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any, Awaitable, Callable, Sequence
@@ -25,12 +26,17 @@ from forecasting_tools import DateQuestion, DiscreteQuestion, MetaculusQuestion,
 
 import numeric
 from guardrails import P2NumericDistribution, grid_locations
-from spend import SHADOW_ALLOWANCE_ENV, SpendCapReached, amount_setting, money_display
+from spend import SHADOW_ALLOWANCE_ENV, SpendCapReached, money_display
 
 P2_ENV = "GLASS_EARTH_P2_NUMERIC"
 P2_FLOOR_ENV = "GLASS_EARTH_P2_EVEN_FLOOR"
 # What P2's shadow may spend in a UTC day, apart from the daily cap (spend.ShadowAllowance).
 P2_SHADOW_ALLOWANCE_ENV = SHADOW_ALLOWANCE_ENV
+# How the allowance may be written: the digits 0 to 9, with a point and a sign if wanted. No exponent, digit
+# separator or other script's digits, so that a slip such as 3_00 or 1e3 stops the run in place of allowing
+# US$300 or US$1000 a day. At most 4 decimal places (a hundredth of a cent, as the run's lines say amounts).
+_PLAIN_AMOUNT = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)")
+_HUNDREDTH_OF_A_CENT = Decimal("0.0001")
 MODES = ("off", "on", "shadow")
 # GLASS_EARTH_P2_EVEN_FLOOR: the even share, in percent, and the floor each gives.
 EVEN_FLOORS = {"1": 0.01, "2": 0.02, "5": 0.05}
@@ -82,22 +88,27 @@ def p2_shadow_allowance_from_env(override: str | None = None) -> Decimal:
     of its own, apart from the daily cap (spend.ShadowAllowance). main.py reads it only while the switch is at
     shadow. Unset or blank is US$0.00 (a rule): the switch alone then adds nothing to a day and P2 asks nothing, so
     the shadow spends only once someone names an amount. Below 0, or anything that is not an amount in US dollars
-    that can be written to a hundredth of a cent, stops the run. There is no upper bound: the daily cap falls to its
+    written in the digits 0 to 9 with at most 4 decimal places (_PLAIN_AMOUNT: a hundredth of a cent), stops the
+    run; so does an amount too large to say in the run's lines. This setting is read more strictly than the daily
+    cap, since it is the only bound on the shadow's day. There is no upper bound: the daily cap falls to its
     default after its end date (spend.CAP_UNTIL_ENV), so a bound tied to it would stop every run then.
     """
     raw = override if override is not None else os.getenv(P2_SHADOW_ALLOWANCE_ENV)
     if raw is None or not str(raw).strip():
         return Decimal("0")
-    try:
-        amount: Decimal | None = amount_setting(str(raw), P2_SHADOW_ALLOWANCE_ENV)
-        if amount is not None:
-            amount.quantize(Decimal("0.0001"))  # too large to say in the run's lines: not an amount
-    except (ValueError, InvalidOperation):
-        amount = None
+    text = str(raw).strip()
+    amount: Decimal | None = None
+    if _PLAIN_AMOUNT.fullmatch(text):
+        try:
+            amount = Decimal(text)
+            if amount != amount.quantize(_HUNDREDTH_OF_A_CENT):  # finer than a hundredth of a cent
+                amount = None
+        except InvalidOperation:  # too large to say in the run's lines
+            amount = None
     if amount is None or amount < 0:
         raise P2SettingError(
-            f"{P2_SHADOW_ALLOWANCE_ENV} must be an amount in US dollars, 0 or more, such as 3.00, but it is {raw!r}. "
-            "Leave it unset for 0: P2's shadow then asks nothing."
+            f"{P2_SHADOW_ALLOWANCE_ENV} must be an amount in US dollars, 0 or more, in the digits 0 to 9 with at most "
+            f"4 decimal places, such as 3.00, but it is {raw!r}. Leave it unset for 0: P2's shadow then asks nothing."
         )
     # Minus zero is zero.
     return amount if amount != 0 else Decimal("0")

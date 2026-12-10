@@ -808,11 +808,16 @@ class RunTests(OfflineTestCase):
             "P2 shadow (GLASS_EARTH_P2_SHADOW_ALLOWANCE_USD): US$0.0000 of its US$3.0000 allowance spent today, apart "
             "from the daily cap above."
         )
+        # At the end of the live work the pass is still to come (review R3-6): its own line gives the day's total.
+        before_pass = (
+            "P2 shadow (GLASS_EARTH_P2_SHADOW_ALLOWANCE_USD): US$0.0000 of its US$3.0000 allowance spent today before "
+            "this run's pass, apart from the daily cap above."
+        )
         self.assertIn(startup, lines)
         # Beside the daily cap's line at the start and at the end of the run, then the pass's line.
         spend_lines = [i for i, line in enumerate(lines) if line.startswith("Spend (UTC day ")]
         self.assertEqual(len(spend_lines), 2)
-        self.assertEqual([lines[i + 1] for i in spend_lines], [day, day])
+        self.assertEqual([lines[i + 1] for i in spend_lines], [day, before_pass])
         [pass_line] = [line for line in lines if PASS_LINE.fullmatch(line)]
         self.assertGreater(lines.index(pass_line), spend_lines[1])
         counts = pass_counts(pass_line)
