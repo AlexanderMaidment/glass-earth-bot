@@ -877,6 +877,8 @@ class GlassEarthBot(ForecastBot):
         # The type of the call failure that stood P2 down for the run, if any.
         self._p2_stood_down: str | None = None
         self._p2_shadow_counts = {"asked": 0, "used": 0, "fell_back": 0, "skipped": 0}
+        # Shadow, during a batch: the questions of the run not yet started, whose room the shadow keeps.
+        self._p2_waiting: list[MetaculusQuestion] | None = None
         self.pending_comments = PendingComments()
         self._waiting_comments_tried = False
         # (post id, comment text, why it is being tried again)
@@ -1467,15 +1469,50 @@ class GlassEarthBot(ForecastBot):
             raise numeric.DistributionError("This question has no range for P2")
         return p2.pooled(predictions, question, numeric.Grid(bounds), self._p2_even_floor)
 
+    def _p2_start_need(self, question: MetaculusQuestion) -> tuple[Decimal, Decimal]:
+        """
+        What a question needs of the cap to start on its usual route, as
+        choose_route decides it: what its route holds (Fable's worst case for
+        a high-value question routed to Fable, else its reservation) and what
+        it needs left beyond that (a reservation after Fable, the reserve for
+        a question that is not high value, else nothing).
+        """
+        reservation = self._question_reservation(question)
+        if not is_high_value(prize_value_usd(question.tournament_slugs, question.question_weight)):
+            return reservation, self.meter.reserve
+        if self.high_value_model and not lifted_to_full_value(question.tournament_slugs, question.question_weight):
+            return self._worst_case_question_cost(question, HIGH_VALUE_FORECASTER), reservation
+        return reservation, ZERO
+
     def _p2_shadow_has_room(self, question: MetaculusQuestion) -> bool:
-        """The shadow runs only while the cap keeps a re-ask a member and the next question's reservation free."""
+        """
+        The shadow runs only while the cap keeps, beyond its own worst case (a
+        first ask and a re-ask a member), room for every question of the run
+        not yet started to start on its usual route, and for one more like
+        this one after them: what each route holds, added up, and the most any
+        one of them needs left beyond that. So the shadow gives way before a
+        live question of the run would, as long as no question costs more than
+        its route holds. Outside a batch, only the one more is kept.
+        """
         question_tokens = estimate_tokens(
             self._get_research_prompt(question, self.get_llm("researcher"))
             + (question.background_info or "")
         )
         call = self._p2_reask_cost(self._forecaster_llm().model, question_tokens)
-        needed = self.meter.committed + self.ensemble_size * 2 * call + self._question_reservation(question)
+        waiting = [other for other in self._p2_waiting or [] if other is not question]
+        needs = [self._p2_start_need(other) for other in [*waiting, question]]
+        needed = (
+            self.meter.committed
+            + self.ensemble_size * 2 * call
+            + sum((hold for hold, _ in needs), ZERO)
+            + max(beyond for _, beyond in needs)
+        )
         return needed <= self.meter.cap
+
+    def _p2_started(self, question: MetaculusQuestion) -> None:
+        """Shadow: the question has started, or will not start in this run (_forecast_one)."""
+        if self._p2_waiting is not None:
+            self._p2_waiting = [other for other in self._p2_waiting if other is not question]
 
     async def _p2_shadow_run(
         self, question: MetaculusQuestion, research: str, live: list[ReasonedPrediction[PredictionTypes]]
@@ -2169,11 +2206,16 @@ class GlassEarthBot(ForecastBot):
                 skip_counts=skip_counts,
             )
             order = soonest_to_close_first(selected)
-            if self.parallel_questions <= 1:
-                for question, reason in order:
-                    await self._forecast_one(question, reason, batch)
-            else:
-                await self._forecast_side_by_side(order, batch)
+            # Shadow: the questions not yet started, whose room the shadow keeps (_p2_shadow_has_room).
+            self._p2_waiting = [question for question, _ in order] if self.p2_numeric == "shadow" else None
+            try:
+                if self.parallel_questions <= 1:
+                    for question, reason in order:
+                        await self._forecast_one(question, reason, batch)
+                else:
+                    await self._forecast_side_by_side(order, batch)
+            finally:
+                self._p2_waiting = None
             posted, failures, left_for_next_run = batch.posted, batch.failures, batch.left_for_next_run
             sent = batch.sent
             # A comment whose post failed gets one more try, then waits for
@@ -2360,6 +2402,9 @@ class GlassEarthBot(ForecastBot):
                 raise
             batch.reports.append(e)
             return
+        finally:
+            # Started, or not to start in this run: the shadow keeps no room for it now.
+            self._p2_started(question)
         if start is None:
             return
         route, worst_case, degraded = start

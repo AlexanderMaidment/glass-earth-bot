@@ -23,6 +23,7 @@ import p2_numeric
 from p2_mix import (
     GOLDEN_FILE,
     QUESTIONS_FILE,
+    TYPICAL_COSTS,
     MixAnswers,
     canonical,
     file_sha256,
@@ -178,6 +179,8 @@ ON_RUNS = (("1", 1), ("2", 1), ("5", 1), (None, 8))
 SHARE_WORDS = {"1": "1.01%", "2": "2%", "5": "5%", None: "5%"}
 RULE = "*How the final prediction was made*"
 COST = "*Total Cost*"
+# Daily caps, in US dollars, at which the mix's own cap binds or nearly binds with TYPICAL_COSTS.
+BINDING_CAPS = ("5.00", "7.00", "8.00")
 # A record's fields that count the shadow's calls too, as they should.
 COST_FIELDS = {"cost_usd", "cost_usd_cap_basis", "cost_by_model_usd", "model_calls"}
 # What a P2 note may hold besides numbers (p2_numeric.question_note and member_note).
@@ -362,6 +365,25 @@ class SwitchOn(OfflineTestCase):
                 self.assertEqual(canonical(got), canonical(want))
         # The shadow asked P2 on every numeric and discrete question, and on nothing else.
         self.assertEqual({qid for qid, kinds in result.kinds.items() if "p2_first" in kinds}, self.p2_ids)
+
+    def test_shadow_gives_way_to_every_live_question_when_the_cap_binds(self):
+        # With the typical costs the switch-off run's own cap binds or nearly binds at these caps. The shadow must post
+        # the same questions, on the same routes and with the same payloads, as the switch off at the same cap: it
+        # never takes a later question's start (P2 design, section 8).
+        for cap in BINDING_CAPS:
+            with self.subTest(cap=cap):
+                off = run_mix(self, switch=None, cap=cap, costs=TYPICAL_COSTS)
+                shadow = run_mix(self, switch="shadow", cap=cap, costs=TYPICAL_COSTS)
+                for result in (off, shadow):
+                    self.assertEqual((result.exceptions, result.posted_twice), ([], []))
+                self.assertEqual(sorted(shadow.forecasts), sorted(off.forecasts))
+                routes = {
+                    name: {qid: (record or {}).get("route") for qid, record in result.records.items()}
+                    for name, result in (("off", off), ("shadow", shadow))
+                }
+                self.assertEqual(routes["shadow"], routes["off"])
+                for qid in sorted(off.forecasts):
+                    self.assertEqual(canonical(shadow.forecasts[qid]), canonical(off.forecasts[qid]), qid)
 
     def test_shadow_notes_hold_the_would_be_cdf(self):
         result = self.mix("shadow")

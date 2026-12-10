@@ -70,6 +70,17 @@ TOURNAMENT = "minibench"
 CAP = "19.40"
 RESERVE = "1.00"
 SIDE_ALLOWANCE = Decimal("0.30")
+# SYNTHETIC costs each call reports, in US dollars, for the runs whose cap
+# binds: tests/test_bot_batch.py's TYPICAL_COSTS (research, one Opus forecast,
+# one Fable forecast, a summary or parsing call), copied as CAP is, and the
+# cheaper path's forecaster. Unset, a call reports US$0.001 per 1,000 tokens.
+TYPICAL_COSTS = {
+    "openrouter/openai/gpt-6.1-terra:online": "0.039",
+    "openrouter/anthropic/claude-opus-5.5": "0.076",
+    "openrouter/anthropic/claude-fable-5.1": "0.19",
+    "openrouter/openai/gpt-6-luna": "0.0004",
+    "openrouter/openai/gpt-6.1-terra": "0.02",
+}
 # The most a run may take, in virtual seconds; a run that waits on nothing
 # but this timer is stopped by it instead of hanging.
 RUN_LIMIT_SECONDS = 3600
@@ -309,13 +320,22 @@ def _fresh_folder() -> Path:
     return folder
 
 
-def run_mix(case: OfflineTestCase, *, switch: str | None, floor: str | None = None, at_once: int = 1) -> MixResult:
+def run_mix(
+    case: OfflineTestCase,
+    *,
+    switch: str | None,
+    floor: str | None = None,
+    at_once: int = 1,
+    cap: str = CAP,
+    costs: dict[str, str] | None = None,
+) -> MixResult:
     """
     Runs the 60 questions once, as the launch would (tests/test_minibench_launch.py,
     bot()), and returns what was posted and spent. switch and floor set
     GLASS_EARTH_P2_NUMERIC and GLASS_EARTH_P2_EVEN_FLOOR for this test; None
-    leaves them unset. Each run starts in a new folder, so a test can run the
-    mix more than once.
+    leaves them unset. cap is the daily cap (the launch cap unless given), and
+    costs what each model's calls report (TYPICAL_COSTS), for this run only.
+    Each run starts in a new folder, so a test can run the mix more than once.
     """
     import main
 
@@ -344,6 +364,7 @@ def run_mix(case: OfflineTestCase, *, switch: str | None, floor: str | None = No
     real_forecast_answer = case.models.forecast_answer
     had_parse = "parse_answer" in vars(case.models)
     real_parse = case.models.parse_answer
+    real_costs = case.models.cost_by_model
 
     def capturing_post(url, json=None, **kwargs):
         tag = current_question.get()
@@ -354,8 +375,10 @@ def run_mix(case: OfflineTestCase, *, switch: str | None, floor: str | None = No
     cwd = os.getcwd()
     os.chdir(_fresh_folder())
     try:
+        if costs is not None:
+            case.models.cost_by_model = dict(costs)
         meter = case.make_meter(
-            cap=CAP,
+            cap=cap,
             reserve=RESERVE,
             run_mode="tournament",
             side_allowance=SIDE_ALLOWANCE,
@@ -392,6 +415,7 @@ def run_mix(case: OfflineTestCase, *, switch: str | None, floor: str | None = No
         spend = case.read_jsonl("forecasts/spend.jsonl")
     finally:
         requests.post = real_post
+        case.models.cost_by_model = real_costs
         case.models.forecast_answer = real_forecast_answer
         if had_parse:
             case.models.parse_answer = real_parse
