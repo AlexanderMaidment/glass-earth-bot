@@ -15,12 +15,14 @@ import gzip
 import ipaddress
 import re
 import time
+import unicodedata
 import unittest
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import forecasting_tools.ai_models.general_llm as general_llm
 import httpx
@@ -784,6 +786,16 @@ class LongRuns(WebCase):
                 self.assertNotIn("96%", text)
                 self.assertNotIn("97%", text)
 
+    def test_a_long_run_of_combining_marks_out_of_order_is_read_in_linear_time(self):
+        """
+        W-1: NFKC sorts a run of combining marks out of order in quadratic time: one fetch of 'x', then 100,000
+        U+0301 (class 230) and 100,000 U+0316 (class 220), took 28.8 s (m) with the event loop held, and a run of
+        U+0F73 about 13 s (c). The checks now read NFKC a piece at a time (_nfkc).
+        """
+        for name, run in (("230s then 220s", "́" * 100_000 + "̖" * 100_000), ("U+0F73", "ཱི" * 100_000)):
+            with self.subTest(name):
+                self.fetched(f"<p>x{run}</p>")
+
     def test_a_long_run_of_white_space_after_a_less_than_sign_is_read_in_linear_time(self):
         text = "<" + " " * 200_000 + "x\n< /" + " " * 200_000 + "x"
         self.quick(as_data, "read_document https://www.example.org/a", text, BOUNDARY)
@@ -1039,6 +1051,66 @@ class CrowdAndSecrets(WebCase):
         self.assertNotIn(secret, result.text)
         self.assertEqual(result.text.count("[removed: key-like string]"), 2)
         self.assertIn("Harvest: 42.", result.text)
+
+
+class NfkcInPieces(WebCase):
+    """W-1: the checks read NFKC a piece at a time (_nfkc), with the same text as one call."""
+
+    def test_nfkc_in_pieces_is_nfkc(self):
+        """
+        Text in 8 scripts (SYNTHETIC), decomposed Greek, Korean jamo and Vietnamese among them, and full-width
+        forms, read in pieces of 64 and of 1,024 characters (NFKC_PIECE_CHARS, e), gives what one NFKC call gives.
+        """
+        samples = {
+            "English": "The SYNTHETIC ministry said wheat output rose 4.2% in the third quarter. " * 60,
+            "Chinese": "合成的新闻报道说，第三季度小麦产量增长了百分之四点二。" * 80,
+            "Greek, decomposed": unicodedata.normalize("NFD", "Η συνθετική έκθεση λέει ότι η παραγωγή αυξήθηκε. ") * 60,
+            "Korean jamo": unicodedata.normalize("NFD", "합성 보고서에 따르면 밀 생산량이 증가했습니다. ") * 60,
+            "Vietnamese, decomposed": unicodedata.normalize("NFD", "Báo cáo tổng hợp nói rằng lượng đã tăng. ") * 60,
+            "Hindi": "सिंथेटिक रिपोर्ट के अनुसार गेहूं का उत्पादन बढ़ा। " * 60,
+            "Arabic": "قالَ التقريرُ الاصطناعيُّ إنَّ إنتاجَ القمحِ ارتفعَ. " * 60,
+            "full-width": "ＳＹＮＴＨＥＴＩＣ　ｒｅｐｏｒｔ　①②③　ﬁ ﬂ " * 120,
+        }
+        for size in (64, web_tools.NFKC_PIECE_CHARS):
+            for name, text in samples.items():
+                with self.subTest(size=size, script=name), mock.patch.object(web_tools, "NFKC_PIECE_CHARS", size):
+                    self.assertGreater(len(text), 2 * size)
+                    self.assertEqual(web_tools._nfkc(text), unicodedata.normalize("NFKC", text))
+
+    def test_no_character_a_piece_starts_with_joins_what_comes_before(self):
+        """
+        Over every code point: a character a piece may start with has combining class 0, NFKC starts it with a
+        starter, and it is not the second of a canonical pair (Hangul's vowel and final jamo included), so a cut
+        before it changes nothing.
+        """
+        second = set(range(0x1161, 0x1176)) | set(range(0x11A8, 0x11C3))
+        for point in range(0x110000):
+            decomposition = unicodedata.decomposition(chr(point)).split()
+            if len(decomposition) == 2 and not decomposition[0].startswith("<"):
+                second.add(int(decomposition[1], 16))
+        starts = [point for point in range(0x110000) if web_tools._starts_a_piece(chr(point))]
+        self.assertGreater(len(starts), 20_000)
+        joins = [point for point in starts if point in second or unicodedata.combining(chr(point))
+                 or unicodedata.combining(unicodedata.normalize("NFKC", chr(point))[0])]
+        self.assertEqual(joins, [])
+
+    def test_a_fetch_reads_nfkc_a_piece_at_a_time(self):
+        """A fetch of 'x' and 50,000 combining marks out of order (SYNTHETIC): no NFKC call reads more than a piece."""
+        lengths = []
+        normalize = unicodedata.normalize
+
+        def recording(form, text):
+            if form == "NFKC":
+                lengths.append(len(text))
+            return normalize(form, text)
+
+        call = ToolCall("call_1", FETCH_TOOL, {"url": "https://www.example.org/a"}, "{}")
+        body = "<p>x" + "̖́" * 25_000 + "</p>"
+        with mock.patch.object(web_tools.unicodedata, "normalize", recording):
+            result, _, _ = self.toolbox_run(call, {"www.example.org/a": page(body)})
+        self.assertTrue(result.ok, result.text[:300])
+        self.assertGreater(len(lengths), 50)
+        self.assertLessEqual(max(lengths), web_tools.NFKC_PIECE_CHARS)
 
 
 class HiddenAndLookAlikeLetters(WebCase):

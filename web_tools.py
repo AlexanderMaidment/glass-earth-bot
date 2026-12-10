@@ -180,6 +180,8 @@ BLOCK_PHRASES = ("captcha", "enable javascript", "verify you are human", "are yo
 # (e) Only a page this short that holds a block phrase reads as a block page.
 BLOCK_PAGE_CHARS = 3000
 METACULUS_PAGE_MENTIONS = 3  # (e)
+# (e) The most characters one NFKC call reads (_nfkc): a run of combining marks out of order costs it quadratic time.
+NFKC_PIECE_CHARS = 1024
 PDF_REFUSED = "refused: PDF needs a reader that is not installed"
 
 # Refused exactly or as a parent domain.
@@ -394,15 +396,43 @@ def _decoded(text: str) -> str:
     return text
 
 
+def _starts_a_piece(character: str) -> bool:
+    """
+    True for a character NFKC never joins to, or reorders with, what comes before it: ASCII, white
+    space and the CJK ideographs from U+3400 to U+9FFF (combining class 0, NFKC leaves each as a
+    starter, and none is the second of a canonical pair), so a cut before one changes nothing.
+    """
+    return character < "\x80" or character.isspace() or "㐀" <= character <= "鿿"
+
+
+def _nfkc(text: str) -> str:
+    """
+    unicodedata.normalize("NFKC", text), at most NFKC_PIECE_CHARS characters at a time: NFKC sorts a
+    run of combining marks out of order in quadratic time, so a crafted page of them would hold the
+    event loop for minutes (W-1). Each piece ends before the last character in its second half that
+    _starts_a_piece, which gives the same text as one call; a piece with none there ends at the limit,
+    which only a long run with no ASCII, white space or ideograph (a run of marks) meets.
+    """
+    pieces = []
+    start = 0
+    while len(text) - start > NFKC_PIECE_CHARS:
+        end = start + NFKC_PIECE_CHARS
+        cut = next((at for at in range(end, end - NFKC_PIECE_CHARS // 2, -1) if _starts_a_piece(text[at])), end)
+        pieces.append(unicodedata.normalize("NFKC", text[start:cut]))
+        start = cut
+    pieces.append(unicodedata.normalize("NFKC", text[start:]))
+    return "".join(pieces)
+
+
 def _skeleton(text: str) -> str:
     """
-    The text as a reader sees it: NFKC, the characters that show nothing removed, and letters that
-    look like Latin ones read as those (_LOOK_ALIKES). Case is kept.
+    The text as a reader sees it: NFKC (_nfkc), the characters that show nothing removed, and letters
+    that look like Latin ones read as those (_LOOK_ALIKES). Case is kept.
     """
     if text.isascii():
         return text
     # Read before NFKC too: it turns a lunate sigma, which looks like c, into a sigma, which does not.
-    text = unicodedata.normalize("NFKC", _INVISIBLE.sub("", text).translate(_LOOK_ALIKES)).translate(_LOOK_ALIKES)
+    text = _nfkc(_INVISIBLE.sub("", text).translate(_LOOK_ALIKES)).translate(_LOOK_ALIKES)
     return _INVISIBLE.sub("", text)
 
 
