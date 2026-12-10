@@ -19,7 +19,11 @@ One question goes like this:
 
 Every model call reserves its worst case on the shadow's meter before it is
 made (spend.ShadowSpendMeter: US$1.50 a question at most, rule) and books what
-it cost after.
+it cost after. A loop call's worst case counts its input as a true bound: the
+bytes of each message in its largest form (spend.message_bound), or the input
+count the provider reported for an earlier request with the same start, when
+its reported cost shows what that count holds (spend.measured_input), and the
+bytes of what was added since.
 
 From nostreambot (MIT, notice above): the request shape (cache marks, the
 provider pinned with no fallbacks, parallel tool calls, the effort passed
@@ -73,9 +77,12 @@ from spend import (
     ZERO,
     ShadowSpendMeter,
     SpendCapReached,
+    g3_bytes,
     max_form_bytes,
+    measured_input,
+    message_bound,
     prompt_bound,
-    safe_token_estimate,
+    tools_bound,
     usage_from_response,
     worst_case_cached_call_cost,
 )
@@ -114,8 +121,14 @@ RETRY_WAIT_S = 5.0
 # The purposes on the shadow's spend lines.
 RESEARCH_PURPOSE = "shadow_research"
 FINAL_PURPOSE = "shadow_final"
-# Paid search tools, whose worst case the money rule keeps room for.
+# The paid search tool (web_tools.py).
 SEARCH_TOOL = "search_web"
+# (rule) The most a live forecast prompt adds over the brief and the question's options, in bytes of its largest
+# form (spend.max_form_bytes): the most measured over every question type is 2,159 (m).
+LIVE_TEMPLATE_BYTES = 3000
+# (rule) What an assistant message with no reply count recorded adds when it is sent back, over its bytes: the
+# largest max_tokens of any loop call (main.FORECASTER_MAX_TOKENS, 10,000).
+UNKNOWN_REPLY_TOKENS = main.FORECASTER_MAX_TOKENS
 
 # nostreambot's batching rule (driver_prompt._BATCH_TOOL_CALLS_RULE), verbatim.
 BATCH_RULE = (
@@ -177,12 +190,9 @@ class LoopLimits:
     effort: str = "medium"
     # (rule) The most one tool result's text takes as a message's content: the bytes of the largest form of its
     # JSON string (spend.max_form_bytes), about 8,700 English or 2,900 Chinese characters (c). web_tools.py cuts
-    # each result to fit, and result_bound gives the most such a tool message adds to a request.
+    # each result to fit, the loop clips any result that does not (clip_to_result_bytes), and result_bound gives
+    # the most such a tool message adds to a request.
     result_bytes: int = 9000
-    # (e) What the money rule counts one tool result at, in tokens as request_tokens estimates them.
-    result_tokens_bound: int = 3000
-    # The money rule keeps room for this many searches in the next turn.
-    search_allowance_calls: int = 2
     # What one parse of the final answer can cost (the live parser, gpt-6-luna).
     parse_reserve_usd: Decimal = Decimal("0.02")
     # What each further final turn of a conditional question is planned at.
@@ -278,9 +288,22 @@ class Conversation:
     # The brief first, then each assistant message as it was returned, the
     # tool results and any nudge.
     messages: list[dict[str, Any]]
+    # upto -> (tokens, prefix key): the provider counted `tokens` input tokens
+    # for the request that held messages[:upto], under the system prompt and
+    # tools whose prefix_key is `key`, and the reported cost showed what the
+    # count holds (spend.measured_input).
+    anchors: dict[int, tuple[int, str]] = field(default_factory=dict)
+    # Assistant message index -> the most tokens its reply adds when it is
+    # sent back, over its bytes (its reasoning).
+    reply_tokens: dict[int, int] = field(default_factory=dict)
 
     def snapshot(self) -> "Conversation":
-        return Conversation(system=self.system, messages=copy.deepcopy(self.messages))
+        return Conversation(
+            system=self.system,
+            messages=copy.deepcopy(self.messages),
+            anchors=dict(self.anchors),
+            reply_tokens=dict(self.reply_tokens),
+        )
 
     def request_messages(self) -> list[dict[str, Any]]:
         """
@@ -301,16 +324,130 @@ class Conversation:
                 message["content"] = [{"type": "text", "text": content, "cache_control": dict(CACHE_MARK)}]
         return [system, *body]
 
-    def context_tokens(self, schemas: list[dict[str, Any]]) -> int:
-        """A token count that errs high: every message, argument, reasoning detail and schema."""
-        return request_tokens(self.request_messages(), schemas)
+    def anchor(self, key: str) -> tuple[int, int] | None:
+        """The latest anchor the messages still hold under this prefix key, as (upto, tokens), or None."""
+        held = [upto for upto, (_, kept) in self.anchors.items() if upto <= len(self.messages) and kept == key]
+        if not held:
+            return None
+        upto = max(held)
+        return upto, self.anchors[upto][0]
+
+    def input_bound(self, schemas: list[dict[str, Any]]) -> int:
+        """
+        A true bound of the next request's input tokens (spend.py's input
+        bound, A1 to A6): with an anchor under these schemas, its count, else
+        the system message and the tool list at their bytes; then each later
+        message at its bytes (spend.message_bound) and, for an assistant
+        message, the most tokens its reply adds (reply_tokens, or
+        UNKNOWN_REPLY_TOKENS when none was recorded). Cache marks add nothing
+        (A6), so the messages count as stored.
+        """
+        anchor = self.anchor(prefix_key(self.system, schemas))
+        if anchor is None:
+            start = 0
+            total = message_bound({"role": "system", "content": self.system}) + tools_bound(schemas)
+        else:
+            start, total = anchor
+        for index in range(start, len(self.messages)):
+            message = self.messages[index]
+            total += message_bound(message)
+            if message.get("role") == "assistant":
+                total += self.reply_tokens.get(index, UNKNOWN_REPLY_TOKENS)
+        return total
+
+    def note_reply(
+        self,
+        upto: int,
+        response: Any,
+        *,
+        schemas: list[dict[str, Any]],
+        max_tokens: int,
+        request_bytes: int,
+        bound: int,
+    ) -> tuple[str, str]:
+        """
+        After a call that held messages[:upto], reserved on `bound`, whose
+        reply is messages[upto]: records the reply's tokens, and returns
+        (basis, reading), reading as spend.measured_input gives it. basis is
+        "bytes" (no count), "broken" (a count over the bound: an assumption
+        failed; the count still becomes anchors[upto]), "kept" (a count under
+        the latest anchor's, or at or before its upto: anchors only rise, G2)
+        or "anchored" (anchors[upto] is the count).
+        """
+        counted, reply, reading = measured_input(
+            response, model=LOOP_MODEL, max_tokens=max_tokens, request_bytes=request_bytes
+        )
+        self.reply_tokens[upto] = reply
+        if counted is None:
+            return "bytes", reading
+        key = prefix_key(self.system, schemas)
+        if counted > bound:
+            self.anchors[upto] = (counted, key)
+            return "broken", reading
+        latest = self.anchor(key)
+        if latest is not None and (counted < latest[1] or upto <= latest[0]):
+            return "kept", reading
+        self.anchors[upto] = (counted, key)
+        return "anchored", reading
+
+    def roll_back_to(self, upto: int) -> None:
+        """Drops messages[upto:] with their reply counts, and the anchors above upto (anchors[upto] counts the rest)."""
+        del self.messages[upto:]
+        for index in [index for index in self.reply_tokens if index >= upto]:
+            del self.reply_tokens[index]
+        for index in [index for index in self.anchors if index > upto]:
+            del self.anchors[index]
 
 
-def request_tokens(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> int:
-    """safe_token_estimate over the messages and the tool schemas, as JSON (which only adds characters)."""
-    return safe_token_estimate(json.dumps(messages, ensure_ascii=False, default=str)) + safe_token_estimate(
-        json.dumps(tools, ensure_ascii=False, default=str)
-    )
+def prefix_key(system: str, schemas: list[dict[str, Any]]) -> str:
+    """The SHA-256 of the system prompt and the tool schemas: an anchor counts only under the same ones."""
+    text = system + "\n" + json.dumps(schemas, ensure_ascii=False, default=str)
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def request_bound(messages: list[dict[str, Any]], tools: list[dict[str, Any]], *, reply_tokens: int) -> int:
+    """
+    A true bound of a request's input tokens with no conversation at hand:
+    each message as sent at its bytes (cache marks included, which only
+    adds), reply_tokens for each assistant message, and the tool list.
+    """
+    total = tools_bound(tools)
+    for message in messages:
+        total += message_bound(message)
+        if message.get("role") == "assistant":
+            total += reply_tokens
+    return total
+
+
+# What the end of a tool result the loop had to clip says.
+CLIPPED = "\n[Cut to fit the model's context.]"
+
+
+def _json_bytes(text: str) -> int:
+    """The bytes of a text's JSON string in its largest form, the two quotes included."""
+    return max_form_bytes(json.dumps(text, ensure_ascii=False))
+
+
+def clip_to_result_bytes(text: str, result_bytes: int) -> str:
+    """
+    The text when its JSON string takes at most result_bytes in its largest
+    form; else its longest start, with CLIPPED after it, that does (each
+    character adds a fixed number of bytes, so a binary search finds it).
+    web_tools.py cuts its own results to fit, so this only guards against a
+    tool that does not.
+    """
+    if _json_bytes(text) <= result_bytes:
+        return text
+    if _json_bytes(CLIPPED) > result_bytes:
+        return ""
+    low, high = 0, len(text)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if _json_bytes(text[:middle] + CLIPPED) <= result_bytes:
+            low = middle
+        else:
+            high = middle - 1
+    return text[:low] + CLIPPED
 
 
 def result_bound(call_id: str, limits: LoopLimits) -> int:
@@ -323,6 +460,37 @@ def result_bound(call_id: str, limits: LoopLimits) -> int:
     empty = {"role": "tool", "tool_call_id": call_id, "content": ""}
     return (max_form_bytes(json.dumps(empty, ensure_ascii=False, default=str)) - 2 + limits.result_bytes
             + MESSAGE_FRAMING_TOKENS)
+
+
+def answer_bound(call_id: str, text: str) -> int:
+    """(c) The most input tokens a tool message with this text adds: 171 for KEPT_FOR_FORECAST, a 45-character id."""
+    return message_bound({"role": "tool", "tool_call_id": call_id, "content": text})
+
+
+def _count(value: Any) -> int | None:
+    """A whole number from 0 as it came, else None."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def call_record(purpose: str, bound: int, reading: str, response: Any, max_tokens: int) -> dict[str, Any]:
+    """
+    One loop call for the sealed record: its purpose and the input bound it
+    reserved on, the reading of its count (spend.measured_input), the
+    prompt, cached, cache-write and completion tokens reported, and its
+    max_tokens. Whole numbers, None or codes only.
+    """
+    usage = getattr(response, "usage", None)
+    details = getattr(usage, "prompt_tokens_details", None)
+    return {
+        "purpose": purpose,
+        "bound": bound,
+        "reading": reading,
+        "prompt_tokens": _count(getattr(usage, "prompt_tokens", None)),
+        "cached": _count(getattr(details, "cached_tokens", None)),
+        "cache_write": _count(getattr(details, "cache_write_tokens", None)),
+        "completion": _count(getattr(usage, "completion_tokens", None)),
+        "max_tokens": max_tokens,
+    }
 
 
 @dataclass
@@ -339,6 +507,10 @@ class LoopState:
     nudged: bool = False
     # The types of model errors that ended or cut short the research.
     errors: list[str] = field(default_factory=list)
+    # Research turns rolled back, so the forecast fits: each one's reply and answers dropped.
+    rolled_back: int = 0
+    # One call_record for each research call and each final attempt.
+    calls: list[dict[str, Any]] = field(default_factory=list)
 
 
 # ------------------------------------------------------------------ prompts
@@ -423,26 +595,50 @@ def finals_for(question: MetaculusQuestion) -> int:
     return 4 if isinstance(question, ConditionalQuestion) else 1
 
 
-def live_prompt_tokens_for(brief: str) -> int:
-    """L: what a live forecast prompt adds, in tokens (c: the brief's estimate plus main.FORECAST_TEMPLATE_TOKENS, m)."""
-    return safe_token_estimate(brief) + main.FORECAST_TEMPLATE_TOKENS
+def options_bound(question: MetaculusQuestion) -> int:
+    """
+    The most bytes a live prompt's list of options takes: the largest
+    max_form_bytes of json.dumps(str(list(options))) over the question and,
+    for a conditional, its parent, child and two conditional parts, among
+    those that are multiple choice; 0 when none is.
+    """
+    parts = [question]
+    if isinstance(question, ConditionalQuestion):
+        parts += [question.parent, question.child, question.question_yes, question.question_no]
+    sizes = [
+        max_form_bytes(json.dumps(str(list(part.options)), ensure_ascii=False))
+        for part in parts
+        if isinstance(part, MultipleChoiceQuestion)
+    ]
+    return max(sizes, default=0)
+
+
+def live_prompt_bound_for(question: MetaculusQuestion, brief: str) -> int:
+    """
+    L: the most input tokens a live forecast prompt adds as a message, for
+    the money rule's plan (c): the brief's message bound, the options and
+    LIVE_TEMPLATE_BYTES (rule). Each final reserves the bound of its real
+    prompt when it is made.
+    """
+    return message_bound({"role": "user", "content": brief}) + options_bound(question) + LIVE_TEMPLATE_BYTES
 
 
 # ------------------------------------------------------------------ money
 
 
-def worst_turn_usd(context_tokens: int, max_tokens: int) -> Decimal:
-    """(c) The most one research turn can cost: every prompt token a cache write, every output token."""
-    return worst_case_cached_call_cost(LOOP_MODEL, context_tokens, max_tokens)
+def worst_turn_usd(bound: int, max_tokens: int) -> Decimal:
+    """(c) The most one research turn can cost on an input bound: each prompt token a cache write, each output token."""
+    return worst_case_cached_call_cost(LOOP_MODEL, bound, max_tokens)
 
 
-def final_reserve_usd(context_tokens: int, live_prompt_tokens: int, n_finals: int, limits: LoopLimits) -> Decimal:
+def final_reserve_usd(bound: int, live_prompt_bound: int, n_finals: int, limits: LoopLimits) -> Decimal:
     """
-    (c) What the research leaves for the forecast: the first final turn's
-    worst case and its parse, and for a conditional each further final turn
-    at extra_final_usd (e) with its parse.
+    (c) What the research leaves for the forecast, on the research's input
+    bound and the live prompt's (L): the first final turn's worst case and
+    its parse, and for a conditional each further final turn at
+    extra_final_usd (e) with its parse.
     """
-    first = worst_case_cached_call_cost(LOOP_MODEL, context_tokens + live_prompt_tokens, limits.final_max_tokens)
+    first = worst_case_cached_call_cost(LOOP_MODEL, bound + live_prompt_bound, limits.final_max_tokens)
     return first + limits.parse_reserve_usd + (n_finals - 1) * (limits.extra_final_usd + limits.parse_reserve_usd)
 
 
@@ -595,16 +791,19 @@ async def metered_completion(
     acompletion: Callable[..., Awaitable[Any]] | None = None,
     sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
     clock: Callable[[], float] | None = None,
+    input_bound: int | None = None,
 ) -> Any:
     """
     One call to the loop model. Its worst case (every prompt token a cache
     write, every output token) is reserved on the meter before the call and
-    what it cost is booked after; a failed call books its worst case. A
-    dropped connection or a 5xx gets one retry after RETRY_WAIT_S when time
-    allows. A 4xx is never retried: 429 raises RateLimited, 402 OutOfCredit,
-    401 or 403 KeyRefused. A call that runs out of time raises ModelTimedOut.
-    Through litellm, each try has its own SendOnceHandler, so every request
-    sent has its own reservation.
+    what it cost is booked after; a failed call books its worst case. The
+    prompt counts at input_bound (the conversation's, Conversation.input_bound)
+    or, without one, at request_bound of the messages as sent, each reply at
+    the largest max_tokens. A dropped connection or a 5xx gets one retry
+    after RETRY_WAIT_S when time allows. A 4xx is never retried: 429 raises
+    RateLimited, 402 OutOfCredit, 401 or 403 KeyRefused. A call that runs out
+    of time raises ModelTimedOut. Through litellm, each try has its own
+    SendOnceHandler, so every request sent has its own reservation.
     """
     send_once = acompletion is None
     if acompletion is None:
@@ -613,7 +812,11 @@ async def metered_completion(
         acompletion = litellm.acompletion
     now = clock if clock is not None else asyncio.get_running_loop().time
     ends = now() + timeout_s
-    worst = worst_case_cached_call_cost(LOOP_MODEL, request_tokens(messages, tools), max_tokens)
+    if input_bound is None:
+        input_bound = request_bound(
+            messages, tools, reply_tokens=max(limits.research_max_tokens, limits.final_max_tokens)
+        )
+    worst = worst_case_cached_call_cost(LOOP_MODEL, input_bound, max_tokens)
     retried = False
     while True:
         left = ends - now()
@@ -802,6 +1005,29 @@ def _stop(state: LoopState, reason: str) -> LoopState:
     return state
 
 
+def roll_back_until_final_fits(
+    conv: Conversation,
+    schemas: list[dict[str, Any]],
+    meter: ShadowSpendMeter,
+    live_prompt_tokens: int,
+    n_finals: int,
+    limits: LoopLimits,
+    state: LoopState,
+) -> None:
+    """
+    The safety net: while the forecast's reserve on the conversation's input
+    bound does not fit in what the question has left, the last turn goes
+    (its reply, its answers and any nudge after it). Plain code with no
+    await, so a cancel cannot cut it in half.
+    """
+    while meter.question_room() < final_reserve_usd(conv.input_bound(schemas), live_prompt_tokens, n_finals, limits):
+        replies = [index for index, message in enumerate(conv.messages) if message.get("role") == "assistant"]
+        if not replies:
+            return
+        conv.roll_back_to(replies[-1])
+        state.rolled_back += 1
+
+
 async def run_research(
     conv: Conversation,
     toolbox: ToolBox,
@@ -820,77 +1046,115 @@ async def run_research(
     research: "tool_limit" at 50 calls, "time" once the research window
     closes (the deadline less final_window_s for each final turn), "money"
     when the next turn and the forecast would not both fit in what the
-    question has left, "cut" for a turn cut off with no complete call, and
-    "model_error" for a failed research call. Each limit is checked before a
-    turn, so the forecast can still be asked for. 429, 402, 401 and 403
-    raise (RunStop): they hold for the whole run.
+    question has left, "cut" for a turn cut off with no complete call,
+    "model_error" for a failed research call, and "bound" when a call's
+    reported input count passed the bound it reserved on (the tripwire: an
+    assumption of the bound failed, so the research stops and its reply
+    goes). Each limit is checked before a turn, so the forecast can still be
+    asked for. 429, 402, 401 and 403 raise (RunStop): they hold for the
+    whole run.
+
+    The money rule (plan P0): a turn runs only when its worst case on the
+    conversation's input bound B and the forecast's reserve on B
+    (final_reserve_usd, with live_prompt_tokens as L) both fit. Each tool
+    call is then admitted against the forecast's reserve (_research_calls).
+    Whatever ends the research, the last turns are rolled back while the
+    forecast would not fit (roll_back_until_final_fits).
     """
     state = state if state is not None else LoopState(started=clock(), deadline=deadline)
     state.deadline = deadline
     research_deadline = deadline - limits.final_window_s * n_finals
     schemas = toolbox.schemas()
     offered = set(schema_names(schemas))
-    search_worst = toolbox.worst_case_usd(SEARCH_TOOL) if SEARCH_TOOL in offered else ZERO
-    while True:
-        if state.tool_calls >= limits.tool_calls:
-            return _stop(state, "tool_limit")
-        now = clock()
-        if now >= research_deadline:
-            return _stop(state, "time")
-        context = conv.context_tokens(schemas)
-        need = (
-            worst_turn_usd(context, limits.research_max_tokens)
-            + limits.search_allowance_calls * search_worst
-            + final_reserve_usd(
-                context + limits.research_max_tokens + limits.calls_per_turn * limits.result_tokens_bound,
-                live_prompt_tokens,
-                n_finals,
-                limits,
+    try:
+        while True:
+            if state.tool_calls >= limits.tool_calls:
+                return _stop(state, "tool_limit")
+            now = clock()
+            if now >= research_deadline:
+                return _stop(state, "time")
+            bound = conv.input_bound(schemas)
+            need = worst_turn_usd(bound, limits.research_max_tokens) + final_reserve_usd(
+                bound, live_prompt_tokens, n_finals, limits
             )
-        )
-        if meter.question_room() < need:
-            return _stop(state, "money")
-        try:
-            response = await complete(
-                meter,
-                messages=conv.request_messages(),
-                tools=schemas,
+            if meter.question_room() < need:
+                return _stop(state, "money")
+            upto = len(conv.messages)
+            request = conv.request_messages()
+            try:
+                response = await complete(
+                    meter,
+                    messages=request,
+                    tools=schemas,
+                    max_tokens=limits.research_max_tokens,
+                    input_bound=bound,
+                    limits=limits,
+                    purpose=RESEARCH_PURPOSE,
+                    timeout_s=research_deadline - now,
+                )
+            except RunStop:
+                raise
+            except ModelTimedOut:
+                state.errors.append("ModelTimedOut")
+                return _stop(state, "time")
+            except SpendCapReached:
+                return _stop(state, "money")
+            except Exception as error:
+                state.errors.append(type(error).__name__)
+                return _stop(state, "model_error")
+            message = replay_message(response)
+            conv.messages.append(message)
+            basis, reading = conv.note_reply(
+                upto,
+                response,
+                schemas=schemas,
                 max_tokens=limits.research_max_tokens,
-                limits=limits,
-                purpose=RESEARCH_PURPOSE,
-                timeout_s=research_deadline - now,
+                request_bytes=g3_bytes(request),
+                bound=bound,
             )
-        except RunStop:
-            raise
-        except ModelTimedOut:
-            state.errors.append("ModelTimedOut")
-            return _stop(state, "time")
-        except SpendCapReached:
-            return _stop(state, "money")
-        except Exception as error:
-            state.errors.append(type(error).__name__)
-            return _stop(state, "model_error")
-        message = replay_message(response)
-        conv.messages.append(message)
-        state.turns += 1
-        text = message.get("content")
-        if isinstance(text, str) and text.strip():
-            state.notes.append(text.strip())
-        calls = tool_calls_of(message)
-        complete_calls = [call for call in calls if call.argument_error is None]
-        if finish_reason_of(response) == "length" and not complete_calls:
-            for call in calls:
-                _answer(conv, call.id, CUT_OFF)
-            return _stop(state, "cut")
-        if not calls:
-            if state.turns == 1 and not state.nudged:
-                conv.messages.append({"role": "user", "content": FIRST_TURN_NUDGE})
-                state.nudged = True
-                continue
-            return _stop(state, "done")
-        await _research_calls(conv, calls, toolbox, meter, limits, state, schemas, offered, clock=clock,
-                              research_deadline=research_deadline, live_prompt_tokens=live_prompt_tokens,
-                              n_finals=n_finals)
+            state.calls.append(call_record(RESEARCH_PURPOSE, bound, reading, response, limits.research_max_tokens))
+            if basis == "broken":
+                # The tripwire. A code only: the counts and the bound go to the sealed record.
+                logger.error("A loop call counted more input tokens than its bound (BoundBroken)")
+                conv.roll_back_to(upto)
+                state.errors.append("BoundBroken")
+                state.rolled_back += 1
+                return _stop(state, "bound")
+            state.turns += 1
+            text = message.get("content")
+            if isinstance(text, str) and text.strip():
+                state.notes.append(text.strip())
+            calls = tool_calls_of(message)
+            complete_calls = [call for call in calls if call.argument_error is None]
+            if finish_reason_of(response) == "length" and not complete_calls:
+                for call in calls:
+                    _answer(conv, call.id, CUT_OFF)
+                return _stop(state, "cut")
+            if not calls:
+                if state.turns == 1 and not state.nudged:
+                    conv.messages.append({"role": "user", "content": FIRST_TURN_NUDGE})
+                    state.nudged = True
+                    continue
+                return _stop(state, "done")
+            fitted = await _research_calls(
+                conv,
+                calls,
+                toolbox,
+                meter,
+                limits,
+                state,
+                schemas,
+                offered,
+                clock=clock,
+                research_deadline=research_deadline,
+                live_prompt_tokens=live_prompt_tokens,
+                n_finals=n_finals,
+                upto=upto,
+            )
+            if not fitted:
+                return _stop(state, "money")
+    finally:
+        roll_back_until_final_fits(conv, schemas, meter, live_prompt_tokens, n_finals, limits, state)
 
 
 async def _research_calls(
@@ -907,24 +1171,29 @@ async def _research_calls(
     research_deadline: float,
     live_prompt_tokens: int,
     n_finals: int,
-) -> None:
+    upto: int,
+) -> bool:
     """
-    One turn's tool calls. The first min(6, 50 - calls so far) are admitted
-    and count against the 50; the rest are not run. A paid call runs only
-    while the paid calls' worst cases fit in what the question has left after
-    the forecast's reserve. Every call id gets exactly one tool message, in
-    the order of the calls.
+    One turn's tool calls; False when the turn was rolled back. The first
+    min(6, 50 - calls so far) are admitted and count against the 50; the
+    rest are not run. When even the reply with the shortest answers (each
+    candidate answered KEPT_FOR_FORECAST) leaves no room for the forecast,
+    the reply goes (rolled back to upto) and nothing runs. Else each
+    candidate, free or paid, runs only while the paid calls' worst cases and
+    the forecast's reserve, on the input bound with each run call's result
+    at its most (result_bound), fit in what the question has left; one that
+    does not is answered KEPT_FOR_FORECAST. Every call id gets exactly one
+    tool message, in the order of the calls, and a result is clipped to
+    result_bytes (clip_to_result_bytes).
     """
     left_in_all = limits.tool_calls - state.tool_calls
     admitted_count = min(limits.calls_per_turn, left_in_all)
     over_text = TOO_MANY if limits.calls_per_turn < left_in_all else LIMIT_REACHED
     admitted = calls[:admitted_count]
     results: dict[str, ToolResult] = {call.id: ToolResult(over_text, ok=False, kind="not_run") for call in calls[admitted_count:]}
-    state.tool_calls += len(admitted)
-    growth = conv.context_tokens(schemas) + len(admitted) * limits.result_tokens_bound
-    allowance = meter.question_room() - final_reserve_usd(growth, live_prompt_tokens, n_finals, limits)
-    paid = ZERO
-    runnable: list[ToolCall] = []
+    # The input bound with every answer whose text is known now.
+    fixed = conv.input_bound(schemas) + sum(answer_bound(call.id, over_text) for call in calls[admitted_count:])
+    candidates: list[ToolCall] = []
     for call in admitted:
         if call.argument_error is not None:
             results[call.id] = ToolResult(
@@ -932,20 +1201,39 @@ async def _research_calls(
                 ok=False,
                 kind="bad_arguments",
             )
-            continue
-        if call.name not in offered:
+        elif call.name not in offered:
             results[call.id] = ToolResult(
                 f"error: there is no tool named {call.name[:64]!r}", ok=False, kind="unknown_tool"
             )
+        else:
+            candidates.append(call)
             continue
+        fixed += answer_bound(call.id, results[call.id].text)
+    floor = fixed + sum(answer_bound(call.id, KEPT_FOR_FORECAST) for call in candidates)
+    room = meter.question_room()
+    if room < final_reserve_usd(floor, live_prompt_tokens, n_finals, limits):
+        # The turn was paid, so its count and notes stay; its reply goes.
+        conv.roll_back_to(upto)
+        state.rolled_back += 1
+        return False
+    state.tool_calls += len(admitted)
+    paid = ZERO
+    extra = 0
+    runnable: list[ToolCall] = []
+    for call in candidates:
+        # (c) What a run result adds over the KEPT_FOR_FORECAST answer: 8,943 tokens (result_bytes less the 2
+        # quotes and the answer's 55 characters), whatever the id, as both messages hold it.
+        grow = result_bound(call.id, limits) - answer_bound(call.id, KEPT_FOR_FORECAST)
         worst = toolbox.worst_case_usd(call.name)
-        if worst > ZERO:
-            if paid + worst > allowance:
-                results[call.id] = ToolResult(KEPT_FOR_FORECAST, ok=False, kind="money")
-                continue
-            paid += worst
+        if paid + worst + final_reserve_usd(floor + extra + grow, live_prompt_tokens, n_finals, limits) > room:
+            results[call.id] = ToolResult(KEPT_FOR_FORECAST, ok=False, kind="money")
+            continue
+        paid += worst
+        extra += grow
         runnable.append(call)
-    results.update(await _run_calls(runnable, toolbox, research_deadline, clock))
+    ran = await _run_calls(runnable, toolbox, research_deadline, clock)
+    for call_id, result in ran.items():
+        results[call_id] = replace(result, text=clip_to_result_bytes(result.text, limits.result_bytes))
     for call in runnable:
         state.tool_counts[call.name] += 1
     admitted_ids = {call.id for call in admitted}
@@ -965,6 +1253,7 @@ async def _research_calls(
                     "cost_usd": str(result.cost_usd),
                 }
             )
+    return True
 
 
 # ------------------------------------------------------------------ the final turn
@@ -980,12 +1269,16 @@ async def final_turn(
     clock: Callable[[], float],
     deadline: float,
     complete: Complete = metered_completion,
+    calls: list[dict[str, Any]] | None = None,
 ) -> str:
     """
     The forecast: a snapshot of the research with the live prompt added, the
-    same tools offered (so the cached prefix holds), max_tokens 10,000. A
-    stray tool call gets FINAL_TOOL_REPLY for each call id and one more call;
-    tool calls a second time raise FinalTurnFailed. No text raises
+    same tools offered (so the cached prefix holds), max_tokens 10,000. Each
+    attempt reserves on its own input bound (the snapshot's anchors and
+    bytes, the live prompt included), and its call_record goes to `calls`
+    when given. A stray tool call gets FINAL_TOOL_REPLY for each call id and
+    one more call, whose bound may start from the stray reply's count; tool
+    calls a second time raise FinalTurnFailed. No text raises
     main.EmptyForecast. No time left raises ModelTimedOut before any call.
     """
     conv = research.snapshot()
@@ -996,26 +1289,49 @@ async def final_turn(
         if left <= 0:
             logger.warning("No time was left for a final turn")
             raise ModelTimedOut("No time was left for the final turn")
+        upto = len(conv.messages)
+        request = conv.request_messages()
+        bound = conv.input_bound(schemas)
         response = await complete(
             meter,
-            messages=conv.request_messages(),
+            messages=request,
             tools=schemas,
             max_tokens=limits.final_max_tokens,
+            input_bound=bound,
             limits=limits,
             purpose=FINAL_PURPOSE,
             timeout_s=left,
         )
         message = replay_message(response)
-        calls = tool_calls_of(message)
-        if not calls:
+        tool_calls = tool_calls_of(message)
+        if tool_calls and attempt == 1:
+            conv.messages.append(message)
+            basis, reading = conv.note_reply(
+                upto,
+                response,
+                schemas=schemas,
+                max_tokens=limits.final_max_tokens,
+                request_bytes=g3_bytes(request),
+                bound=bound,
+            )
+            if basis == "broken":
+                # A code only: the counts and the bound go to the sealed record.
+                logger.error("A loop call counted more input tokens than its bound (BoundBroken)")
+        else:
+            # For the record only: nothing is sent after this reply.
+            _, _, reading = measured_input(
+                response, model=LOOP_MODEL, max_tokens=limits.final_max_tokens, request_bytes=g3_bytes(request)
+            )
+        if calls is not None:
+            calls.append(call_record(FINAL_PURPOSE, bound, reading, response, limits.final_max_tokens))
+        if not tool_calls:
             text = message.get("content")
             if not isinstance(text, str) or not text.strip():
                 raise main.EmptyForecast("The final turn returned no text")
             return text
         if attempt == 2:
             raise FinalTurnFailed("The final turn called tools again after research was closed")
-        conv.messages.append(message)
-        for call in calls:
+        for call in tool_calls:
             _answer(conv, call.id, FINAL_TOOL_REPLY)
     raise AssertionError("unreachable: the second attempt returns or raises")
 
@@ -1059,6 +1375,8 @@ class _FinalContext:
     deadline: float
     complete: Complete
     final_calls: int = 0
+    # Where each final attempt's call_record goes (LoopState.calls), or None.
+    calls: list[dict[str, Any]] | None = None
 
 
 _final_context: ContextVar[_FinalContext | None] = ContextVar("shadow_final_context", default=None)
@@ -1185,6 +1503,7 @@ class ShadowForecaster(main.GlassEarthBot):
             clock=context.clock,
             deadline=context.deadline,
             complete=context.complete,
+            calls=context.calls,
         )
 
     async def forecast_card(
@@ -1197,15 +1516,23 @@ class ShadowForecaster(main.GlassEarthBot):
         clock: Callable[[], float],
         deadline: float,
         complete: Complete = metered_completion,
+        calls: list[dict[str, Any]] | None = None,
     ) -> ShadowAnswer:
         """
         The forecast through the live functions: the notepad registered as the
         library does, one try set (_make_prediction_with: 2 tries, each a final
         turn from the research snapshot), the live aggregation with its
         guardrails, and the payload for each question id the live path would post.
+        Each final attempt's call_record goes to `calls` when given.
         """
         context = _FinalContext(
-            research=research, toolbox=toolbox, limits=limits, clock=clock, deadline=deadline, complete=complete
+            research=research,
+            toolbox=toolbox,
+            limits=limits,
+            clock=clock,
+            deadline=deadline,
+            complete=complete,
+            calls=calls,
         )
         notepad = await self._initialize_notepad(question)
         async with self._note_pad_lock:
@@ -1279,7 +1606,7 @@ async def run_question(
         limits,
         clock=clock,
         deadline=deadline,
-        live_prompt_tokens=live_prompt_tokens_for(run.brief),
+        live_prompt_tokens=live_prompt_bound_for(question, run.brief),
         n_finals=finals_for(question),
         complete=complete,
         state=run.state,
@@ -1292,5 +1619,6 @@ async def run_question(
         clock=clock,
         deadline=deadline,
         complete=complete,
+        calls=run.state.calls,
     )
     return run

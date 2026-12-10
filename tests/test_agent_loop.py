@@ -25,6 +25,8 @@ from shadow_fakes import (  # isort: skip
     fetch,
     litellm_offline,
     live_answer,
+    live_prompt_in,
+    multiple_choice_question,
     openrouter_body,
     parse_with_dates,
     search,
@@ -34,15 +36,18 @@ from shadow_fakes import (  # isort: skip
 )
 
 import asyncio
+import base64
 import functools
 import ipaddress
 import json
 import logging
 import unittest
 from decimal import Decimal
+from pathlib import Path
 
 import httpx
 import litellm
+from forecasting_tools import ConditionalQuestion, MultipleChoiceQuestion
 
 import agent_loop
 import main
@@ -67,13 +72,15 @@ from agent_loop import (
     OutOfCredit,
     RateLimited,
     ShadowForecaster,
+    ToolResult,
     build_brief,
     build_system_prompt,
     final_reserve_usd,
     final_turn,
-    live_prompt_tokens_for,
+    live_prompt_bound_for,
     metered_completion,
-    request_tokens,
+    prefix_key,
+    request_bound,
     run_question,
     run_research,
     worst_turn_usd,
@@ -82,7 +89,11 @@ from python_tool import SandboxStatus
 from spend import (
     QuestionCapReached,
     estimate_tokens,
+    g3_bytes,
+    max_form_bytes,
+    message_bound,
     prompt_bound,
+    tools_bound,
     worst_case_cached_call_cost,
     worst_case_call_cost,
 )
@@ -119,6 +130,30 @@ def tool_messages(messages):
     return [m for m in messages if m.get("role") == "tool"]
 
 
+def unmarked(message):
+    """A message as the loop stores it: content sent as one cache-marked text block goes back to its text."""
+    content = message.get("content")
+    if isinstance(content, list) and len(content) == 1 and "cache_control" in content[0]:
+        return {**message, "content": content[0]["text"]}
+    return message
+
+
+def expected_bound(kwargs):
+    """
+    The input bound of a request on bytes, worked out from the request as sent: the system message and the tool
+    list at their bytes (spend.message_bound, spend.tools_bound), each message at its bytes with its cache mark
+    taken off, and 6,000 tokens for each assistant message (a reply with no count sent back counts at the larger
+    of its completion and research_max_tokens: 200 against 6,000 here, rule).
+    """
+    system, *rest = [unmarked(message) for message in kwargs["messages"]]
+    total = message_bound(system) + tools_bound(kwargs.get("tools") or [])
+    for message in rest:
+        total += message_bound(message)
+        if message.get("role") == "assistant":
+            total += 6000
+    return total
+
+
 class LoopCase(OfflineTestCase):
     def setUp(self):
         super().setUp()
@@ -143,11 +178,11 @@ class LoopCase(OfflineTestCase):
             with self.meter.shadow_question(main._question_tag(question)):
                 state = await run_research(
                     conv, toolbox, self.meter, limits, clock=clock, deadline=deadline,
-                    live_prompt_tokens=live_prompt_tokens_for(brief), n_finals=finals,
+                    live_prompt_tokens=live_prompt_bound_for(question, brief), n_finals=finals,
                     complete=self.complete_with(model),
                 )
                 room_at_stop = self.meter.question_room()
-                context_at_stop = conv.context_tokens(toolbox.schemas())
+                context_at_stop = conv.input_bound(toolbox.schemas())
                 text = None
                 if final:
                     text = await final_turn(conv, prompt, toolbox, self.meter, limits, clock=clock,
@@ -312,7 +347,8 @@ class RequestShape(LoopCase):
                 deadline = clock() + limits.wall_s
                 with meter.shadow_question(main._question_tag(question)):
                     state = await run_research(conv, box, meter, limits, clock=clock, deadline=deadline,
-                                               live_prompt_tokens=live_prompt_tokens_for(brief), n_finals=1)
+                                               live_prompt_tokens=live_prompt_bound_for(question, brief),
+                                               n_finals=1)
                     text = await final_turn(conv, LIVE_PROMPT, box, meter, limits, clock=clock, deadline=deadline)
                     parser = ShadowForecaster._metered_llms(meter, None, ())["parser"]
                     parsed = await parser.invoke(f"SYNTHETIC: read the probability.\n{text}")
@@ -439,6 +475,12 @@ class Limits(LoopCase):
 
 class Money(LoopCase):
     def test_worst_case_reserved_before_every_call(self):
+        """
+        Each loop call reserves worst_case_cached_call_cost on the request's input bound, worked out here from
+        the request itself: the system message, the tool list and each message at their bytes as the loop stores
+        them (cache marks taken off), and 6,000 tokens for each research reply sent back. ScriptedModel reports
+        no cache fields, so no count is taken and every bound stays on bytes.
+        """
         events = []
         reserve = self.meter.reserve_call
 
@@ -461,11 +503,8 @@ class Money(LoopCase):
             kwargs = events[index][1]
             self.assertEqual(name, LOOP_MODEL)
             self.assertIn(purpose, ("shadow_research", "shadow_final"))
-            self.assertEqual(
-                amount,
-                worst_case_cached_call_cost(LOOP_MODEL, request_tokens(kwargs["messages"], kwargs["tools"]),
-                                            kwargs["max_tokens"]),
-            )
+            self.assertEqual(amount,
+                             worst_case_cached_call_cost(LOOP_MODEL, expected_bound(kwargs), kwargs["max_tokens"]))
         for line in self.spend_lines():
             self.assertGreaterEqual(Decimal(line["worst_case_usd"]), Decimal(line["cost_usd"]))
             self.assertEqual(line["run_mode"], "shadow")
@@ -475,15 +514,25 @@ class Money(LoopCase):
         brief_question = binary_question()
         conv, state, text, room, context, _ = self.research_then_final(model, question=brief_question)
         self.assertEqual(state.stop_reason, "money")
-        reserve = final_reserve_usd(context, live_prompt_tokens_for(build_brief(brief_question, now=NOW)), 1,
-                                    LoopLimits())
+        reserve = final_reserve_usd(
+            context, live_prompt_bound_for(brief_question, build_brief(brief_question, now=NOW)), 1, LoopLimits())
         self.assertGreaterEqual(room, reserve)
         self.assertEqual(text, live_answer(LIVE_PROMPT))
         booked = sum(Decimal(line["cap_basis_usd"]) for line in self.spend_lines())
         self.assertLessEqual(booked, Decimal("1.50"))
         self.assertEqual(self.spend_lines("call_refused"), [])
 
-    def test_six_real_page_results_leave_the_forecast_affordable(self):
+    def test_page_results_run_only_while_the_forecast_fits(self):
+        """
+        Six real page fetches in one turn, with the question cap set just over what the first turn needs: the
+        turn's worst case on B0 and the forecast's reserve. The model reports what a call costs when its whole
+        input bound is a cache write and it writes 2,000 tokens, so the turn leaves the forecast's reserve on B0
+        and US$0.09 (c: 0.01 over the need, plus 4,000 output tokens not written at US$0.00002). The reply and
+        six short answers add 7,964 tokens to the bound (c: the reply's 1,172, 6,000 for its reasoning and 132
+        an answer), US$0.040 at US$0.000005 a token, and each page run adds 8,943 more (c, about US$0.045): one
+        page fits (c: US$0.085 of the 0.09), a second does not (US$0.129). The other five are kept for the
+        forecast, the next turn does not fit, and the forecast does.
+        """
         # Each page is 8,400 characters of full-width "user:" lines, which as_data marks line by line.
         body = (chr(0xFF55) + chr(0xFF53) + chr(0xFF45) + chr(0xFF52) + ":\n") * 1400
 
@@ -495,11 +544,10 @@ class Money(LoopCase):
             return [ipaddress.ip_address("93.184.216.34")]
 
         class CostedModel(ScriptedModel):
-            """Reports what a call costs when its whole prompt is a cache write and it writes 2,000 tokens."""
+            """Reports what a call costs when its whole input bound is a cache write and it writes 2,000 tokens."""
 
             def response(self, reply, kwargs):
-                reply.cost = str(worst_case_cached_call_cost(
-                    LOOP_MODEL, request_tokens(kwargs["messages"], kwargs["tools"]), 2000))
+                reply.cost = str(worst_case_cached_call_cost(LOOP_MODEL, expected_bound(kwargs), 2000))
                 return super().response(reply, kwargs)
 
         urls = [f"https://www.example.org/page/{n}" for n in range(1, 7)]
@@ -508,6 +556,7 @@ class Money(LoopCase):
         question = binary_question()
         brief = build_brief(question, now=NOW)
         limits = LoopLimits()
+        live = live_prompt_bound_for(question, brief)
 
         async def go():
             clock = asyncio.get_running_loop().time
@@ -520,24 +569,27 @@ class Money(LoopCase):
                     secrets=(), boundary=BOUNDARY,
                 )
                 conv = Conversation(system="SYNTHETIC system prompt", messages=[{"role": "user", "content": brief}])
-                context = conv.context_tokens(box.schemas())
-                live = live_prompt_tokens_for(brief)
-                # (c) The money rule for the first turn: its worst case, the search allowance and the forecast.
-                need = (worst_turn_usd(context, limits.research_max_tokens)
-                        + limits.search_allowance_calls * box.worst_case_usd(web_tools.SEARCH_TOOL)
-                        + final_reserve_usd(context + limits.research_max_tokens
-                                            + limits.calls_per_turn * limits.result_tokens_bound, live, 1, limits))
+                first = conv.input_bound(box.schemas())
+                # (c) The money rule for the first turn: its worst case and the forecast's reserve, on B0.
+                need = worst_turn_usd(first, limits.research_max_tokens) + final_reserve_usd(first, live, 1, limits)
                 self.meter.question_cap = need + Decimal("0.01")
                 with self.meter.shadow_question(main._question_tag(question)):
                     state = await run_research(conv, box, self.meter, limits, clock=clock, deadline=deadline,
                                                live_prompt_tokens=live, n_finals=1,
                                                complete=self.complete_with(model))
+                    room = self.meter.question_room()
+                    after = conv.input_bound(box.schemas())
                     text = await final_turn(conv, LIVE_PROMPT, box, self.meter, limits, clock=clock,
                                             deadline=deadline, complete=self.complete_with(model))
-                return state, text
+                return conv, state, text, room, after
 
-        state, text = run_virtual(go(), VirtualTimeLoop(start=START))
+        conv, state, text, room, after = run_virtual(go(), VirtualTimeLoop(start=START))
         self.assertEqual((state.turns, state.tool_calls, state.stop_reason), (1, 6, "money"))
+        results = [m["content"] for m in tool_messages(conv.messages)]
+        self.assertEqual(results.count(KEPT_FOR_FORECAST), 5)
+        self.assertEqual([entry["kind"] for entry in state.tool_log], ["ok"] + ["money"] * 5)
+        self.assertGreaterEqual(room, final_reserve_usd(after, live, 1, limits))
+        self.assertEqual(state.rolled_back, 0)
         self.assertEqual(text, live_answer(LIVE_PROMPT))
         self.assertEqual(self.spend_lines("call_refused"), [])
 
@@ -551,7 +603,14 @@ class Money(LoopCase):
         self.assertEqual(four.stop_reason, "money")
         self.assertLess(four.turns, one.turns)
 
-    def test_paid_tools_run_only_within_the_turn_allowance(self):
+    def test_paid_tools_run_only_while_the_forecast_fits(self):
+        """
+        Four searches at a SYNTHETIC US$0.45 each in the first turn, which costs US$0.010 and leaves US$1.49
+        (c). With the reply and four short answers on the input bound, the forecast's reserve is about US$0.28
+        (c), and each search adds its price and 8,943 tokens of result (c, about US$0.045): the first needs
+        about US$0.78 and the second about US$1.27, which fit; the third would need about US$1.77. So 2 run and
+        2 are kept for the forecast.
+        """
         toolbox = FakeToolBox(self.meter, prices={"search_web": Decimal("0.45")})
         model = ScriptedModel([Reply(calls=[search("a"), search("b"), search("c"), search("d")]),
                                Reply(text="SYNTHETIC notes.")])
@@ -580,6 +639,96 @@ class Money(LoopCase):
         state = run_virtual(go(), VirtualTimeLoop(start=START))
         self.assertEqual(state.stop_reason, "money")
         self.assertEqual(model.requests, [])
+
+    def test_a_count_above_the_bound_stops_the_research(self):
+        """
+        The tripwire: the first research call reports, with a matching list cost, 1,000 input tokens more than
+        the bound it reserved on. An assumption of the bound failed, so the reply goes, the research stops
+        ("bound") with BoundBroken and no number in the public log, and the forecast is still made.
+        """
+        question = binary_question()
+        toolbox = FakeToolBox(self.meter)
+        brief = build_brief(question, now=NOW)
+        first = Conversation(system="SYNTHETIC system prompt",
+                             messages=[{"role": "user", "content": brief}]).input_bound(toolbox.schemas())
+        model = ScriptedModel([Reply(calls=[search()], usage=(first + 1000, 0, 0, 300))])
+        with self.assertLogs("agent_loop", level="ERROR") as logs:
+            conv, state, text, room, context, _ = self.research_then_final(model, toolbox, question=question)
+        self.assertEqual(logs.output, ["ERROR:agent_loop:A loop call counted more input tokens than its bound "
+                                       "(BoundBroken)"])
+        self.assertFalse(any(character.isdigit() for line in logs.output for character in line))
+        self.assertEqual((state.stop_reason, state.errors, state.rolled_back, state.turns, state.tool_calls),
+                         ("bound", ["BoundBroken"], 1, 0, 0))
+        self.assertEqual(conv.messages, [{"role": "user", "content": brief}])
+        self.assertEqual(toolbox.runs, [])
+        self.assertEqual([(c["purpose"], c["bound"], c["prompt_tokens"]) for c in state.calls],
+                         [("shadow_research", first, first + 1000)])
+        # The count is still a count: the forecast's bound starts from it.
+        self.assertEqual(context, first + 1000)
+        self.assertGreaterEqual(room, final_reserve_usd(context, live_prompt_bound_for(question, brief), 1,
+                                                        LoopLimits()))
+        self.assertEqual(text, live_answer(LIVE_PROMPT))
+
+    def test_after_any_research_the_forecast_fits(self):
+        """
+        However the research goes, what the question has left when it stops holds the forecast's reserve on the
+        conversation's input bound, for 1 final and for a conditional's 4: deep turns of 6 page parts, typical
+        turns of a search and a page, long notes, replies near max_tokens with price-checked counts, and Chinese
+        pages that the loop clips to result_bytes. Each turn costs a SYNTHETIC US$0.12, so the money ends each.
+        """
+        chinese = "".join(chr(0x4E00 + (n * 37) % 2000) for n in range(6000))  # (c) 18,000 bytes as UTF-8
+
+        def counted(calls, completion):
+            """A reply whose prompt count CountingModel sets, reported with its list cost."""
+            return Reply(text="SYNTHETIC notes.", calls=calls, usage=(0, None, None, completion))
+
+        class CountingModel(ScriptedModel):
+            """Sets each reply's prompt count to a quarter of the request's characters (as the default does)."""
+
+            def response(self, reply, kwargs):
+                if reply.usage is not None:
+                    prompt = max(10, len(json.dumps(kwargs["messages"], default=str)) // 4)
+                    reply.usage = (prompt, *reply.usage[1:])
+                return super().response(reply, kwargs)
+
+        class PageBox(FakeToolBox):
+            """FakeToolBox whose fetch_page returns a long Chinese page, as no WebToolBox would (it cuts its own)."""
+
+            async def run(self, call, *, deadline):
+                result = await super().run(call, deadline=deadline)
+                if call.name == "fetch_page":
+                    result = ToolResult(text=chinese, ok=True, kind="fetch_page")
+                return result
+
+        scenarios = {
+            "deep": (lambda n: Reply(calls=[fetch(f"https://example.org/{n}/{i}") for i in range(6)], cost="0.12"),
+                     FakeToolBox),
+            "typical": (lambda n: Reply(calls=[search(f"q{n}"), fetch(f"https://example.org/{n}")], cost="0.12"),
+                        FakeToolBox),
+            "long notes": (lambda n: Reply(text="SYNTHETIC notes, with a long account. " * 400,
+                                           calls=[fetch(f"https://example.org/{n}")], cost="0.12"), FakeToolBox),
+            "replies near max_tokens": (lambda n: counted(calls=[fetch(f"https://example.org/{n}")], completion=5900),
+                                        FakeToolBox),
+            "Chinese pages": (lambda n: Reply(calls=[fetch(f"https://example.org/{n}/{i}") for i in range(3)],
+                                              cost="0.12"), PageBox),
+        }
+        question = binary_question()
+        live = live_prompt_bound_for(question, build_brief(question, now=NOW))
+        for name, (then, box) in scenarios.items():
+            for finals in (1, 4):
+                with self.subTest(scenario=name, finals=finals):
+                    self.meter = shadow_meter(log_path=f"out/{name}-{finals}.jsonl")
+                    model = CountingModel(then=then)
+                    toolbox = box(self.meter)
+                    conv, state, text, room, context, _ = self.research_then_final(
+                        model, toolbox, question=question, finals=finals)
+                    self.assertEqual(state.stop_reason, "money")
+                    self.assertGreaterEqual(room, final_reserve_usd(context, live, finals, LoopLimits()))
+                    self.assertEqual(text, live_answer(LIVE_PROMPT))
+                    self.assertEqual(self.spend_lines("call_refused"), [])
+                    for message in tool_messages(conv.messages):
+                        self.assertLessEqual(max_form_bytes(json.dumps(message["content"], ensure_ascii=False)),
+                                             LoopLimits().result_bytes)
 
     def test_send_once_llm_reserves_the_byte_bound_at_the_write_price(self):
         """
@@ -647,6 +796,416 @@ class Money(LoopCase):
                 checks, reserved, _ = call(lambda meter: main.GlassEarthBot._metered_llms(meter), prompt, 0,
                                            f"out/live-{len(prompt)}.jsonl")
                 self.assertEqual((checks, reserved), ([live], [live]))
+
+
+class Bounds(LoopCase):
+    """The input bound: price-checked counts as anchors, the prefix key, the byte cut, rollback and the records."""
+
+    def recording(self):
+        """Each reservation the meter makes from now on, as (amount, purpose)."""
+        reserved = []
+        reserve = self.meter.reserve_call
+
+        def recording_reserve(amount, model, purpose):
+            reserved.append((amount, purpose))
+            return reserve(amount, model, purpose)
+
+        self.meter.reserve_call = recording_reserve
+        return reserved
+
+    def first_bound(self, question=None, toolbox=None):
+        """B0: the first research call's input bound in research_then_final, on bytes."""
+        question = question or binary_question()
+        toolbox = toolbox or FakeToolBox(self.meter)
+        conv = Conversation(system="SYNTHETIC system prompt",
+                            messages=[{"role": "user", "content": build_brief(question, now=NOW)}])
+        return conv.input_bound(toolbox.schemas())
+
+    def test_the_result_bound_the_answer_bound_and_the_clip(self):
+        """
+        (c) For a 45-character id, a tool message whose text takes result_bytes adds at most 9,114 tokens
+        (result_bound) and the KEPT_FOR_FORECAST answer 171 (answer_bound): a run call can grow the bound by
+        8,943 over its answer. clip_to_result_bytes leaves a text that fits as it is, and cuts one that does not
+        to its longest start that fits with the note after it.
+        """
+        call_id = "toolu_" + "S" * 39
+        limits = LoopLimits()
+        self.assertEqual(len(call_id), 45)
+        bounds = (agent_loop.result_bound(call_id, limits), agent_loop.answer_bound(call_id, KEPT_FOR_FORECAST))
+        self.assertEqual(bounds, (9114, 171))
+        short = "SYNTHETIC page text. " * 100
+        self.assertEqual(agent_loop.clip_to_result_bytes(short, limits.result_bytes), short)
+        for text in ("SYNTHETIC page text. " * 1000, "合成" * 3000, "ﷺ" * 1000, '"\\\x07' * 4000):
+            with self.subTest(text=text[:3]):
+                clipped = agent_loop.clip_to_result_bytes(text, limits.result_bytes)
+                kept = clipped.removesuffix(agent_loop.CLIPPED)
+                self.assertNotEqual(kept, clipped)
+                self.assertTrue(text.startswith(kept))
+                self.assertLessEqual(max_form_bytes(json.dumps(clipped, ensure_ascii=False)), limits.result_bytes)
+                longer = text[: len(kept) + 1] + agent_loop.CLIPPED
+                self.assertGreater(max_form_bytes(json.dumps(longer, ensure_ascii=False)), limits.result_bytes)
+                message = {"role": "tool", "tool_call_id": call_id, "content": clipped}
+                self.assertLessEqual(message_bound(message), agent_loop.result_bound(call_id, limits))
+
+    def test_a_price_checked_count_anchors_the_next_bound(self):
+        """
+        The first research call reports its input count with the cache fields, all but 100 tokens of it
+        written, and 350 output tokens, at their list cost: reading "i" (the count holds the writes). The second
+        call reserves on that count, the reply's bytes and its 350 tokens, and the two answers' bytes (c).
+        """
+        first = self.first_bound()
+        counted = first - 600
+        reserved = self.recording()
+        model = ScriptedModel([Reply(calls=[search(), fetch()], usage=(counted, 0, counted - 100, 350)),
+                               Reply(text="SYNTHETIC notes.")])
+        conv, state, *_ = self.research_then_final(model)
+        key = prefix_key("SYNTHETIC system prompt", FakeToolBox(self.meter).schemas())
+        self.assertEqual(conv.anchors, {1: (counted, key)})
+        # The second reply reported no cache fields: it counts at the larger of its 200 tokens and max_tokens.
+        self.assertEqual(conv.reply_tokens, {1: 350, 4: 6000})
+        second = counted + message_bound(conv.messages[1]) + 350 + sum(map(message_bound, conv.messages[2:4]))
+        research = [amount for amount, purpose in reserved if purpose == "shadow_research"]
+        self.assertEqual(research, [worst_case_cached_call_cost(LOOP_MODEL, first, 6000),
+                                    worst_case_cached_call_cost(LOOP_MODEL, second, 6000)])
+        self.assertEqual([(call["bound"], call["reading"]) for call in state.calls], [(first, "i"), (second, "none")])
+
+    def test_a_lower_count_does_not_replace_the_anchor(self):
+        """
+        Anchors only rise (G2): the second call reports, price-checked too, a count under the first's, so the
+        first stays the anchor, and the third call reserves from it with each reply's 300 tokens (c).
+        """
+        first = self.first_bound()
+        counted = first - 600
+        reserved = self.recording()
+        model = ScriptedModel([Reply(calls=[search()], usage=(counted, 0, counted - 100, 300)),
+                               Reply(calls=[fetch()], usage=(counted - 50, counted - 200, 10, 300)),
+                               Reply(text="SYNTHETIC notes.")])
+        conv, state, *_ = self.research_then_final(model)
+        key = prefix_key("SYNTHETIC system prompt", FakeToolBox(self.meter).schemas())
+        self.assertEqual(conv.anchors, {1: (counted, key)})
+        self.assertEqual([call["reading"] for call in state.calls], ["i", "i", "none"])
+        third = counted + sum(map(message_bound, conv.messages[1:5])) + 300 + 300
+        research = [amount for amount, purpose in reserved if purpose == "shadow_research"]
+        self.assertEqual(research[2], worst_case_cached_call_cost(LOOP_MODEL, third, 6000))
+
+    def test_an_anchor_counts_only_under_the_same_system_and_tools(self):
+        schemas = FakeToolBox(self.meter).schemas()
+        conv = Conversation(system="SYNTHETIC system prompt", messages=[{"role": "user", "content": "SYNTHETIC brief"}])
+        request = conv.request_messages()
+        response = ScriptedModel().response(Reply(text="SYNTHETIC notes.", usage=(500, 0, 400, 100)),
+                                            {"model": LOOP_MODEL, "messages": request})
+        conv.messages.append(agent_loop.replay_message(response))
+        basis = conv.note_reply(1, response, schemas=schemas, max_tokens=6000, request_bytes=g3_bytes(request),
+                                bound=10_000)
+        self.assertEqual(basis, ("anchored", "i"))
+        self.assertEqual(conv.anchors, {1: (500, prefix_key(conv.system, schemas))})
+        reply = message_bound(conv.messages[1]) + 100
+        self.assertEqual(conv.input_bound(schemas), 500 + reply)
+
+        def from_bytes(system, tools):
+            return (message_bound({"role": "system", "content": system}) + tools_bound(tools)
+                    + message_bound(conv.messages[0]) + reply)
+
+        # Other tools, or another system prompt: the bound starts from the bytes.
+        self.assertEqual(conv.input_bound(schemas[:1]), from_bytes(conv.system, schemas[:1]))
+        self.assertEqual(conv.input_bound([]), from_bytes(conv.system, []))
+        moved = Conversation(system="SYNTHETIC other system prompt", messages=conv.messages, anchors=conv.anchors,
+                             reply_tokens=conv.reply_tokens)
+        self.assertEqual(moved.input_bound(schemas), from_bytes(moved.system, schemas))
+
+    def test_a_free_call_is_kept_for_the_forecast_when_room_is_short(self):
+        """
+        Admission counts each call, free or paid: a page costs nothing, but its result could add 8,943 tokens
+        (c, about US$0.045) to the forecast's input. The first turn leaves the forecast's reserve on B0 and
+        US$0.054: the reply with the fetch's short answer fits in it (c: about US$0.032), with the page's result
+        it would not (about US$0.077). So the fetch is kept for the forecast, and the forecast is made.
+        """
+        question = binary_question()
+        toolbox = FakeToolBox(self.meter)
+        first = self.first_bound(question, toolbox)
+        live = live_prompt_bound_for(question, build_brief(question, now=NOW))
+        limits = LoopLimits()
+        cap = worst_turn_usd(first, 6000) + final_reserve_usd(first, live, 1, limits) + Decimal("0.01")
+        room = final_reserve_usd(first, live, 1, limits) + Decimal("0.054")
+        self.meter.question_cap = cap
+        model = ScriptedModel([Reply(calls=[fetch()], cost=str(cap - room))])
+        conv, state, text, *_ = self.research_then_final(model, toolbox, question=question)
+        self.assertEqual(toolbox.runs, [])
+        self.assertEqual([m["content"] for m in tool_messages(conv.messages)], [KEPT_FOR_FORECAST])
+        self.assertEqual([(entry["name"], entry["kind"]) for entry in state.tool_log], [("fetch_page", "money")])
+        self.assertEqual((state.turns, state.tool_calls, state.stop_reason, state.rolled_back), (1, 1, "money", 0))
+        # The window it fell in.
+        floor = conv.input_bound(toolbox.schemas())
+        call_id = conv.messages[2]["tool_call_id"]
+        grow = agent_loop.result_bound(call_id, limits) - agent_loop.answer_bound(call_id, KEPT_FOR_FORECAST)
+        self.assertEqual(grow, 8943)
+        self.assertLessEqual(final_reserve_usd(floor, live, 1, limits), room)
+        self.assertGreater(final_reserve_usd(floor + grow, live, 1, limits), room)
+        self.assertEqual(text, live_answer(LIVE_PROMPT))
+
+    def test_a_reply_that_leaves_no_room_for_the_forecast_is_rolled_back(self):
+        """
+        The first turn costs its whole worst case, so it leaves the forecast's reserve on B0 and US$0.01: under
+        the reserve with the reply and its shortest answers (c: about US$0.034 more). The reply goes (the turn
+        and its notes stay counted: it was paid), the research stops "money", and the forecast is made.
+        """
+        question = binary_question()
+        brief = build_brief(question, now=NOW)
+        toolbox = FakeToolBox(self.meter)
+        first = self.first_bound(question, toolbox)
+        live = live_prompt_bound_for(question, brief)
+        limits = LoopLimits()
+        turn = worst_turn_usd(first, 6000)
+        self.meter.question_cap = turn + final_reserve_usd(first, live, 1, limits) + Decimal("0.01")
+        model = ScriptedModel([Reply(text="SYNTHETIC notes before the calls.", calls=[search(), fetch()],
+                                     cost=str(turn))])
+        conv, state, text, room, context, _ = self.research_then_final(model, toolbox, question=question)
+        self.assertEqual((state.stop_reason, state.rolled_back, state.turns, state.tool_calls), ("money", 1, 1, 0))
+        self.assertEqual(state.notes, ["SYNTHETIC notes before the calls."])
+        self.assertEqual(conv.messages, [{"role": "user", "content": brief}])
+        self.assertEqual((toolbox.runs, state.tool_log), ([], []))
+        self.assertEqual(context, first)
+        self.assertGreaterEqual(room, final_reserve_usd(first, live, 1, limits))
+        self.assertEqual(text, live_answer(LIVE_PROMPT))
+
+    def test_whatever_ends_the_research_a_last_turn_that_leaves_no_room_goes(self):
+        """
+        The safety net (roll_back_until_final_fits): the second research turn ends the research ("done") with
+        long notes, from a cap set so that turn just fits, and costs its whole worst case. That leaves the
+        forecast's reserve on B1, the bound before the turn, and US$0.005 (c): under the reserve with the notes
+        on the bound (c: their 22,500 bytes and 6,000 tokens of reasoning, about US$0.14 more). So the turn
+        goes: its reply is dropped (its notes stay counted: it was paid), and the forecast fits and is made.
+        """
+        notes = "SYNTHETIC long notes on the harvest figures. " * 500
+
+        def script(cost=None):
+            return ScriptedModel([Reply(calls=[search()]), Reply(text=notes, cost=cost)])
+
+        # A first run with room to spare gives B1: the second research call's bound.
+        _, dry, *_ = self.research_then_final(script(), final=False)
+        b1 = dry.calls[1]["bound"]
+        question = binary_question()
+        live = live_prompt_bound_for(question, build_brief(question, now=NOW))
+        limits = LoopLimits()
+        turn = worst_turn_usd(b1, limits.research_max_tokens)
+        self.meter = shadow_meter(log_path="out/safety-net.jsonl")
+        # (c) The first call's US$0.010, the search's US$0.02, the second turn's need on B1, and US$0.005.
+        self.meter.question_cap = (Decimal("0.010") + Decimal("0.02") + turn + final_reserve_usd(b1, live, 1, limits)
+                                   + Decimal("0.005"))
+        conv, state, text, room, context, _ = self.research_then_final(script(str(turn)), question=question)
+        self.assertEqual((state.stop_reason, state.rolled_back, state.turns, state.tool_calls), ("done", 1, 2, 1))
+        self.assertEqual(state.notes, [notes.strip()])
+        self.assertEqual([message["role"] for message in conv.messages], ["user", "assistant", "tool"])
+        self.assertEqual(context, b1)
+        self.assertGreaterEqual(room, final_reserve_usd(b1, live, 1, limits))
+        self.assertLess(room, final_reserve_usd(b1, live, 1, limits) + Decimal("0.01"))
+        self.assertEqual(text, live_answer(LIVE_PROMPT))
+        self.assertEqual(self.spend_lines("call_refused"), [])
+
+    def test_the_snapshot_keeps_the_anchor(self):
+        """
+        final_turn reserves from the research's anchor: the last research call's count, that reply's bytes and
+        300 tokens, and the live prompt's bytes. A stray tool call in the final is counted too, so the second
+        attempt reserves from the stray reply's count, its bytes and 400 tokens, and the answer's bytes (c).
+        """
+        first = self.first_bound()
+        counts = (first - 600, first - 250, first + 150)
+        reserved = self.recording()
+        model = ScriptedModel(
+            [Reply(calls=[search()], usage=(counts[0], 0, counts[0] - 100, 300)),
+             Reply(text="SYNTHETIC notes.", usage=(counts[1], counts[0] - 100, 400, 300))],
+            final=lambda prompt, n: (Reply(calls=[search()], usage=(counts[2], counts[1] - 100, 300, 400)) if n == 1
+                                     else Reply(text=live_answer(prompt))),
+        )
+        conv, state, text, *_ = self.research_then_final(model)
+        key = prefix_key("SYNTHETIC system prompt", FakeToolBox(self.meter).schemas())
+        self.assertEqual(conv.anchors, {1: (counts[0], key), 3: (counts[1], key)})
+        self.assertEqual(len(conv.messages), 4)
+        attempt_1 = counts[1] + message_bound(conv.messages[3]) + 300 + message_bound(
+            {"role": "user", "content": LIVE_PROMPT})
+        sent = [unmarked(message) for message in model.final_requests[1]["messages"]]
+        self.assertEqual([message["role"] for message in sent[-3:]], ["user", "assistant", "tool"])
+        attempt_2 = counts[2] + message_bound(sent[-2]) + 400 + message_bound(sent[-1])
+        finals = [amount for amount, purpose in reserved if purpose == "shadow_final"]
+        self.assertEqual(finals, [worst_case_cached_call_cost(LOOP_MODEL, attempt_1, 10000),
+                                  worst_case_cached_call_cost(LOOP_MODEL, attempt_2, 10000)])
+        self.assertEqual(text, live_answer(LIVE_PROMPT))
+
+    def test_live_prompt_bound_covers_every_type(self):
+        """
+        L (live_prompt_bound_for) is at least what the first final's live prompt takes as a message, for every
+        question type, short and with long text fields, for multiple choice with 12 and 30 long options and
+        with CJK, U+FDFA, zero-width and control-character options, and for a conditional whose child is
+        multiple choice. The fake forecaster names each option exactly, so every forecast is made.
+        """
+        def field_of(sentence):
+            """A SYNTHETIC text field of 7,400 characters."""
+            return (sentence * (7400 // len(sentence) + 1))[:7400]
+
+        long_fields = {
+            "question_text": field_of("Will the SYNTHETIC agency's winter report show a larger harvest? "),
+            "background_info": field_of("SYNTHETIC background sentence about the agency and its reports. "),
+            "resolution_criteria": field_of("SYNTHETIC criteria sentence that says how the question resolves. "),
+            "fine_print": field_of("SYNTHETIC fine print sentence with one more condition. "),
+        }
+
+        def lengthened(make):
+            def build():
+                question = make()
+                if isinstance(question, ConditionalQuestion):
+                    parts = {name: getattr(question, name).model_copy(update=long_fields)
+                             for name in ("parent", "child", "question_yes", "question_no")}
+                    return question.model_copy(update={**parts, **long_fields})
+                return question.model_copy(update=long_fields)
+
+            return build
+
+        def choice(options):
+            return lambda: multiple_choice_question().model_copy(update={"options": options})
+
+        def conditional_with_a_choice_child():
+            base = conditional_question()
+            options = [f"SYNTHETIC outcome {i} " + "word " * 20 for i in range(8)]
+
+            def as_choice(binary, **extra):
+                return MultipleChoiceQuestion(
+                    question_text=binary.question_text, options=options, id_of_post=binary.id_of_post,
+                    id_of_question=binary.id_of_question, page_url=binary.page_url,
+                    background_info=binary.background_info, resolution_criteria=binary.resolution_criteria,
+                    fine_print=binary.fine_print, **extra)
+
+            return base.model_copy(update={"child": as_choice(base.child),
+                                           "question_yes": as_choice(base.question_yes, conditional_type="yes"),
+                                           "question_no": as_choice(base.question_no, conditional_type="no")})
+
+        cases = {**ALL_TYPES, **{f"{name}, long": lengthened(make) for name, make in ALL_TYPES.items()}}
+        cases.update({
+            "12 long options": choice([f"SYNTHETIC option {i} " + "word " * 30 for i in range(12)]),
+            "30 long options": choice([f"SYNTHETIC option {i} " + "word " * 30 for i in range(30)]),
+            "CJK options": choice([f"SYNTHETIC {i} " + "中文" * 40 for i in range(12)]),
+            "U+FDFA options": choice([f"SYNTHETIC {i} " + "ﷺ" * 20 for i in range(12)]),
+            "zero-width options": choice([f"SYNTHETIC {i} " + "​" * 60 for i in range(12)]),
+            "control-character options": choice([f"SYNTHETIC {i} " + "\x07 " * 30 for i in range(12)]),
+            "conditional, multiple choice child": conditional_with_a_choice_child,
+        })
+        for index, (name, make) in enumerate(cases.items()):
+            with self.subTest(case=name):
+                self.meter = shadow_meter(log_path=f"out/live-{index}.jsonl")
+                question = make()
+                parts = [question]
+                if isinstance(question, ConditionalQuestion):
+                    parts += [question.parent, question.child, question.question_yes, question.question_no]
+                options = next((list(p.options) for p in parts if isinstance(p, MultipleChoiceQuestion)), None)
+
+                def answer(prompt, n, options=options):
+                    if options is None or "The options are: [" not in prompt:
+                        return Reply(text=live_answer(prompt))
+                    shares = [100 - 3 * (len(options) - 1)] + [3] * (len(options) - 1)
+                    return Reply(text="SYNTHETIC reasons.\n" + "\n".join(
+                        f"{option}: {share}%" for option, share in zip(options, shares)))
+
+                model = ScriptedModel([Reply(calls=[search(), fetch()]), Reply(text="SYNTHETIC notes.")], final=answer)
+                run = self.forecast(question, model)
+                self.assertIsNotNone(run.answer)
+                prompt = live_prompt_in(model.final_requests[0]["messages"])
+                self.assertLessEqual(message_bound({"role": "user", "content": prompt}),
+                                     live_prompt_bound_for(question, run.brief))
+
+    def test_every_reservation_is_at_least_the_stand_in_count(self):
+        """
+        Each loop call's reserved input bound is at least what litellm's bundled stand-in tokenizer counts for
+        its request, through research and the final, with pages of CJK, emoji, base64 and U+FDFA text. The
+        fake model reports that count, all of it as cache writes, at its list cost, so later bounds start from
+        earlier counts. It counts
+        a request as design 2's harness does (e): 346 tokens of tool-use prompt, the tool list, each message's
+        text and 7 tokens of framing, and each reply sent back at its 1,000 output tokens, 10 more and 20 a
+        tool call. The stand-in is the tokenizer of earlier Claude models; the loop model's own is not public.
+        """
+        from tokenizers import Tokenizer
+
+        path = Path(litellm.__file__).parent / "litellm_core_utils" / "tokenizers" / "anthropic_tokenizer.json"
+        self.assertTrue(path.is_file(), f"litellm's bundled tokenizer is missing: {path}")
+        tokenizer = Tokenizer.from_str(path.read_text(encoding="utf-8"))
+        pages = {
+            "https://example.org/cjk": "".join(chr(0x4E00 + (i * 97) % 20000) for i in range(6000)),
+            "https://example.org/emoji": "".join(chr(0x1F300 + (i * 7) % 700) for i in range(3000)),
+            "https://example.org/base64": base64.b64encode(bytes((i * 37 + 11) % 256 for i in range(12000))).decode(),
+            "https://example.org/fdfa": "ﷺ" * 2000,
+        }
+        counted = []
+
+        class StandInModel(ScriptedModel):
+            def response(self, reply, kwargs):
+                count = 346 + len(tokenizer.encode(json.dumps(kwargs["tools"], ensure_ascii=False)).ids)
+                for message in kwargs["messages"]:
+                    if message.get("role") == "assistant":
+                        count += 1000 + 10 + 20 * len(message.get("tool_calls") or [])
+                    else:
+                        count += len(tokenizer.encode(text_of(message)).ids) + 7
+                counted.append(count)
+                reply.usage = (count, 0, count, 1000)
+                return super().response(reply, kwargs)
+
+        class PageBox(FakeToolBox):
+            async def run(self, call, *, deadline):
+                await super().run(call, deadline=deadline)
+                return ToolResult(text=pages[call.arguments["url"]], ok=True, kind="fetch_page")
+
+        model = StandInModel([Reply(calls=[fetch(url) for url in pages]), Reply(calls=[fetch(url) for url in pages]),
+                              Reply(text="SYNTHETIC notes.")],
+                             final=lambda prompt, n: (Reply(calls=[fetch(next(iter(pages)))]) if n == 1
+                                                      else Reply(text=live_answer(prompt))))
+        question = binary_question()
+        toolbox = PageBox(self.meter)
+        brief = build_brief(question, now=NOW)
+        limits = LoopLimits()
+
+        async def go():
+            clock = asyncio.get_running_loop().time
+            deadline = clock() + limits.wall_s
+            conv = Conversation(system="SYNTHETIC system prompt", messages=[{"role": "user", "content": brief}])
+            with self.meter.shadow_question(main._question_tag(question)):
+                state = await run_research(conv, toolbox, self.meter, limits, clock=clock, deadline=deadline,
+                                           live_prompt_tokens=live_prompt_bound_for(question, brief), n_finals=1,
+                                           complete=self.complete_with(model))
+                text = await final_turn(conv, LIVE_PROMPT, toolbox, self.meter, limits, clock=clock,
+                                        deadline=deadline, complete=self.complete_with(model), calls=state.calls)
+            return state, text
+
+        state, text = run_virtual(go(), VirtualTimeLoop(start=START))
+        self.assertEqual(text, live_answer(LIVE_PROMPT))
+        self.assertEqual((state.stop_reason, state.errors, state.rolled_back, len(toolbox.runs)), ("done", [], 0, 8))
+        self.assertEqual([call["purpose"] for call in state.calls], ["shadow_research"] * 3 + ["shadow_final"] * 2)
+        self.assertEqual(len(counted), len(state.calls))
+        for call, count in zip(state.calls, counted):
+            self.assertGreaterEqual(call["bound"], count)
+        # Each count was taken (reading "i": the count holds the writes), so each later bound started from one.
+        self.assertEqual({call["reading"] for call in state.calls}, {"i"})
+
+    def test_loop_calls_are_recorded(self):
+        """
+        One record for each research call and each final attempt, with the 8 fields: whole numbers, None or
+        codes, nothing else.
+        """
+        model = ScriptedModel([Reply(calls=[search(), fetch()], usage=(3000, 0, 2900, 300)),
+                               Reply(text="SYNTHETIC notes.")],
+                              final=lambda prompt, n: (Reply(calls=[search()]) if n == 1
+                                                       else Reply(text=live_answer(prompt))))
+        run = self.forecast(binary_question(), model)
+        calls = run.state.calls
+        self.assertEqual([(call["purpose"], call["max_tokens"]) for call in calls],
+                         [("shadow_research", 6000), ("shadow_research", 6000), ("shadow_final", 10000),
+                          ("shadow_final", 10000)])
+        self.assertEqual([call["reading"] for call in calls], ["i", "none", "none", "none"])
+        self.assertEqual({key: calls[0][key] for key in ("prompt_tokens", "cached", "cache_write", "completion")},
+                         {"prompt_tokens": 3000, "cached": 0, "cache_write": 2900, "completion": 300})
+        self.assertEqual((calls[1]["cached"], calls[1]["cache_write"], calls[1]["completion"]), (None, None, 200))
+        for call in calls:
+            self.assertEqual(set(call), {"purpose", "bound", "reading", "prompt_tokens", "cached", "cache_write",
+                                         "completion", "max_tokens"})
+            for name in ("bound", "prompt_tokens", "cached", "cache_write", "completion", "max_tokens"):
+                self.assertTrue(call[name] is None or (type(call[name]) is int and call[name] >= 0), name)
+        self.assertEqual(json.loads(json.dumps(calls)), calls)
 
 
 class Prompts(LoopCase):

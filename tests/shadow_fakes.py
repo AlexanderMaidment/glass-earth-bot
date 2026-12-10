@@ -43,7 +43,7 @@ from litellm.types.utils import ChatCompletionMessageToolCall, Choices, Function
 
 from agent_loop import ToolCall, ToolResult, tool_schema
 from alerts import AlertBook
-from spend import ZERO, ShadowSpendMeter
+from spend import CACHE_WRITE_SHARE, ZERO, ShadowSpendMeter, price_for
 from support import SyntheticModels, _between
 
 # A Monday morning in the MiniBench round the shadow is planned for (SYNTHETIC).
@@ -262,7 +262,14 @@ def live_prompt_in(messages: list[dict[str, Any]]) -> str | None:
 
 @dataclass
 class Reply:
-    """One SYNTHETIC reply of the loop model."""
+    """
+    One SYNTHETIC reply of the loop model. Without `usage`, the response
+    reports no cache fields, 200 completion tokens and a quarter of the
+    request's characters as its prompt tokens, at `cost` (US$0.010 when None),
+    so a loop call's next bound stays on bytes. With `usage`, it reports those
+    counts with the cache fields, at `cost`, or when that is None at the list
+    cost (usage_cost) of the counts under `convention`.
+    """
 
     text: str | None = None
     # (tool name, arguments as a dict, or as raw text)
@@ -270,11 +277,39 @@ class Reply:
     finish: str | None = None
     # Virtual seconds the call takes.
     seconds: float = 1.0
-    # SYNTHETIC cost OpenRouter reports, in US dollars.
-    cost: str = "0.010"
+    # SYNTHETIC cost OpenRouter reports, in US dollars; None: as the docstring says.
+    cost: str | None = None
     reasoning_details: list[dict[str, Any]] | None = None
     # Raised instead of an answer, after `seconds`.
     error: BaseException | None = None
+    # (prompt, cached, cache-write, completion) tokens as reported (SYNTHETIC); a None cache count leaves its key
+    # out of prompt_tokens_details.
+    usage: tuple[int, int | None, int | None, int] | None = None
+    # Which of the cached and cache-write tokens the prompt count holds: "inclusive" (both, OpenRouter's
+    # convention), "exclusive" (neither), "mixed" (the writes only) or "reverse" (the reads only).
+    convention: str = "inclusive"
+
+
+def usage_cost(
+    model: str, usage: tuple[int, int | None, int | None, int], convention: str = "inclusive"
+) -> Decimal:
+    """
+    (c) What a call with these reported counts costs at list prices: the
+    uncached prompt tokens at the input price, the reads at the cache-read
+    price, the writes at CACHE_WRITE_SHARE times the input price and the
+    completion at the output price. A None cache count counts as 0.
+    """
+    prompt, cached, written, completion = usage
+    cached, written = cached or 0, written or 0
+    held = {"inclusive": cached + written, "exclusive": 0, "mixed": written, "reverse": cached}[convention]
+    price = price_for(model)
+    input_price, output_price = price.per_token(prompt - held + cached + written)
+    return (
+        Decimal(prompt - held) * input_price
+        + Decimal(cached) * price.cache_read
+        + Decimal(written) * input_price * CACHE_WRITE_SHARE
+        + Decimal(completion) * output_price
+    )
 
 
 def search(query: str = "SYNTHETIC query") -> tuple[str, dict[str, Any]]:
@@ -346,14 +381,25 @@ class ScriptedModel:
         message = Message(
             content=reply.text, role="assistant", tool_calls=calls or None, provider_specific_fields=extra
         )
-        prompt_tokens = max(10, len(json.dumps(kwargs["messages"], default=str)) // 4)
+        if reply.usage is None:
+            prompt_tokens = max(10, len(json.dumps(kwargs["messages"], default=str)) // 4)
+            usage = Usage(prompt_tokens=prompt_tokens, completion_tokens=200, total_tokens=prompt_tokens + 200)
+            cost = Decimal(reply.cost if reply.cost is not None else "0.010")
+        else:
+            prompt_tokens, cached, written, completion = reply.usage
+            details = {key: value for key, value in (("cached_tokens", cached), ("cache_write_tokens", written))
+                       if value is not None}
+            usage = Usage(prompt_tokens=prompt_tokens, completion_tokens=completion,
+                          total_tokens=prompt_tokens + completion, prompt_tokens_details=details or None)
+            cost = (Decimal(reply.cost) if reply.cost is not None
+                    else usage_cost(kwargs["model"], reply.usage, reply.convention))
         response = ModelResponse(
             id="synthetic",
             model=kwargs["model"],
             choices=[Choices(finish_reason=reply.finish or ("tool_calls" if calls else "stop"), index=0, message=message)],
-            usage=Usage(prompt_tokens=prompt_tokens, completion_tokens=200, total_tokens=prompt_tokens + 200),
+            usage=usage,
         )
-        response._hidden_params = {"additional_headers": {"llm_provider-x-litellm-response-cost": float(reply.cost)}}
+        response._hidden_params = {"additional_headers": {"llm_provider-x-litellm-response-cost": float(cost)}}
         return response
 
 
