@@ -637,6 +637,8 @@ class Money(LoopCase):
                                           complete=self.complete_with(model))
 
         state = run_virtual(go(), VirtualTimeLoop(start=START))
+        # (c) A turn needs its worst case and the forecast's reserve: with no input at all, 6,000 and 10,000
+        # output tokens at US$0.00002 and the parse's US$0.02, US$0.34, over the cap of US$0.30.
         self.assertEqual(state.stop_reason, "money")
         self.assertEqual(model.requests, [])
 
@@ -1513,6 +1515,35 @@ class Failures(LoopCase):
                          ([OPENROUTER_URL] * 2, [waits[0]], ["failed (APIConnectionError)", "ok"], None))
         self.assertEqual(call(1, ()),
                          ([OPENROUTER_URL], [], ["failed (APIConnectionError)"], "APIConnectionError"))
+
+    def test_a_call_with_no_conversation_reserves_on_the_request_bound(self):
+        """
+        Without an input bound, metered_completion reserves on request_bound of the messages as sent: the tool
+        list, each message at its bytes, its cache mark included, and 10,000 tokens (the largest max_tokens of a
+        loop call, rule) for each assistant message.
+        """
+        marked = {"type": "text", "text": "SYNTHETIC brief", "cache_control": {"type": "ephemeral"}}
+        messages = [
+            {"role": "user", "content": [marked]},
+            {"role": "assistant", "content": "SYNTHETIC notes."},
+            {"role": "user", "content": "SYNTHETIC: go on."},
+        ]
+        tools = FakeToolBox(self.meter).schemas()
+
+        async def fake(**kwargs):
+            return ScriptedModel().response(Reply(text="SYNTHETIC answer."), kwargs)
+
+        async def go():
+            with self.meter.shadow_question(main._question_tag(binary_question())):
+                return await metered_completion(self.meter, messages=messages, tools=tools, max_tokens=100,
+                                                limits=LoopLimits(), purpose="shadow_research", timeout_s=600.0,
+                                                acompletion=fake)
+
+        run_virtual(go(), VirtualTimeLoop(start=START))
+        bound = tools_bound(tools) + sum(message_bound(message) for message in messages) + 10000
+        self.assertEqual(request_bound(messages, tools, reply_tokens=10000), bound)
+        [line] = self.spend_lines()
+        self.assertEqual(Decimal(line["worst_case_usd"]), worst_case_cached_call_cost(LOOP_MODEL, bound, 100))
 
     def test_retry_rules_by_status(self):
         retried = {
