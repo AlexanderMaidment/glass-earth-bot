@@ -1584,6 +1584,54 @@ class Failures(LoopCase):
             self.assertEqual(line["cost_usd"], "Unknown")
             self.assertEqual(line["cap_basis_usd"], line["worst_case_usd"])
 
+    def test_a_research_retry_runs_only_while_the_forecast_still_fits(self):
+        """
+        M1: a failed try books its whole worst case, so a research call's retry runs only while the question's
+        room holds the retry's worst case and the forecast's reserve on the turn's bound B2. Turn 2's gate passes
+        by US$0.001 (rule, SYNTHETIC): after a 529, only the reserve and US$0.001 are left, so no retry is made,
+        the research stops "model_error" with turn 1 kept, and the forecast is made, whether the retry would have
+        failed too or been answered. With US$0.001 more than the retry's worst case over the gate, the retry runs,
+        and the forecast is still made.
+        """
+        question = binary_question()
+        live = live_prompt_bound_for(question, build_brief(question, now=NOW))
+        limits = LoopLimits()
+
+        def script(fails):
+            return ScriptedModel(
+                [Reply(calls=[fetch("https://example.org/a"), fetch("https://example.org/b")], cost="0.10")]
+                + [Reply(error=StatusError(529))] * fails
+                + [Reply(calls=[fetch("https://example.org/c")], cost="0.10"), Reply(text="SYNTHETIC notes.")])
+
+        # A first run with room to spare gives B2, turn 2's bound; turn 1 books its SYNTHETIC US$0.10 (fetches are
+        # free).
+        _, dry, *_ = self.research_then_final(script(0), final=False)
+        b2 = dry.calls[1]["bound"]
+        worst = worst_turn_usd(b2, limits.research_max_tokens)
+        reserve = final_reserve_usd(b2, live, 1, limits)
+        cases = {
+            "two 529s, gate passed by 0.001": (2, Decimal("0.001"), 2),
+            "a 529 and an answer, gate passed by 0.001": (1, Decimal("0.001"), 2),
+            "two 529s, room for the retry": (2, worst + Decimal("0.001"), 3),
+            "a 529 and an answer, room for the retry": (1, worst + Decimal("0.001"), 3),
+        }
+        for name, (fails, margin, research_requests) in cases.items():
+            with self.subTest(name):
+                self.meter = shadow_meter(log_path=f"out/retry-{fails}-{margin}.jsonl")
+                self.meter.question_cap = Decimal("0.10") + worst + reserve + margin
+                model = script(fails)
+                with self.assertLogs("agent_loop", level="WARNING"):
+                    conv, state, text, room, context, _ = self.research_then_final(model, question=question)
+                self.assertEqual(text, live_answer(LIVE_PROMPT))
+                self.assertEqual(model.research_calls, research_requests)
+                self.assertEqual(self.spend_lines("call_refused"), [])
+                self.assertGreaterEqual(room, final_reserve_usd(context, live, 1, limits))
+                if research_requests == 2 or fails == 2:
+                    # Turn 1 stays: the gate planned one try of turn 2, and the reserve is still there.
+                    self.assertEqual((state.stop_reason, state.errors, state.rolled_back, state.turns),
+                                     ("model_error", ["StatusError"], 0, 1))
+                    self.assertEqual(context, b2)
+
     def test_a_rate_limit_ends_the_research_and_is_not_retried(self):
         model = ScriptedModel([Reply(error=StatusError(429))])
         with self.assertRaises(RateLimited):

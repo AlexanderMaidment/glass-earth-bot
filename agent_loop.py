@@ -792,6 +792,7 @@ async def metered_completion(
     sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
     clock: Callable[[], float] | None = None,
     input_bound: int | None = None,
+    retry_reserve: Decimal | None = None,
 ) -> Any:
     """
     One call to the loop model. Its worst case (every prompt token a cache
@@ -800,10 +801,13 @@ async def metered_completion(
     prompt counts at input_bound (the conversation's, Conversation.input_bound)
     or, without one, at request_bound of the messages as sent, each reply at
     the largest max_tokens. A dropped connection or a 5xx gets one retry
-    after RETRY_WAIT_S when time allows. A 4xx is never retried: 429 raises
-    RateLimited, 402 OutOfCredit, 401 or 403 KeyRefused. A call that runs out
-    of time raises ModelTimedOut. Through litellm, each try has its own
-    SendOnceHandler, so every request sent has its own reservation.
+    after RETRY_WAIT_S when time allows and, given retry_reserve (what the
+    caller keeps for later calls: a research call keeps the forecast's
+    reserve), only while the question's room holds the retry's worst case and
+    retry_reserve. A 4xx is never retried: 429 raises RateLimited, 402
+    OutOfCredit, 401 or 403 KeyRefused. A call that runs out of time raises
+    ModelTimedOut. Through litellm, each try has its own SendOnceHandler, so
+    every request sent has its own reservation.
     """
     send_once = acompletion is None
     if acompletion is None:
@@ -848,11 +852,12 @@ async def metered_completion(
             if status in (401, 403):
                 raise KeyRefused(f"OpenRouter answered {status} to a {purpose} call") from error
             server_side = status is not None and 500 <= status <= 599
-            if (
-                (server_side or is_dropped_connection(error))
-                and not retried
-                and ends - now() > RETRY_WAIT_S
-            ):
+            if (server_side or is_dropped_connection(error)) and not retried and ends - now() > RETRY_WAIT_S:
+                # The failed try is booked whole, so a retry may take what the caller keeps for later calls.
+                if retry_reserve is not None and meter.question_room() < worst + retry_reserve:
+                    logger.warning(f"A {purpose} call failed ({type(error).__name__}); no retry: the money is "
+                                   "kept for the forecast")
+                    raise
                 retried = True
                 logger.warning(f"A {purpose} call failed ({type(error).__name__}); one retry in {RETRY_WAIT_S:.0f} s")
                 await sleep(RETRY_WAIT_S)
@@ -1056,8 +1061,11 @@ async def run_research(
 
     The money rule (plan P0): a turn runs only when its worst case on the
     conversation's input bound B and the forecast's reserve on B
-    (final_reserve_usd, with live_prompt_tokens as L) both fit. Each tool
-    call is then admitted against the forecast's reserve (_research_calls).
+    (final_reserve_usd, with live_prompt_tokens as L) both fit. The plan holds
+    one try: a failed try books its worst case, so its retry runs only while
+    the forecast's reserve on B still fits beside it (metered_completion's
+    retry_reserve). Each tool call is then admitted against the forecast's
+    reserve (_research_calls).
     Whatever ends the research, the last turns are rolled back while the
     forecast would not fit (roll_back_until_final_fits).
     """
@@ -1074,9 +1082,8 @@ async def run_research(
             if now >= research_deadline:
                 return _stop(state, "time")
             bound = conv.input_bound(schemas)
-            need = worst_turn_usd(bound, limits.research_max_tokens) + final_reserve_usd(
-                bound, live_prompt_tokens, n_finals, limits
-            )
+            reserve = final_reserve_usd(bound, live_prompt_tokens, n_finals, limits)
+            need = worst_turn_usd(bound, limits.research_max_tokens) + reserve
             if meter.question_room() < need:
                 return _stop(state, "money")
             upto = len(conv.messages)
@@ -1091,6 +1098,7 @@ async def run_research(
                     limits=limits,
                     purpose=RESEARCH_PURPOSE,
                     timeout_s=research_deadline - now,
+                    retry_reserve=reserve,
                 )
             except RunStop:
                 raise
