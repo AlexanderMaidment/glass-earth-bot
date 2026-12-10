@@ -33,6 +33,7 @@ from shadow_fakes import (  # isort: skip
     shadow_alerts,
     shadow_meter,
     text_of,
+    usage_cost,
 )
 
 import asyncio
@@ -1257,6 +1258,150 @@ class Bounds(LoopCase):
         self.assertLess(room, final_reserve_usd(b1, live, 1, limits) + Decimal("0.01"))
         self.assertEqual(text, live_answer(LIVE_PROMPT))
         self.assertEqual(self.spend_lines("call_refused"), [])
+
+    def test_two_rollbacks_drop_every_count_above_and_growth_starts_from_the_kept_anchor(self):
+        """
+        T3: roll_back_to twice, from anchors at 1 and 3 (SYNTHETIC counts): only the anchor at 1 stays and no
+        reply's tokens do, so after new messages the bound is the kept count, the new messages' bytes and 10,000
+        tokens (rule) for the new reply, which has no count.
+        """
+        schemas = FakeToolBox(self.meter).schemas()
+        key = prefix_key("SYNTHETIC system prompt", schemas)
+        conv = Conversation(system="SYNTHETIC system prompt", messages=[
+            {"role": "user", "content": "SYNTHETIC brief"},
+            {"role": "assistant", "content": "SYNTHETIC reply one."},
+            {"role": "tool", "tool_call_id": "call_1", "content": "SYNTHETIC answer one."},
+            {"role": "assistant", "content": "SYNTHETIC reply two."},
+            {"role": "tool", "tool_call_id": "call_2", "content": "SYNTHETIC answer two."},
+        ], anchors={1: (900, key), 3: (1_200, key)}, reply_tokens={1: 300, 3: 300})
+        conv.roll_back_to(3)
+        conv.roll_back_to(1)
+        self.assertEqual((conv.anchors, conv.reply_tokens), ({1: (900, key)}, {}))
+        later = [{"role": "user", "content": "SYNTHETIC live prompt. " * 300},
+                 {"role": "assistant", "content": "SYNTHETIC stray reply."},
+                 {"role": "tool", "tool_call_id": "call_9", "content": "SYNTHETIC answer nine."}]
+        conv.messages += later
+        self.assertEqual(conv.input_bound(schemas), 900 + sum(map(message_bound, later)) + 10_000)
+
+    def test_the_safety_net_drops_two_turns_when_it_must(self):
+        """
+        T3: roll_back_until_final_fits with room only for the forecast's reserve on the brief and US$0.0005
+        (SYNTHETIC): one turn dropped is not enough, so it drops both, and the reserve then fits.
+        """
+        schemas = FakeToolBox(self.meter).schemas()
+        limits = LoopLimits()
+        brief = {"role": "user", "content": "SYNTHETIC brief"}
+        conv = Conversation(system="SYNTHETIC system prompt", messages=[
+            brief,
+            {"role": "assistant", "content": "SYNTHETIC reply one."},
+            {"role": "tool", "tool_call_id": "call_1", "content": "SYNTHETIC answer one."},
+            {"role": "assistant", "content": "SYNTHETIC reply two."},
+            {"role": "tool", "tool_call_id": "call_2", "content": "SYNTHETIC answer two."},
+        ], reply_tokens={1: 6000, 3: 6000})
+        b0 = Conversation(system="SYNTHETIC system prompt", messages=[brief]).input_bound(schemas)
+        self.meter.question_cap = final_reserve_usd(b0, 2000, 1, limits) + Decimal("0.0005")
+        state = agent_loop.LoopState(started=0.0, deadline=1.0)
+        with self.meter.shadow_question(main._question_tag(binary_question())):
+            agent_loop.roll_back_until_final_fits(conv, schemas, self.meter, 2000, 1, limits, state)
+            room = self.meter.question_room()
+        self.assertEqual((state.rolled_back, conv.messages), (2, [brief]))
+        self.assertGreaterEqual(room, final_reserve_usd(conv.input_bound(schemas), 2000, 1, limits))
+
+    def two_anchored_turns(self, log="out/two-rollbacks.jsonl"):
+        """
+        T3's run (SYNTHETIC counts and prices): turn 1 (a fetch) reports c1, 600 under B0, and turn 2 (a search)
+        c3, 250 under B1, both price-checked. The cap leaves, after turn 2, the search's estimate, the forecast's
+        reserve with the search's result at its bound, and US$0.001; the search then books more than its estimate,
+        leaving (c) halfway between the reserve on c1 and the reserve on c3. Returns (question, live prompt bound,
+        c1, research replies, toolbox); self.meter is the run's meter, logging to `log`.
+        """
+        question = binary_question()
+        live = live_prompt_bound_for(question, build_brief(question, now=NOW))
+        limits = LoopLimits()
+        c1 = self.first_bound(question) - 600
+        usage_1 = (c1, 0, c1 - 100, 300)
+
+        def replies(c3):
+            return [Reply(calls=[fetch()], usage=usage_1), Reply(calls=[search()], usage=(c3, c1 - 100, 400, 300)),
+                    Reply(text="SYNTHETIC notes.")]
+
+        # A first run with room to spare gives B1, the second call's bound, and turn 2's reply and answer.
+        conv, dry, *_ = self.research_then_final(ScriptedModel(replies(c1 + 300)), final=False)
+        c3 = dry.calls[1]["bound"] - 250
+        call_id = conv.messages[4]["tool_call_id"]
+        floor = c3 + message_bound(conv.messages[3]) + 300 + agent_loop.answer_bound(call_id, KEPT_FOR_FORECAST)
+        grow = agent_loop.result_bound(call_id, limits) - agent_loop.answer_bound(call_id, KEPT_FOR_FORECAST)
+        estimate = FakeToolBox(self.meter).worst_case_usd("search_web")
+        after_2 = estimate + final_reserve_usd(floor + grow, live, 1, limits) + Decimal("0.001")
+        left = (final_reserve_usd(c1, live, 1, limits) + final_reserve_usd(c3, live, 1, limits)) / 2
+        self.meter = shadow_meter(log_path=log)
+        self.meter.question_cap = (after_2 + usage_cost(LOOP_MODEL, usage_1)
+                                   + usage_cost(LOOP_MODEL, replies(c3)[1].usage))
+        return question, live, c1, replies(c3), FakeToolBox(self.meter, spend={"search_web": after_2 - left})
+
+    def test_a_tool_over_its_estimate_makes_the_net_drop_two_anchored_turns(self):
+        """
+        T3: after the search books over its estimate, the research stops "money" and the net drops both
+        anchored turns: only the anchor at 1 (c1) stays, no reply's tokens do, and the forecast's reserve fits.
+        """
+        question, live, c1, replies, toolbox = self.two_anchored_turns()
+        conv, state, _, room, context, _ = self.research_then_final(ScriptedModel(replies), toolbox,
+                                                                     question=question, final=False)
+        key = prefix_key("SYNTHETIC system prompt", toolbox.schemas())
+        self.assertEqual([call["reading"] for call in state.calls], ["i", "i"])
+        self.assertEqual((state.stop_reason, state.rolled_back, len(toolbox.runs)), ("money", 2, 2))
+        self.assertEqual((conv.anchors, conv.reply_tokens), ({1: (c1, key)}, {}))
+        self.assertGreaterEqual(room, final_reserve_usd(context, live, 1, LoopLimits()))
+
+    def test_after_two_rollbacks_a_stray_final_reply_is_reserved_on_its_true_input(self):
+        """
+        T3: the same run, then the final with a live prompt of real size (SYNTHETIC filler). Attempt 1 reports a
+        count 200 under its bound, mostly read, and calls a tool, so attempt 2 reserves from that count. Its
+        reservation is at least the worst case on its true input (c: attempt 1's count, the stray reply and its
+        answer), and the question's booked total stays under its cap: with a short stray reply, and with a
+        1,000-token one followed by an uncached attempt 2 of 10,000 output tokens.
+        """
+        for name, completion, read_on_2, output_2 in (("short", 300, True, 300), ("long", 1_000, False, 10_000)):
+            with self.subTest(name):
+                # A fresh meter and the class's complete_with for the dry run of each case.
+                self.meter = shadow_meter(log_path=f"out/dry-{name}.jsonl")
+                self.__dict__.pop("complete_with", None)
+                question, live, c1, replies, toolbox = self.two_anchored_turns(f"out/final-{name}.jsonl")
+                limits = LoopLimits()
+                reserved = self.recording()
+                model = ScriptedModel(replies)
+                sent, counts = [], {}
+
+                def final(prompt, n, completion=completion, read_on_2=read_on_2, output_2=output_2):
+                    if n == 1:
+                        # (c) 200 under attempt 1's bound: the kept anchor and the live prompt's bytes.
+                        counts[1] = c1 + message_bound(unmarked(sent[-1][-1])) - 200
+                        return Reply(calls=[search()], usage=(counts[1], counts[1] - 400, 400, completion))
+                    cached = (counts[1] - 400, 400) if read_on_2 else (0, 0)
+                    return Reply(text=live_answer(prompt), usage=(counts[2], *cached, output_2))
+
+                model.final = final
+
+                async def complete(meter, model=model, sent=sent, counts=counts, **kwargs):
+                    sent.append(kwargs["messages"])
+                    if 1 in counts and 2 not in counts:
+                        # (c) Attempt 2's true input: attempt 1's count, the stray reply and its answer.
+                        stray, answer = (unmarked(message) for message in kwargs["messages"][-2:])
+                        counts[2] = counts[1] + message_bound(stray) + message_bound(answer)
+                    return await metered_completion(meter, acompletion=model, **kwargs)
+
+                self.complete_with = lambda _model, complete=complete: complete
+                try:
+                    self.research_then_final(model, toolbox, question=question,
+                                             prompt=LIVE_PROMPT + " SYNTHETIC filler." * 300)
+                except QuestionCapReached:
+                    pass
+                finals = [amount for amount, purpose in reserved if purpose == "shadow_final"]
+                self.assertEqual(len(finals), 2)
+                self.assertGreaterEqual(finals[1], worst_case_cached_call_cost(LOOP_MODEL, counts[2],
+                                                                               limits.final_max_tokens))
+                booked = self.meter.question_cost(main._question_tag(question).question_id).cap_basis
+                self.assertLessEqual(booked, self.meter.question_cap)
 
     def test_the_snapshot_keeps_the_anchor(self):
         """
