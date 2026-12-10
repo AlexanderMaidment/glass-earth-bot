@@ -520,6 +520,24 @@ class Limits(WebCase):
         self.assertLessEqual(kept("\ufdfa" * 3_000), RESULT_BYTES // MAX_CHAR_BYTES)
         self.assertEqual(RESULT_BYTES // MAX_CHAR_BYTES, 272)
 
+    def test_a_label_of_characters_that_take_many_bytes_still_leaves_a_closed_block(self):
+        """
+        W-5: the source label was cut to 300 characters, not bytes, so a short host and a run of U+FDFA (33 bytes
+        each, c) gave a result over RESULT_BYTES (9,278 bytes, m), and the loop's clip then cut the closing data
+        tag. The label is now cut to LABEL_BYTES (1,000, e) too: 24 ASCII characters and 29 U+FDFA (c, 983 bytes
+        with its quotes).
+        """
+        for host, run in (("a.io", 300), ("t.co", 270)):
+            with self.subTest(host=host, run=run):
+                url = f"https://{host}/" + "\ufdfa" * run
+                result, _, _ = self.toolbox_run(ToolCall("call_1", FETCH_TOOL, {"url": url}, "{}"))
+                self.assertLessEqual(web_tools._content_bytes(result.text), RESULT_BYTES)
+                self.assertTrue(result.text.endswith(f'\n</data id="{BOUNDARY}">'), ascii(result.text[-80:]))
+                label = f"{FETCH_TOOL} https://{host}/" + "\ufdfa" * 29
+                self.assertTrue(result.text.startswith(f'<data id="{BOUNDARY}" source="{label}">\n'),
+                                ascii(result.text[:120]))
+                self.assertEqual(web_tools._content_bytes(label), 983)
+
     def test_pdf_refused_without_pypdf(self):
         cases = {
             "the PDF type": ("https://www.example.org/report", page(b"%PDF-1.7 SYNTHETIC", "application/pdf")),

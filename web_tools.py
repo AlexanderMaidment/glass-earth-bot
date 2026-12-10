@@ -182,6 +182,9 @@ BLOCK_PAGE_CHARS = 3000
 METACULUS_PAGE_MENTIONS = 3  # (e)
 # (e) The most characters one NFKC call reads (_nfkc): a run of combining marks out of order costs it quadratic time.
 NFKC_PIECE_CHARS = 1024
+# (e) The most a data block's source label takes as content (_content_bytes), so a block with its label, its
+# wrapper and a cut note always fits in RESULT_BYTES (W-5): 300 characters of U+FDFA took 9,900 bytes (c, 33 each).
+LABEL_BYTES = 1000
 PDF_REFUSED = "refused: PDF needs a reader that is not installed"
 
 # Refused exactly or as a parent domain.
@@ -1207,6 +1210,16 @@ def as_data(source: str, text: str, boundary: str) -> str:
     label = " ".join(_defused_line(line, boundary) for line in _plain(source).split("\n"))
     label = _without_boundary(label, boundary).removeprefix(QUOTED_MARK)
     label = " ".join(label.replace('"', "'").replace("<", "[").replace(">", "]").split())[:300]
+    if _content_bytes(label) > LABEL_BYTES:
+        # The longest start that fits: a content's bytes only grow as it gets longer.
+        low, high = 0, len(label)
+        while low < high:
+            middle = (low + high + 1) // 2
+            if _content_bytes(label[:middle]) <= LABEL_BYTES:
+                low = middle
+            else:
+                high = middle - 1
+        label = label[:low]
     return f'<data id="{boundary}" source="{label}">\n{body}\n</data id="{boundary}">'
 
 
