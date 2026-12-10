@@ -13,6 +13,7 @@ on the time of day, spends or leaves this computer.
 
 import faulthandler
 import json
+from decimal import Decimal
 from unittest import mock
 
 # First: support refuses the network and keeps .env unread before anything else is imported.
@@ -181,6 +182,11 @@ RULE = "*How the final prediction was made*"
 COST = "*Total Cost*"
 # Daily caps, in US dollars, at which the mix's own cap binds or nearly binds with TYPICAL_COSTS.
 BINDING_CAPS = ("5.00", "7.00", "8.00")
+# Each question dearer than its reservation (US$0.27 a forecast, calculated in spend.py): the Opus call at a
+# SYNTHETIC price above the one in TYPICAL_COSTS, and the caps, in US dollars, at which the shadow took a live
+# question's start or route when it kept each waiting question's reservation only (fix round 3, R1-1, measured
+# at 159b92c).
+DEAR_CASES = (("0.30", "20.00"), ("0.30", "21.50"), ("0.30", "23.00"), ("0.40", "23.00"))
 # A record's fields that count the shadow's calls too, as they should.
 COST_FIELDS = {"cost_usd", "cost_usd_cap_basis", "cost_by_model_usd", "model_calls"}
 # What a P2 note may hold besides numbers (p2_numeric.question_note and member_note).
@@ -384,6 +390,41 @@ class SwitchOn(OfflineTestCase):
                 self.assertEqual(routes["shadow"], routes["off"])
                 for qid in sorted(off.forecasts):
                     self.assertEqual(canonical(shadow.forecasts[qid]), canonical(off.forecasts[qid]), qid)
+
+    def test_shadow_gives_way_when_live_questions_cost_more_than_their_reservation(self):
+        # A question may cost more than its reservation, up to its calculated worst case. The shadow keeps each
+        # waiting question's worst case, so it still posts the same questions, on the same routes and with the same
+        # payloads, as the switch off at the same cap (P2 design, section 8), and it still asks where there is room.
+        asked = 0
+        for price, cap in DEAR_CASES:
+            with self.subTest(opus=price, cap=cap):
+                costs = dict(TYPICAL_COSTS, **{"openrouter/anthropic/claude-opus-5.5": price})
+                off = run_mix(self, switch=None, cap=cap, costs=costs)
+                shadow = run_mix(self, switch="shadow", cap=cap, costs=costs)
+                asked += sum(
+                    1
+                    for record in shadow.records.values()
+                    for member in ((record or {}).get("p2") or {}).get("members", [])
+                    if member["result"] != "skipped"
+                )
+                for result in (off, shadow):
+                    self.assertEqual((result.exceptions, result.posted_twice), ([], []))
+                # The case holds: with the switch off, a question booked more than its reservation.
+                booked = {}
+                for line in off.spend:
+                    if line.get("event") == "model_call" and line.get("question_id") in off.reservation:
+                        qid = line["question_id"]
+                        booked[qid] = booked.get(qid, Decimal(0)) + Decimal(line["cap_basis_usd"])
+                self.assertTrue(any(booked[qid] > Decimal(off.reservation[qid]) for qid in booked))
+                self.assertEqual(sorted(shadow.forecasts), sorted(off.forecasts))
+                routes = {
+                    name: {qid: (record or {}).get("route") for qid, record in result.records.items()}
+                    for name, result in (("off", off), ("shadow", shadow))
+                }
+                self.assertEqual(routes["shadow"], routes["off"])
+                for qid in sorted(off.forecasts):
+                    self.assertEqual(canonical(shadow.forecasts[qid]), canonical(off.forecasts[qid]), qid)
+        self.assertGreater(asked, 0)
 
     def test_shadow_notes_hold_the_would_be_cdf(self):
         result = self.mix("shadow")

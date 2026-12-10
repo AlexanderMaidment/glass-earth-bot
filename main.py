@@ -1474,28 +1474,39 @@ class GlassEarthBot(ForecastBot):
 
     def _p2_start_need(self, question: MetaculusQuestion) -> tuple[Decimal, Decimal]:
         """
-        What a question needs of the cap to start on its usual route, as
-        choose_route decides it: what its route holds (Fable's worst case for
-        a high-value question routed to Fable, else its reservation) and what
-        it needs left beyond that (a reservation after Fable, the reserve for
-        a question that is not high value, else nothing).
+        What a question needs of the cap on its usual route, as choose_route
+        decides it: the most that route may spend on it, and what it needs
+        left beyond that to start (a reservation after Fable, the reserve for
+        a question that is not high value, else nothing). The most is its
+        calculated worst case with the route's model (Fable's for a
+        high-value question routed to Fable, else Opus's), never less than
+        its reservation: a question that starts on its reservation may go on
+        to its worst case (SpendMeter.question_running), and the shadow must
+        not spend what such a question may yet need.
         """
         reservation = self._question_reservation(question)
-        if not is_high_value(prize_value_usd(question.tournament_slugs, question.question_weight)):
-            return reservation, self.meter.reserve
-        if self.high_value_model and not lifted_to_full_value(question.tournament_slugs, question.question_weight):
+        high = is_high_value(prize_value_usd(question.tournament_slugs, question.question_weight))
+        lifted = lifted_to_full_value(question.tournament_slugs, question.question_weight)
+        if high and self.high_value_model and not lifted:
             return self._worst_case_question_cost(question, HIGH_VALUE_FORECASTER), reservation
-        return reservation, ZERO
+        most = max(reservation, self._worst_case_question_cost(question, DEFAULT_FORECASTER))
+        return most, ZERO if high else self.meter.reserve
 
     def _p2_shadow_has_room(self, question: MetaculusQuestion) -> bool:
         """
         The shadow runs only while the cap keeps, beyond its own worst case (a
         first ask and a re-ask a member), room for every question of the run
-        not yet started to start on its usual route, and for one more like
-        this one after them: what each route holds, added up, and the most any
-        one of them needs left beyond that. So the shadow gives way before a
-        live question of the run would, as long as no question costs more than
-        its route holds. Outside a batch, only the one more is kept.
+        not yet started to run on its usual route up to its calculated worst
+        case, and for one more like this one after them: those worst cases
+        (_p2_start_need), added up, and the most any one of them needs left
+        beyond that to start. So within a run the shadow gives way before a
+        live question would, even one that costs more than its reservation,
+        as long as no question costs more than its calculated worst case (a
+        second try or the fallback forecaster can: they run in whatever room
+        the cap has left). What the shadow spends counts against the rest of
+        the UTC day, so a later run of the day whose cap binds can still find
+        less room than with the switch off. Outside a batch, only the one more
+        is kept.
         """
         question_tokens = estimate_tokens(
             self._get_research_prompt(question, self.get_llm("researcher"))
@@ -1507,7 +1518,7 @@ class GlassEarthBot(ForecastBot):
         needed = (
             self.meter.committed
             + self.ensemble_size * 2 * call
-            + sum((hold for hold, _ in needs), ZERO)
+            + sum((most for most, _ in needs), ZERO)
             + max(beyond for _, beyond in needs)
         )
         return needed <= self.meter.cap
