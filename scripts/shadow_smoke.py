@@ -27,13 +27,18 @@ its question past US$1.50 or the run past the budget. Without the flag, with
 an amount above 3.00, with a card that mentions Metaculus, with no public
 key, or with the credit floor unset, nothing starts and nothing is called.
 
-What exit 0 shows: the model accepted the loop's requests (tools, effort,
-cache marks, and reasoning passed back across turns), the live parsers read
-the final answer of a yes/no and a numeric question, and each question's
-record was sealed to the public key given.
+What exit 0 shows: the model accepted each question's forecast request, the
+live parsers read its answer (with the command's cards: a yes/no and a
+numeric question), and each question's record was sealed to the public key
+given.
 
 What is read from out/ afterwards, by hand, because the exit code does not
 check it:
+- that the model accepted the research requests (tools, effort, cache marks,
+  and reasoning passed back across turns): no stop_reason on the status
+  lines is model_error, and no model call in out/spend.jsonl failed. When
+  every research call fails, each forecast is still asked for, and a run
+  whose forecasts are answered still exits 0;
 - that the search route answered and pages were fetched: tool_calls on the
   status lines, and the tool log inside the records. A model that calls no
   tool still exits 0;

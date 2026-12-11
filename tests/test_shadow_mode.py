@@ -1456,6 +1456,21 @@ class Money(ShadowCase):
         self.assertIsNone(runner.stop_all)
         self.assertEqual(model.final_calls, 4)  # two tries of the first forecast, then one each
 
+    def test_a_403_on_every_request_fails_each_question_in_turn(self):
+        """
+        The price of reading a 403 as one refused request: a 403 that holds for every request (a guardrail or
+        a budget on the key, SYNTHETIC) does not stop the run. Each question makes its research call and both
+        tries of its forecast, three failed calls, and ends failed (refused). Nothing is left not_started.
+        """
+        cards = [binary_card(40 + n, NOW + timedelta(hours=3, minutes=n)) for n in range(3)]
+        model = ScriptedModel(then=lambda n: Reply(error=StatusError(403)),
+                              final=lambda prompt, n: Reply(error=StatusError(403)))
+        with self.assertLogs(level="WARNING"):
+            runner, outcomes, _ = self.run_cards(cards, model, at_once=1)
+        self.assertEqual([(o.status, o.reason) for o in outcomes], [("failed", "refused")] * 3)
+        self.assertIsNone(runner.stop_all)
+        self.assertEqual((model.research_calls, model.final_calls), (3, 6))
+
     def test_lost_or_rejected_loop_books_the_rest_of_the_run_budget(self):
         names = ("binary", "numeric", "date")
         self.post(*lines_for(*names))
@@ -1982,6 +1997,40 @@ class Records(ShadowCase):
         self.assertEqual([line["seal_sha256"] for line in self.out_lines(shadow.BOXES_FILE)],
                          [sealed[0]["seal_sha256"]])
         self.assertEqual(lines[0]["seal_sha256"], sealed[0]["seal_sha256"])
+        self.assertTrue(self.shown[-1].startswith("Shadow loop: 1 completed, 1 failed; booked US$"), self.shown)
+        self.assertEqual(shadow.record_gate(self.out, self.plan()), [])
+
+    def test_a_write_error_part_way_fails_the_whole_question(self):
+        """
+        Every record is sealed before a line is written, but a write can still fail part way. Here the box of
+        a conditional's third record cannot be written (SYNTHETIC). The question is one unit: each of its four
+        lines says failed (not_sealed), though two of its ids are already in the sealed file. Those two lines
+        keep their seal, so every sealed line stays named by a status line, and the record gate still passes.
+        """
+        real_seal, real_append = shadow_seal.seal_shadow_record, shadow.append_json_line
+        ids = {}
+
+        def seal(record, public_key, *, now):
+            made = real_seal(record, public_key, now=now)
+            ids[made.line["seal_sha256"]] = record["question_id"]
+            return made
+
+        def append(path, line):
+            if Path(path).name == shadow.BOXES_FILE and ids.get(line["seal_sha256"]) == 6013:
+                raise OSError("SYNTHETIC: this box cannot be written")
+            return real_append(path, line)
+
+        with mock.patch.object(shadow_seal, "seal_shadow_record", seal), \
+                mock.patch.object(shadow, "append_json_line", append), self.assertLogs("shadow", level="ERROR"):
+            self.full_run(("binary", "conditional"))
+        lines = self.out_lines(shadow.STATUS_FILE)
+        self.assertEqual(self.statuses(lines),
+                         [(6001, "completed", "done")] + [(qid, "failed", "not_sealed") for qid in (6011, 6012, 6013, 6014)])
+        sealed = self.out_lines(shadow.SEALED_FILE)
+        self.assertEqual([line["question_id"] for line in sealed], [6001, 6011, 6012])
+        self.assertEqual([line["seal_sha256"] for line in lines], [line["seal_sha256"] for line in sealed] + [None, None])
+        self.assertEqual([line["seal_sha256"] for line in self.out_lines(shadow.BOXES_FILE)],
+                         [line["seal_sha256"] for line in sealed])
         self.assertTrue(self.shown[-1].startswith("Shadow loop: 1 completed, 1 failed; booked US$"), self.shown)
         self.assertEqual(shadow.record_gate(self.out, self.plan()), [])
 

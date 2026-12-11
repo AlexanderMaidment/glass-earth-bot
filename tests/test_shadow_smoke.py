@@ -97,6 +97,14 @@ def virtual_now():
     return NOW + timedelta(seconds=loop.time() - START)
 
 
+class StatusError(Exception):
+    """A SYNTHETIC provider error with an HTTP status."""
+
+    def __init__(self, status):
+        super().__init__(f"SYNTHETIC status {status}")
+        self.status_code = status
+
+
 class ResearchingModel(ScriptedModel):
     """Each research conversation makes one turn of tool calls, then stops with notes."""
 
@@ -411,6 +419,47 @@ class DryRun(SmokeCase):
         for question_id in SMOKE_IDS:
             self.assertTrue(
                 any(line.startswith(f"Shadow smoke: question {question_id}: failed (not_sealed), ")
+                    for line in self.shown),
+                self.shown,
+            )
+
+    def test_a_403_on_every_request_does_not_pass(self):
+        """
+        OpenRouter refuses every request (a 403: a guardrail or a budget on the key, SYNTHETIC). Each question
+        makes its research call and both tries of its forecast, ends failed (refused), and the exit code is 1.
+        """
+        refused = ScriptedModel(then=lambda n: Reply(error=StatusError(403)),
+                                final=lambda prompt, n: Reply(error=StatusError(403)))
+        with self.assertLogs(level="WARNING"):
+            code, model = self.smoke(self.argv(), model=refused)
+        self.assertEqual(code, 1, self.shown)
+        self.assertEqual((model.research_calls, model.final_calls), (2, 4))
+        for name in (shadow.SEALED_FILE, shadow.BOXES_FILE):
+            self.assertFalse((Path("out") / name).exists(), name)
+        for question_id in SMOKE_IDS:
+            self.assertTrue(
+                any(line.startswith(f"Shadow smoke: question {question_id}: failed (refused), ") for line in self.shown),
+                self.shown,
+            )
+
+    def test_exit_0_does_not_show_that_research_worked(self):
+        """
+        What exit 0 does not show. Every research call is refused (a 403, SYNTHETIC), each forecast is still
+        asked for and answered, and each record is sealed: both questions end completed (model_error) with no
+        tool call, and the exit code is 0. So the status lines and the spend lines are read by hand.
+        """
+        code, model = self.smoke(self.argv(), model=ScriptedModel(then=lambda n: Reply(error=StatusError(403))))
+        self.assertEqual(code, 0, self.shown)
+        self.assertEqual((model.research_calls, model.final_calls), (2, 2))
+        statuses = self.out_lines(shadow.STATUS_FILE)
+        self.assertEqual(sorted((line["question_id"], line["status"], line["stop_reason"], line["tool_calls"])
+                                for line in statuses),
+                         [(990001, "completed", "model_error", 0), (990002, "completed", "model_error", 0)])
+        self.assertEqual(sorted(line["seal_sha256"] for line in statuses),
+                         sorted(line["seal_sha256"] for line in self.out_lines(shadow.SEALED_FILE)))
+        for question_id in SMOKE_IDS:
+            self.assertTrue(
+                any(line.startswith(f"Shadow smoke: question {question_id}: completed (model_error), ")
                     for line in self.shown),
                 self.shown,
             )

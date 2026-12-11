@@ -1689,8 +1689,8 @@ class ShadowSpendMeter(SpendMeter):
         None, always. The live rule (FAILED_CALL_SHARE) rests a model once
         failed calls have booked a quarter of a day's cap. Here the cap is
         one run's budget, as little as one question's cap, and a quarter of
-        that is less than one failed call's worst case: one call cut by its
-        time limit would refuse the question's retry and its forecast.
+        that can be less than one failed call's worst case: one failed call
+        would then refuse the question's next calls, its forecast included.
         """
         return None
 

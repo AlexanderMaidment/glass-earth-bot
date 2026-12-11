@@ -1692,7 +1692,9 @@ class OutcomeWriter:
             records = build_records(
                 outcome, outcome.card, run_url=self.run_url, code_commit=self.code_commit, effort=self.effort
             )
-            # Every record is sealed before a line is written: a question's ids are sealed together or not at all.
+            # Every record is sealed before a line is written: a record that cannot be sealed leaves no line of
+            # its question. A write that fails part way can still leave some ids written. Their status lines
+            # keep the seal, and the whole question is failed (not_sealed) all the same.
             sealed = [
                 shadow_seal.seal_shadow_record(record, self.public_key, now=self.now_utc()) for record in records
             ]
