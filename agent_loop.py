@@ -223,7 +223,15 @@ class OutOfCredit(RunStop):
 
 
 class KeyRefused(RunStop):
-    """OpenRouter answered 401 or 403."""
+    """OpenRouter answered 401: the key is refused."""
+
+
+class InputRefused(LoopError):
+    """
+    OpenRouter answered 403: it refused this request (a flagged input, a
+    provider's refusal, a guardrail), not the key. The call failed and the
+    run goes on: it is no RunStop.
+    """
 
 
 class FinalTurnFailed(LoopError):
@@ -844,7 +852,8 @@ async def metered_completion(
     caller keeps for later calls: a research call keeps the forecast's
     reserve), only while the question's room holds the retry's worst case and
     retry_reserve. A 4xx is never retried: 429 raises RateLimited, 402
-    OutOfCredit, 401 or 403 KeyRefused. A call that runs out of time raises
+    OutOfCredit, 401 KeyRefused (each a RunStop) and 403 InputRefused (that
+    request was refused, not the key). A call that runs out of time raises
     ModelTimedOut. Through litellm, each try has its own SendOnceHandler, so
     every request sent has its own reservation.
     """
@@ -888,8 +897,10 @@ async def metered_completion(
                 raise RateLimited(f"OpenRouter answered 429 to a {purpose} call") from error
             if status == 402:
                 raise OutOfCredit(f"OpenRouter answered 402 to a {purpose} call") from error
-            if status in (401, 403):
-                raise KeyRefused(f"OpenRouter answered {status} to a {purpose} call") from error
+            if status == 401:
+                raise KeyRefused(f"OpenRouter answered 401 to a {purpose} call") from error
+            if status == 403:
+                raise InputRefused(f"OpenRouter answered 403 to a {purpose} call") from error
             server_side = status is not None and 500 <= status <= 599
             if (server_side or is_dropped_connection(error)) and not retried and ends - now() > RETRY_WAIT_S:
                 # The failed try is booked whole, so a retry may take what the caller keeps for later calls.
@@ -1114,8 +1125,9 @@ async def run_research(
     bound it reserved on (the tripwire: an assumption of the bound failed,
     so the research stops and its reply goes). Each limit is checked before a
     turn, so the forecast can still be
-    asked for. 429, 402, 401 and 403 raise (RunStop): they hold for the
-    whole run.
+    asked for. 429, 402 and 401 raise (RunStop): they hold for the whole
+    run. A 403 is a failed research call like any other ("model_error"):
+    that request was refused, and the forecast is still asked for.
 
     The money rule (plan P0): a turn runs only when its worst case on the
     conversation's input bound B and the forecast's reserve on B

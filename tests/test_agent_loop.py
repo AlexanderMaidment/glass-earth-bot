@@ -67,11 +67,13 @@ from agent_loop import (
     TOO_MANY,
     Conversation,
     FinalTurnFailed,
+    InputRefused,
     KeyRefused,
     LoopLimits,
     ModelTimedOut,
     OutOfCredit,
     RateLimited,
+    RunStop,
     ShadowForecaster,
     ToolResult,
     build_brief,
@@ -2372,12 +2374,20 @@ class Failures(LoopCase):
                 response, calls = self.call([error])
                 self.assertEqual(len(calls), 2)
                 self.assertEqual(calls[1] - calls[0], 1 + agent_loop.RETRY_WAIT_S)
-        stops = {429: RateLimited, 402: OutOfCredit, 401: KeyRefused, 403: KeyRefused}
+        stops = {429: RateLimited, 402: OutOfCredit, 401: KeyRefused}
         for status, kind in stops.items():
             with self.subTest(status=status):
                 with self.assertRaises(kind) as caught:
                     self.call([StatusError(status)])
                 self.assertEqual(len(caught.exception.calls), 1)
+                self.assertIsInstance(caught.exception, RunStop)
+        with self.subTest(status=403):
+            # OpenRouter answers 403 to a request it refuses (a flagged input, a provider's refusal, a
+            # guardrail): that request failed, the key did not. It is not retried and it stops no other question.
+            with self.assertRaises(InputRefused) as caught:
+                self.call([StatusError(403)])
+            self.assertEqual(len(caught.exception.calls), 1)
+            self.assertNotIsInstance(caught.exception, RunStop)
         with self.subTest(real_error="litellm.RateLimitError"):
             with self.assertRaises(RateLimited):
                 self.call([litellm.RateLimitError(message="SYNTHETIC", llm_provider="openrouter", model="x")])

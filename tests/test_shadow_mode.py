@@ -1369,13 +1369,11 @@ class Money(ShadowCase):
         _, outcomes, _ = self.run_cards(cards, model, at_once=1, stop_after=300.0)
         self.assertEqual([(o.status, o.reason) for o in outcomes],
                          [("failed", "rate_limited"), ("not_started", "rate_limited"), ("not_started", "rate_limited")])
-        # 401 or 403: the key is refused, and nothing else starts in the run.
-        for status in (401, 403):
-            model = ResearchingModel(research=[Reply(error=StatusError(status))])
-            _, outcomes, _ = self.run_cards(cards, model, at_once=1)
-            self.assertEqual([(o.status, o.reason) for o in outcomes],
-                             [("failed", "key_refused"), ("not_started", "key_refused"),
-                              ("not_started", "key_refused")])
+        # 401: the key is refused, and nothing else starts in the run.
+        model = ResearchingModel(research=[Reply(error=StatusError(401))])
+        _, outcomes, _ = self.run_cards(cards, model, at_once=1)
+        self.assertEqual([(o.status, o.reason) for o in outcomes],
+                         [("failed", "key_refused"), ("not_started", "key_refused"), ("not_started", "key_refused")])
 
         # 402 through the jobs: nothing else starts, and later runs that UTC day plan nothing.
         names = ("binary", "numeric", "date")
@@ -1415,6 +1413,7 @@ class Money(ShadowCase):
             (agent_loop.OutOfCredit("SYNTHETIC"), "out_of_credit"),
             (agent_loop.RateLimited("SYNTHETIC"), "rate_limited"),
             (agent_loop.KeyRefused("SYNTHETIC"), "key_refused"),
+            (agent_loop.InputRefused("SYNTHETIC"), "refused"),
             (spend.QuestionCapReached("SYNTHETIC"), "money"),
             (agent_loop.FinalTurnFailed("SYNTHETIC"), "final_turn"),
             (main.EmptyForecast("SYNTHETIC"), "final_turn"),
@@ -1424,6 +1423,38 @@ class Money(ShadowCase):
         ):
             with self.subTest(error=type(error).__name__):
                 self.assertEqual(shadow.failure_reason(wrapped(error)), reason)
+
+    def test_a_403_fails_its_own_call_and_stops_no_other_question(self):
+        """
+        OpenRouter answers 403 to a request it refuses: a flagged input (a page the research fetched), a
+        provider's refusal, a guardrail. The key is not refused (that is 401), so nothing holds for the run.
+        A not_started line is final, so a 403 read as a refused key would lose every question still waiting.
+        """
+        cards = [binary_card(40 + n, NOW + timedelta(hours=3, minutes=n)) for n in range(3)]
+        # On a research call: as after any failed research call, the research stops (model_error) and the
+        # forecast is still asked for. The other questions start as usual.
+        model = ResearchingModel(research=[Reply(error=StatusError(403))])
+        runner, outcomes, _ = self.run_cards(cards, model, at_once=1)
+        self.assertEqual([(o.status, o.stop_reason) for o in outcomes],
+                         [("completed", "model_error"), ("completed", "done"), ("completed", "done")])
+        self.assertIsNone(runner.stop_all)
+        # On the first question's forecast too, both tries: that question fails as "refused", and it alone.
+        first_prompt = []
+
+        def final(prompt, n):
+            if not first_prompt:
+                first_prompt.append(prompt)
+            if prompt == first_prompt[0]:
+                return Reply(error=StatusError(403))
+            return Reply(text=live_answer(prompt))
+
+        model = ResearchingModel(research=[Reply(error=StatusError(403))], final=final)
+        with self.assertLogs(level="WARNING"):
+            runner, outcomes, _ = self.run_cards(cards, model, at_once=1)
+        self.assertEqual([(o.status, o.reason) for o in outcomes],
+                         [("failed", "refused"), ("completed", None), ("completed", None)])
+        self.assertIsNone(runner.stop_all)
+        self.assertEqual(model.final_calls, 4)  # two tries of the first forecast, then one each
 
     def test_lost_or_rejected_loop_books_the_rest_of_the_run_budget(self):
         names = ("binary", "numeric", "date")

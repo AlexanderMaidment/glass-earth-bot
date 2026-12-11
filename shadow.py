@@ -87,6 +87,7 @@ import shadow_seal
 import web_tools
 from agent_loop import (
     FinalTurnFailed,
+    InputRefused,
     KeyRefused,
     LoopLimits,
     ModelTimedOut,
@@ -1172,6 +1173,8 @@ def failure_reason(error: BaseException) -> str:
         return "out_of_credit"
     if _in_chain(error, (KeyRefused,)):
         return "key_refused"
+    if _in_chain(error, (InputRefused,)):
+        return "refused"
     if _in_chain(error, (FinalTurnFailed, live_main.EmptyForecast)):
         return "final_turn"
     if _in_chain(error, (ModelTimedOut,)) or agent_loop.status_of(error) is not None or agent_loop.is_timeout(error):
@@ -1301,7 +1304,7 @@ class ShadowRunner:
     """
     Runs the cards, at most `at_once` at a time, soonest close first. At each
     free slot it skips a card closing within START_MARGIN (closing_soon) and
-    refuses a start after a 402 (out_of_credit), after a 401 or 403
+    refuses a start after a 402 (out_of_credit), after a 401
     (key_refused), past stop_starting_at (run_time, or rate_limited while a
     429 pause is on), or when credit_ok gives a reason. While a 429 pause is
     on it starts nothing and waits. Each outcome is written as it ends.
@@ -1382,7 +1385,7 @@ class ShadowRunner:
         return reason
 
     def _learn(self, outcome: Outcome) -> None:
-        """A 429 pauses the starts; a 402, 401 or 403 stops them for the run."""
+        """A 429 pauses the starts; a 402 or a 401 stops them for the run. A 403 fails its own call only."""
         if outcome.reason == "rate_limited":
             self.paused_until = self.clock() + RATE_PAUSE_S
         elif outcome.reason in ("out_of_credit", "key_refused"):
