@@ -90,6 +90,41 @@ class ShadowMeter(OfflineTestCase):
         self.assertEqual((refused["question_id"], refused["worst_case_usd"]), (7001, "0.60"))
         self.assertTrue(issubclass(QuestionCapReached, SpendCapReached))
 
+    def test_a_failed_call_never_rests_the_loop_model_in_a_run_of_one_question(self):
+        """
+        The live meter rests a model whose last call failed once failed calls have booked a quarter of the cap.
+        The shadow's cap is the run budget: US$1.50 for a run of one question, so a quarter is US$0.375 (c). One
+        failed call of US$0.42 (SYNTHETIC) passes it. The shadow has no rest, so the retry and the forecast are
+        still made. The failed calls are booked whole, and the question cap still refuses what does not fit.
+        """
+        meter = self.meter("1.50")
+        with meter.shadow_question(tag(1)):
+            meter.settle_failed(meter.reserve_call(Decimal("0.42"), OPUS, "shadow_research"), "StatusError")
+            self.assertIsNone(meter.rest_state(OPUS))
+            self.assertFalse(meter.is_rested(OPUS))
+            meter.settle_failed(meter.reserve_call(Decimal("0.42"), OPUS, "shadow_research"), "StatusError")
+            meter.settle_fixed(meter.reserve_call(Decimal("0.45"), OPUS, "shadow_final"), Decimal("0.30"))
+            self.assertEqual(meter.question_room(), Decimal("0.36"))
+            with self.assertRaises(QuestionCapReached):
+                meter.reserve_call(Decimal("0.40"), OPUS, "shadow_final")
+        self.assertEqual(self.lines("call_rested"), [])
+        self.assertEqual([line["outcome"][:6] for line in self.lines("model_call")], ["failed", "failed", "ok"])
+        self.assertEqual(meter.failed_today, Decimal("0.84"))
+
+    def test_failed_calls_of_some_questions_never_refuse_the_calls_of_the_others(self):
+        # (c) 8 failed calls of US$0.42 (SYNTHETIC) book US$3.36, past a quarter of a US$12.00 run budget
+        # (US$3.00), and the model's last call failed. The next question's first call is still made.
+        meter = self.meter("12.00", at_once=8)
+        for n in range(1, 9):
+            with meter.shadow_question(tag(n)):
+                meter.settle_failed(meter.reserve_call(Decimal("0.42"), OPUS, "shadow_research"), "ModelTimedOut")
+        self.assertEqual(meter.failed_today, Decimal("3.36"))
+        with meter.shadow_question(tag(9)):
+            self.assertIsNone(meter.rest_state(OPUS))
+            meter.settle_fixed(meter.reserve_call(Decimal("0.42"), OPUS, "shadow_research"), Decimal("0.10"))
+        self.assertEqual(self.lines("call_rested"), [])
+        self.assertEqual(len(self.lines("model_call")), 9)
+
     def test_call_outside_a_question_is_refused(self):
         meter = self.meter("12.00")
         with self.assertRaises(QuestionCapReached):

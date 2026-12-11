@@ -1646,6 +1646,10 @@ class ShadowSpendMeter(SpendMeter):
 
     The run budget does not start again at midnight (refresh_day does
     nothing): a run is held to the budget it started with.
+
+    The shadow never rests a model (rest_state gives None): a failed call
+    is booked whole, and the question cap and the run budget are the limits
+    on what failed calls can book.
     """
 
     def __init__(
@@ -1678,6 +1682,16 @@ class ShadowSpendMeter(SpendMeter):
 
     def refresh_day(self) -> None:
         """Nothing: the run budget is the run's, whatever the UTC day (the base class would start it again)."""
+        return None
+
+    def rest_state(self, model: str) -> str | None:
+        """
+        None, always. The live rule (FAILED_CALL_SHARE) rests a model once
+        failed calls have booked a quarter of a day's cap. Here the cap is
+        one run's budget, as little as one question's cap, and a quarter of
+        that is less than one failed call's worst case: one call cut by its
+        time limit would refuse the question's retry and its forecast.
+        """
         return None
 
     def _own_hold(self) -> QuestionHold | None:

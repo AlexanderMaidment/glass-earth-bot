@@ -2400,6 +2400,53 @@ class Failures(LoopCase):
             self.assertEqual(line["cost_usd"], "Unknown")
             self.assertEqual(line["cap_basis_usd"], line["worst_case_usd"])
 
+    def test_a_5xx_keeps_its_retry_and_the_next_call_in_a_run_of_one_question(self):
+        """
+        A run of one question has a run budget of US$1.50. A research call on a bound of 60,000 tokens reserves
+        US$0.42 (c: 60,000 x 1.25 x 0.000004 + 6,000 x 0.00002), more than a quarter of that budget, where the
+        live meter would rest the model for an hour. The shadow's meter has no rest: a 503 is booked whole, its
+        one retry is sent, and after a retry that fails too the question's next call (its forecast) is still sent.
+        """
+        self.assertEqual(worst_case_cached_call_cost(LOOP_MODEL, 60000, 6000), Decimal("0.42"))
+        for fails in (1, 2):
+            with self.subTest(fails=fails):
+                self.meter = shadow_meter("1.50", log_path=f"out/one-question-{fails}.jsonl")
+                sent = []
+
+                async def fake(**kwargs):
+                    sent.append(kwargs["max_tokens"])
+                    await asyncio.sleep(1)
+                    if len(sent) <= fails:
+                        raise StatusError(503)
+                    return ScriptedModel().response(Reply(text="SYNTHETIC answer."), kwargs)
+
+                async def call(purpose, max_tokens, input_bound=None):
+                    return await metered_completion(
+                        self.meter, messages=[{"role": "user", "content": "SYNTHETIC"}], tools=[],
+                        max_tokens=max_tokens, limits=LoopLimits(), purpose=purpose, timeout_s=600.0,
+                        acompletion=fake, input_bound=input_bound,
+                    )
+
+                async def go():
+                    with self.meter.shadow_question(main._question_tag(binary_question())):
+                        try:
+                            await call("shadow_research", 6000, 60000)
+                            research = "answered"
+                        except StatusError:
+                            research = "failed twice"
+                        await call("shadow_final", 100)
+                        return research
+
+                research = run_virtual(go(), VirtualTimeLoop(start=START))
+                self.assertEqual(research, "answered" if fails == 1 else "failed twice")
+                self.assertEqual(sent, [6000, 6000, 100])
+                lines = [line for line in self.read_jsonl(f"out/one-question-{fails}.jsonl")]
+                self.assertEqual([line["event"] for line in lines], ["model_call"] * 3)
+                self.assertEqual([line["outcome"].startswith("failed") for line in lines],
+                                 [True, fails == 2, False])
+                self.assertEqual(lines[0]["cap_basis_usd"], lines[0]["worst_case_usd"])
+                self.assertEqual(Decimal(lines[0]["worst_case_usd"]), Decimal("0.42"))
+
     def test_a_research_retry_runs_only_while_the_forecast_still_fits(self):
         """
         M1: a failed try books its whole worst case, so a research call's retry runs only while the question's
