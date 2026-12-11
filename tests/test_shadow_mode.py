@@ -1926,6 +1926,34 @@ class Records(ShadowCase):
         self.assertEqual((line["status"], line["stop_reason"], line["seal_sha256"], line["cost_usd"]),
                          ("not_started", "credit_floor", None, "0"))
 
+    def test_a_forecast_that_is_not_sealed_is_not_a_completed_question(self):
+        """
+        A status line of any kind is final, so "completed" must mean a sealed forecast exists. Here the seal of
+        a conditional's third record fails (SYNTHETIC). None of its four ids is sealed then: each line says
+        failed (not_sealed) with no seal, no box and no sealed line of the conditional is written, and the
+        job's own count says failed. The binary's record is untouched, and the record gate still passes.
+        """
+        real = shadow_seal.seal_shadow_record
+
+        def seal(record, public_key, *, now):
+            if record["question_id"] == 6013:
+                raise ValueError("SYNTHETIC: this record cannot be sealed")
+            return real(record, public_key, now=now)
+
+        with mock.patch.object(shadow_seal, "seal_shadow_record", seal), self.assertLogs("shadow", level="ERROR"):
+            self.full_run(("binary", "conditional"))
+        lines = self.out_lines(shadow.STATUS_FILE)
+        self.assertEqual(self.statuses(lines),
+                         [(6001, "completed", "done")] + [(qid, "failed", "not_sealed") for qid in (6011, 6012, 6013, 6014)])
+        self.assertEqual([line["seal_sha256"] is None for line in lines], [False, True, True, True, True])
+        sealed = self.out_lines(shadow.SEALED_FILE)
+        self.assertEqual([line["question_id"] for line in sealed], [6001])
+        self.assertEqual([line["seal_sha256"] for line in self.out_lines(shadow.BOXES_FILE)],
+                         [sealed[0]["seal_sha256"]])
+        self.assertEqual(lines[0]["seal_sha256"], sealed[0]["seal_sha256"])
+        self.assertTrue(self.shown[-1].startswith("Shadow loop: 1 completed, 1 failed; booked US$"), self.shown)
+        self.assertEqual(shadow.record_gate(self.out, self.plan()), [])
+
     def test_record_gate_rejects_bad_lines(self):
         self.full_run(("binary",))
         plan = self.plan()

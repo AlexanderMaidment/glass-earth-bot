@@ -1656,7 +1656,13 @@ def status_lines(
 
 
 class OutcomeWriter:
-    """Seals each outcome's records to Alex's public key and writes them, with the status lines, to out/."""
+    """
+    Seals each outcome's records to Alex's public key and writes them, with
+    the status lines, to out/. A status line of any kind is final, so
+    "completed" has to mean a sealed forecast for every question id: a
+    completed outcome without one is changed to failed (not_sealed) before
+    its status lines are written, and the run's own counts see it so.
+    """
 
     def __init__(
         self,
@@ -1680,16 +1686,24 @@ class OutcomeWriter:
     def __call__(self, outcome: Outcome) -> None:
         seals: dict[int, str] = {}
         try:
-            for record in build_records(
+            records = build_records(
                 outcome, outcome.card, run_url=self.run_url, code_commit=self.code_commit, effort=self.effort
-            ):
-                sealed = shadow_seal.seal_shadow_record(record, self.public_key, now=self.now_utc())
+            )
+            # Every record is sealed before a line is written: a question's ids are sealed together or not at all.
+            sealed = [
+                shadow_seal.seal_shadow_record(record, self.public_key, now=self.now_utc()) for record in records
+            ]
+            for record, item in zip(records, sealed):
                 # The box first, so a sealed line never exists without its box.
-                append_json_line(self.out_dir / BOXES_FILE, sealed.box_line)
-                append_json_line(self.out_dir / SEALED_FILE, sealed.line)
-                seals[record["question_id"]] = sealed.line["seal_sha256"]
+                append_json_line(self.out_dir / BOXES_FILE, item.box_line)
+                append_json_line(self.out_dir / SEALED_FILE, item.line)
+                seals[record["question_id"]] = item.line["seal_sha256"]
         except Exception as error:  # the status line is still written
             logger.error("A record could not be sealed: %s", type(error).__name__)
+        if outcome.status == "completed" and set(seals) != set(outcome.question_ids):
+            logger.error("A completed question has no sealed forecast: it is recorded as failed (not_sealed)")
+            outcome.status = "failed"
+            outcome.reason = "not_sealed"
         for line in status_lines(outcome, run_id=self.run_id, seals=seals, recorded_at=utc_text(self.now_utc())):
             append_json_line(self.out_dir / STATUS_FILE, line)
 

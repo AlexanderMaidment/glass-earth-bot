@@ -27,14 +27,23 @@ its question past US$1.50 or the run past the budget. Without the flag, with
 an amount above 3.00, with a card that mentions Metaculus, with no public
 key, or with the credit floor unset, nothing starts and nothing is called.
 
-What it proves:
-- the model accepts the loop's requests (tools, effort, cache marks, and
-  reasoning passed back across turns), and OpenRouter reports each cost;
-- the search route answers, and pages are fetched;
-- every real call costs less than its reservation (out/spend.jsonl);
-- the live parsers read the final answer of a yes/no and a numeric question;
-- the records are sealed, and they open with Alex's private key;
-- whether the Python sandbox's probe passes on the runner, or which check fails;
+What exit 0 shows: the model accepted the loop's requests (tools, effort,
+cache marks, and reasoning passed back across turns), the live parsers read
+the final answer of a yes/no and a numeric question, and each question's
+record was sealed to the public key given.
+
+What is read from out/ afterwards, by hand, because the exit code does not
+check it:
+- that the search route answered and pages were fetched: tool_calls on the
+  status lines, and the tool log inside the records. A model that calls no
+  tool still exits 0;
+- that every real call cost less than its reservation, and that OpenRouter
+  reported each cost (out/spend.jsonl);
+- that the records open with Alex's private key
+  (shadow_seal.open_shadow_box). This script holds no private key and opens
+  nothing, so a wrong public key shows only here;
+- whether the Python sandbox's probe passed on the runner, or which check
+  failed (python_on on the status lines, python_why in the records);
 - two measured loop durations and costs.
 
 What it does not prove:
@@ -46,8 +55,9 @@ What it does not prove:
   conditional questions;
 - throughput: 2 questions at once, not 8; the timings are two samples.
 
-Exit codes: 0 when every card completed; 1 when one did not; 2 when it
-refused to start.
+Exit codes: 0 when every card completed with a sealed record; 1 when one
+did not (a forecast that could not be sealed ends failed, not_sealed); 2
+when it refused to start.
 """
 
 from __future__ import annotations

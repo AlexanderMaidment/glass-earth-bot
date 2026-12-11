@@ -392,6 +392,29 @@ class DryRun(SmokeCase):
             )
         self.assertTrue(self.shown[-1].startswith("Shadow smoke: booked US$"), self.shown)
 
+    def test_a_run_that_seals_nothing_does_not_pass(self):
+        """
+        A public key of 32 zero bytes reads as a key and cannot seal: X25519 refuses the exchange. Both
+        questions are researched and forecast, no record is sealed, each ends failed (not_sealed), and the
+        smoke test exits 1. Exit 0 means every question has a sealed record.
+        """
+        with self.assertLogs("shadow", level="ERROR"):
+            code, model = self.smoke(self.argv(public_key=base64.b64encode(bytes(32)).decode("ascii")))
+        self.assertEqual(code, 1, self.shown)
+        self.assertEqual(model.final_calls, 2)
+        for name in (shadow.SEALED_FILE, shadow.BOXES_FILE):
+            self.assertFalse((Path("out") / name).exists(), name)
+        statuses = self.out_lines(shadow.STATUS_FILE)
+        self.assertEqual(sorted((line["question_id"], line["status"], line["stop_reason"], line["seal_sha256"])
+                                for line in statuses),
+                         [(990001, "failed", "not_sealed", None), (990002, "failed", "not_sealed", None)])
+        for question_id in SMOKE_IDS:
+            self.assertTrue(
+                any(line.startswith(f"Shadow smoke: question {question_id}: failed (not_sealed), ")
+                    for line in self.shown),
+                self.shown,
+            )
+
     def test_makes_no_metaculus_or_github_call(self):
         calls = []
         ways_out = [
