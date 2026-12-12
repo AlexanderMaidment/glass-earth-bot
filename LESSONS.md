@@ -23,7 +23,7 @@ What glass-earth-bot learns from the questions it has forecast, once they resolv
 
 ## Calibration so far
 
-From the 93 resolved questions reported so far.
+From the 99 resolved questions reported so far.
 
 Yes/no questions, by our forecast of Yes. Each bin holds forecasts from its lower edge up to, not including, its upper edge; the last one includes 100%.
 
@@ -32,10 +32,10 @@ Yes/no questions, by our forecast of Yes. Each bin holds forecasts from its lowe
 | 0% to 10% | 1 | 3% | 0% |
 | 10% to 20% | 5 | 15.8% | 20% |
 | 20% to 30% | 3 | 22.7% | 33.3% |
-| 30% to 40% | 3 | 33.3% | 33.3% |
+| 30% to 40% | 4 | 32.5% | 50% |
 | 40% to 50% | 4 | 42.2% | 25% |
 | 50% to 60% | 4 | 57.2% | 50% |
-| 60% to 70% | 1 | 67% | 0% |
+| 60% to 70% | 2 | 63.5% | 50% |
 | 70% to 80% | 3 | 71.7% | 100% |
 | 80% to 90% | 2 | 87% | 100% |
 | 90% to 100% | 1 | 90% | 100% |
@@ -44,15 +44,33 @@ By question type:
 
 | Type | Count | Mean Brier | Mean log score | Mean above uniform |
 | --- | --- | --- | --- | --- |
-| Yes/no | 27 | 0.172 | -0.514 | 0.179 |
-| Multiple choice | 13 | n/a | -1.137 | 0.436 |
+| Yes/no | 29 | 0.182 | -0.538 | 0.155 |
+| Multiple choice | 16 | n/a | -1.145 | 0.446 |
 | Numeric | 30 | n/a | -4.952 | 0.209 |
-| Discrete | 23 | n/a | -3.945 | 0.287 |
+| Discrete | 24 | n/a | -3.958 | 0.340 |
 | Date | 0 | n/a | n/a | n/a |
 
 ## Mornings
 
 Newest first.
+
+### 12 December 2026
+
+6 newly resolved questions.
+
+| Question | Type | Outcome | Our forecast | Brier | Log score | Above uniform | Metaculus baseline | Metaculus peer |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| [Question 46581](https://www.metaculus.com/questions/46348/) | Yes/no | Yes | 30% Yes | 0.490 | -1.204 | -0.511 | -69.2 | -32.7 |
+| [Question 46886](https://www.metaculus.com/questions/46626/) | Multiple choice | option 3 of 5 | 34% on the outcome | n/a | -1.079 | 0.531 | 30.9 | 17.2 |
+| [Question 47009](https://www.metaculus.com/questions/46752/) | Discrete | 3.22 | 1.4% in the outcome's bin | n/a | -4.245 | 1.567 | 73.6 | 22.1 |
+| [Question 47026](https://www.metaculus.com/questions/46769/) | Yes/no | Yes | 60% Yes | 0.160 | -0.511 | 0.182 | 24.6 | 40.5 |
+| [Question 47072](https://www.metaculus.com/questions/46814/) | Multiple choice | option 1 of 5 | 53% on the outcome | n/a | -0.635 | 0.975 | 56.7 | 24.0 |
+| [Question 47065](https://www.metaculus.com/questions/46804/) | Multiple choice | option 5 of 6 | 16% on the outcome | n/a | -1.833 | -0.041 | -2.1 | -9.1 |
+
+Worst misses:
+
+1. [Question 46581](https://www.metaculus.com/questions/46348/): 30% Yes, outcome Yes, log score -1.204. Cause: It underestimated how likely budget negotiations were to require a constitutional workaround.
+2. [Question 47065](https://www.metaculus.com/questions/46804/): 16% on the outcome, outcome option 5 of 6, log score -1.833. Cause: It overweighted historical win averages and anticipated competition, underestimating how strongly GTA VI’s dominance could translate into a broad sweep.
 
 ### 11 December 2026
 
