@@ -1223,6 +1223,8 @@ async def shadow_one(
     functions, by a deadline of min(start + 20 minutes, close - 2 minutes)
     on the loop's clock. Never raises: every end is an Outcome.
     """
+    # The question's own text goes into every request: half of a UTF-16 pair in it could have each one refused.
+    card = shadow_seal.without_surrogates(card)
     outcome = Outcome(card=card, question_ids=[], search_route=search_route, python_why=python_why)
     started = clock()
     started_utc = now_utc()
@@ -1524,7 +1526,8 @@ def without_copied_text(text: str, card: Mapping[str, Any]) -> tuple[str, int]:
 
 
 def _scrubbed(text: str, card: Mapping[str, Any], limit: int) -> str:
-    cleaned, _ = without_copied_text(text or "", card)
+    # Mended first, so the card's own words are found even where a character came as two halves.
+    cleaned, _ = without_copied_text(shadow_seal.without_surrogates(text or ""), card)
     return cleaned[:limit]
 
 

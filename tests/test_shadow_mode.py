@@ -225,12 +225,33 @@ class ResearchingModel(ScriptedModel):
         return Reply(calls=[search(), fetch()], seconds=self.seconds)
 
 
+class StrictModel(ScriptedModel):
+    """Answers 400, as a provider may, to a request with half of a UTF-16 pair in it, or in a tool call's arguments."""
+
+    async def __call__(self, **kwargs):
+        refuse_halves(kwargs)
+        return await super().__call__(**kwargs)
+
+
+def refuse_halves(request):
+    arguments = [call["function"]["arguments"] for message in request["messages"]
+                 for call in message.get("tool_calls") or []]
+    texts = [json.dumps(request, ensure_ascii=False, default=str), *arguments]
+    for text in arguments:
+        try:
+            texts.append(json.dumps(json.loads(text), ensure_ascii=False))
+        except json.JSONDecodeError:
+            pass
+    if any(re.search("[\ud800-\udfff]", text) for text in texts):
+        raise StatusError(400)
+
+
 class RealSearchBox(FakeToolBox):
     """FakeToolBox whose search_web and fetch_page go through the real tools first, on fakes of their own."""
 
     async def run(self, call, *, deadline, keep):
         async def no_search(model, prompt, *, route, meter, purpose, max_tokens):
-            return web_tools.SearchAnswer(text=f"SYNTHETIC answer to {prompt[-80:]}", hits=[], cost_usd=Decimal("0"))
+            return web_tools.SearchAnswer(text=f"SYNTHETIC answer \ud83d to {prompt[-80:]}", hits=[], cost_usd=Decimal("0"))
 
         async def no_host(host):
             raise OSError("SYNTHETIC: no host is looked up")
@@ -2083,7 +2104,17 @@ class Records(ShadowCase):
         L9: half of a UTF-16 pair has no UTF-8 form, and JSON may carry one as an escape. With one in each place
         the model's words reach a record from (SYNTHETIC), the question still ends completed, with a seal for
         every id, and the box opens: the half is U+FFFD there, and two halves that are a pair are the character.
+        Every model here, the parser too, refuses a request that holds half of a pair.
         """
+        others = self.models.acompletion
+
+        async def strict(messages, **kwargs):
+            refuse_halves({"messages": messages})
+            return await others(messages, **kwargs)
+
+        patcher = mock.patch.object(general_llm, "acompletion", strict)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         half = "cut \ud83d here, \udc00 there, a pair \ud83d\ude00."
         mended = "cut \ufffd here, \ufffd there, a pair \U0001F600."
         thinking = [{"type": "reasoning.text", "text": half, "signature": half, "format": "anthropic-claude-v1",
@@ -2092,7 +2123,7 @@ class Records(ShadowCase):
             "notes": ([Reply(text=half)], None, ("research_notes",)),
             "notes beside a call": ([Reply(text=half, calls=[search()]), Reply(text="SYNTHETIC.")], None,
                                     ("research_notes",)),
-            "arguments as JSON escapes": ([Reply(calls=[search(half)]), Reply(text="SYNTHETIC.")], None, ()),
+            "arguments as JSON escapes": ([Reply(calls=[search(half)]), Reply(text="SYNTHETIC.")], None, ("tool_log",)),
             "arguments as they are": ([Reply(calls=[("search_web", json.dumps({"query": half}, ensure_ascii=False))]),
                                        Reply(text="SYNTHETIC.")], None, ("tool_log",)),
             "arguments that are not JSON": ([Reply(calls=[("search_web", half)]), Reply(text="SYNTHETIC.")], None,
@@ -2108,7 +2139,7 @@ class Records(ShadowCase):
             for place, (research, final, fields) in places.items():
                 with self.subTest(question=name, place=place):
                     self.fresh()
-                    self.full_run((name,), ScriptedModel(list(research), final=final), toolbox=RealSearchBox)
+                    self.full_run((name,), StrictModel(list(research), final=final), toolbox=RealSearchBox)
                     lines = self.out_lines(shadow.STATUS_FILE)
                     self.assertEqual([line["status"] for line in lines], ["completed"] * len(IDS[name]))
                     records = self.opened_records()
@@ -2119,19 +2150,65 @@ class Records(ShadowCase):
                         self.assertIn(mended, text)
                     self.assertEqual(shadow.record_gate(self.out, self.plan()), [])
 
+    def test_a_lone_surrogate_in_the_question_s_own_text(self):
+        """L9: the same in a post's title, text and options: every model request is clean, and the question ends sealed."""
+        others = self.models.acompletion
+
+        async def strict(messages, **kwargs):
+            refuse_halves({"messages": messages})
+            return await others(messages, **kwargs)
+
+        def halved(value, key=None):
+            if isinstance(value, dict):
+                return {name: halved(item, name) for name, item in value.items()}
+            if isinstance(value, list):
+                return [halved(item, key) for item in value]
+            if key in ("title", "description", "resolution_criteria", "fine_print", "options") and value:
+                return value + " \ud83d"
+            return value
+
+        for name in ("binary", "multiple_choice", "numeric", "conditional"):
+            with self.subTest(name), mock.patch.object(general_llm, "acompletion", strict):
+                self.fresh()
+                self.post(*lines_for(name))
+                self.assertEqual(self.cards([halved(load_post(name))])[0], 0)
+                model = StrictModel([Reply(text="SYNTHETIC notes.")])
+                self.assertEqual(self.loop(model), 0)
+                self.assertIn("\ufffd", json.dumps(model.requests[0]["messages"], ensure_ascii=False))
+                self.assertEqual({line["status"] for line in self.out_lines(shadow.STATUS_FILE)}, {"completed"})
+                self.assertEqual(sorted(self.opened_records()), sorted(IDS[name]))
+
+    def test_the_scrub_reads_the_mended_text(self):
+        """An option's label written as two halves of a pair is the label, so the record holds its index instead."""
+        card = card_of("multiple_choice")
+        card["options"] = ["\U0001F642 Yes", "No way", "Other"]
+        run = self.forecast(shadow.question_from_card(card), ResearchingModel())
+        split = "I pick \ud83d\ude42 Yes."
+        run.state.notes, run.answer.reasoning = [split], split
+        run.state.tool_log = [{"name": "search_web", "arguments": split}]
+        outcome = shadow.Outcome(card=card, question_ids=[6002], status="completed", run=run)
+        [record] = shadow.build_records(outcome, card, run_url="SYNTHETIC \ud83d", code_commit="SYNTHETIC \ud83d")
+        for text in (record["research_notes"], record["reasoning"], record["tool_log"][0]["arguments"]):
+            self.assertEqual(text, "I pick [option 0].")
+        self.assertEqual((record["run_url"], record["code_commit"]), ("SYNTHETIC \ufffd",) * 2)
+
     def test_only_a_lone_surrogate_changes_a_sealed_record(self):
         """Every other record seals to the bytes it did before: the hash of what was given, and its own salt."""
-        plain = {"question_id": 6001, "reasoning": "SYNTHETIC \u00e9 \U0001F600 \ufffd \x00 \ufeff", "seconds": 1.5,
+        plain = {"question_id": 6001, "reasoning": " SYNTHETIC \u00e9 e\u0301 \U0001F600 \ufffd \x00 \ufeff ",
+                 "seconds": 1.23456789012,
                  "tool_log": [{"name": "search_web", "ok": True}], "final_forecast": None, "n": [1, None, False]}
         sealed = shadow_seal.seal_shadow_record(plain, SEAL_KEY.public_key(), now=NOW)
+        self.assertEqual((len(plain), "salt" in plain), (6, False))
         given = {**plain, "ledger_version": "shadow-1", "recorded_at_utc": sealed.record["recorded_at_utc"],
                  "salt": sealed.record["salt"]}
         self.assertEqual(sealed.line["seal_sha256"], sealed_ledger.sha256_hex(sealed_ledger.canonical_json(given)))
         # In a key, in a list in a list, and alone: wherever it is, the record still seals and opens.
-        broken = {"question_id": 6001, "a\ud800": {"b": [["\udfff"], ("\ud800", 1)]}, "c": "\ude00\ud83d"}
+        broken = {"question_id": 6001, "a\ud800": {"b": [["\udfff"], ("\ud800", 1)]}, "c": "\ude00\ud83d",
+                  "\ud83d\ude00": " \ud800 "}
         sealed = shadow_seal.seal_shadow_record(broken, SEAL_KEY.public_key(), now=NOW)
         record = shadow_seal.open_shadow_box(sealed.line["seal_sha256"], sealed.box_line["box"], SEAL_KEY)
         self.assertEqual((record["a\ufffd"], record["c"]), ({"b": [["\ufffd"], ["\ufffd", 1]]}, "\ufffd\ufffd"))
+        self.assertEqual(record["\U0001F600"], " \ufffd ")
         self.assertEqual(broken["c"], "\ude00\ud83d")
 
     def test_a_long_record_full_of_surrogates_is_cut_to_size(self):

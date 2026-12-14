@@ -70,6 +70,7 @@ import routing
 from ledger import payload_for
 from metered_llm import MeteredLlm, is_dropped_connection
 from sealed_ledger import options_as_indices
+from shadow_seal import without_surrogates
 from spend import (
     MESSAGE_FRAMING_TOKENS,
     SHADOW_QUESTION_CAP_USD,
@@ -933,7 +934,10 @@ def replay_message(response: Any) -> dict[str, Any]:
     """
     The assistant message to append and send back, adapted from nostreambot's
     loop_state.replay_response_message: the content, the tool calls, and the
-    reasoning details or thinking blocks exactly as they came.
+    reasoning details or thinking blocks exactly as they came. The one change:
+    half of a UTF-16 pair becomes U+FFFD (without_surrogates), as a provider
+    may refuse the next request for it. All the loop keeps of a reply, its
+    notes, calls and final answer, comes from here.
     """
     choices = _field(response, "choices")
     if not isinstance(choices, list) or not choices:
@@ -954,7 +958,24 @@ def replay_message(response: Any) -> dict[str, Any]:
         value = raw.get(key) or fields.get(key)
         if value:
             replay[key] = value
+    replay = without_surrogates(replay)
+    for call in replay.get("tool_calls") or []:
+        function = call.get("function")
+        if isinstance(function, dict):
+            function["arguments"] = _mended_arguments(function.get("arguments"))
     return replay
+
+
+def _mended_arguments(raw: Any) -> Any:
+    """A call's arguments, written again when an escape in their JSON stands for half of a UTF-16 pair; else as given."""
+    if not isinstance(raw, str) or "\\u" not in raw:
+        return raw
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        return raw
+    mended = without_surrogates(value)
+    return raw if mended == value else json.dumps(mended, ensure_ascii=False)
 
 
 def finish_reason_of(response: Any) -> str | None:
