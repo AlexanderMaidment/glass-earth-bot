@@ -20,6 +20,7 @@ import re
 import time
 import tracemalloc
 import unicodedata
+import sys
 import unittest
 import urllib.parse
 import zlib
@@ -935,6 +936,31 @@ class PageCodecs(WebCase):
                 result = self.read(body, name)
                 self.assertEqual((result.ok, result.text), (True, plain.text))
 
+    def test_the_header_itself_is_read_with_no_codec(self):
+        """
+        Found by L2's checker: the long form of the parameter (charset*=codec'lang'text) names a codec for its own
+        text, and httpx read it with whichever one the page named. Here no codec is looked up for the header.
+        """
+        body = "SYNTHETIC caf\u00e9 42."
+        for parameter in ("charset*=punycode''999999a", "charset*=cp1026''abc", "charset*=idna''abc",
+                          "charset*0*=a%00b''utf-8", "charset*0=utf; charset*1=-16", "charset*=utf-8''windows-1252",
+                          "charset", "charset=", 'charset=""', "charset==", "notcharset=utf-16"):
+            with self.subTest(parameter):
+                before = set(sys.modules)
+                result, _, _ = self.fetch("https://www.example.org/a", {
+                    "www.example.org/a": page(body, f"text/plain; {parameter}")})
+                self.assertTrue(result.ok, result.text)
+                self.assertIn(body, result.text)
+                self.assertEqual(set(sys.modules) - before, set())
+        for parameter in ("charset=windows-1252", ' CharSet = "Windows-1252" ', "boundary=x; charset=windows-1252; a=b",
+                          "charset=windows.1252", "charset=windows-1252, text/plain; charset=windows-1252"):
+            with self.subTest(parameter):
+                result, _, _ = self.fetch("https://www.example.org/a", {
+                    "www.example.org/a": page(body.encode("cp1252"), f"text/plain;{parameter}")})
+                self.assertIn(body, result.text)
+
+        self.assertEqual(web_tools._page_codec("\u00ff\u6771"), "utf_8")
+
     def test_a_page_in_a_codec_on_the_list_is_read_with_it(self):
         words = {
             "utf-8": "caf\u00e9 \u6771\u4eac", "UTF8": "caf\u00e9 \u6771\u4eac", "utf-16": "caf\u00e9 \u6771\u4eac",
@@ -944,7 +970,9 @@ class PageCodecs(WebCase):
             "windows-1254": "\u0130zmir", "windows-1255": "\u05e9\u05dc\u05d5\u05dd", "windows-1256": "\u0633\u0644\u0627\u0645",
             "tis-620": "\u0e44\u0e17\u0e22", "Shift_JIS": "\u6771\u4eac", "euc-jp": "\u6771\u4eac", "iso-2022-jp": "\u6771\u4eac",
             "gb2312": "\u5317\u4eac", "gbk": "\u5317\u4eac", "gb18030": "\u5317\u4eac", "big5": "\u53f0\u5317",
-            "euc-kr": "\uc11c\uc6b8",
+            "euc-kr": "\uc11c\uc6b8", "iso-2022-kr": "\uc11c\uc6b8", "johab": "\uc11c\uc6b8",
+            "hz-gb-2312": "\u5317\u4eac", "shift_jisx0213": "\u6771\u4eac", "cp437": "caf\u00e9", "cp850": "caf\u00e9",
+            "cp852": "\u0141\u00f3d\u017a",
         }
         for charset, word in words.items():
             for name in (charset, f'"{charset}"'):
@@ -990,6 +1018,11 @@ class LongRuns(WebCase):
                                   python_runner=runner)
         self.assertTrue(result.text.startswith(f'<data id="{BOUNDARY}" source="run_python">'), result.text[:300])
         return result
+
+    def test_a_header_that_names_a_slow_codec_for_itself_is_read_in_linear_time(self):
+        # More characters than a real header may hold (SYNTHETIC), so the old growth shows.
+        result = self.fetched("SYNTHETIC 42.", f"text/plain; charset*=punycode''{'9' * 400_000}a")
+        self.assertTrue(result.ok, result.text)
 
     def test_a_long_page_that_names_a_slow_codec_is_read_in_linear_time(self):
         # L2: punycode's decoder took 15 s for 1,000,000 bytes of "a" (m), outside the fetch's time limit.

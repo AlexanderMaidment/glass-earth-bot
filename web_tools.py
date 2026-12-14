@@ -187,9 +187,13 @@ PAGE_CODECS = frozenset(
     ascii utf_8 utf_8_sig utf_16 utf_16_le utf_16_be utf_32 utf_32_le utf_32_be latin_1 iso8859_2 iso8859_3 iso8859_4
     iso8859_5 iso8859_6 iso8859_7 iso8859_8 iso8859_9 iso8859_10 iso8859_11 iso8859_13 iso8859_14 iso8859_15 iso8859_16
     cp1250 cp1251 cp1252 cp1253 cp1254 cp1255 cp1256 cp1257 cp1258 cp866 cp874 tis_620 koi8_r koi8_u mac_roman
-    mac_cyrillic big5 big5hkscs cp950 gb2312 gbk gb18030 euc_jp shift_jis cp932 iso2022_jp euc_kr cp949
+    mac_cyrillic big5 big5hkscs cp950 gb2312 gbk gb18030 hz euc_jp euc_jisx0213 shift_jis shift_jisx0213 cp932
+    iso2022_jp euc_kr cp949 johab iso2022_kr cp437 cp850 cp852 kz1048
     """.split()
 )
+# The charset a Content-Type names. httpx's own reading (charset_encoding) also takes the long form, charset*=, and
+# decodes that with any codec the page names there, so it is not used.
+_CHARSET = re.compile(r""";\s*charset\s*=\s*"?([^\s";,]+)""", re.IGNORECASE)
 MAX_REDIRECTS = 5  # (e)
 FETCH_TIMEOUT_S = 20.0  # (e)
 MAX_URL_CHARS = 2048  # (e)
@@ -1657,7 +1661,7 @@ def _page_codec(charset: str | None) -> str:
     """
     if charset is None:
         return "utf_8"
-    name = encodings.normalize_encoding(charset).lower()
+    name = encodings.normalize_encoding(charset).replace(".", "_").lower()
     name = encodings.aliases.aliases.get(name, name)
     return name if name in PAGE_CODECS else "utf_8"
 
@@ -1817,7 +1821,8 @@ class Fetcher:
         body = bytes(opened)
         if body.lstrip()[:5] == b"%PDF-":
             raise FetchRefused(PDF_REFUSED, "refused")
-        return _Page(url=url, content_type=content_type, body=body, encoding=response.charset_encoding)
+        charset = _CHARSET.search(response.headers.get("content-type", ""))
+        return _Page(url=url, content_type=content_type, body=body, encoding=charset and charset[1])
 
     def _present(self, page: _Page, part: int) -> ToolResult:
         raw = page.body.decode(_page_codec(page.encoding), errors="replace")
