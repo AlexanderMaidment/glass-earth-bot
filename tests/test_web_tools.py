@@ -11,8 +11,11 @@ from support import OfflineTestCase  # isort: skip
 
 import asyncio
 import base64
+import encodings
+import encodings.aliases
 import gzip
 import ipaddress
+import pkgutil
 import re
 import time
 import tracemalloc
@@ -901,6 +904,58 @@ class Compression(WebCase):
                 self.assertTrue(result.text.startswith("failed: "), result.text)
 
 
+class PageCodecs(WebCase):
+    """
+    L2: the page names the codec its body is read with, so only codecs on a list are used (web_tools.PAGE_CODECS).
+    A page that names any other is read as UTF-8, as one that names none is. Every body is SYNTHETIC.
+    """
+
+    def read(self, body: bytes, charset: str | None):
+        content_type = "text/plain" if charset is None else f"text/plain; charset={charset}"
+        result, _, _ = self.fetch("https://www.example.org/a", {"www.example.org/a": page(body, content_type)})
+        return result
+
+    def test_no_codec_off_the_list_is_used(self):
+        body = "SYNTHETIC-harvest +AGE- \\u0041 rose 3% to 42 million tonnes, caf\u00e9.".encode("utf-8")
+        plain = self.read(body, None)
+        self.assertTrue(plain.ok, plain.text)
+        self.assertIn("42 million tonnes, caf\u00e9.", plain.text)
+        # Every codec this Python has, under each of its names, and names that are no codec.
+        names = {module.name for module in pkgutil.iter_modules(encodings.__path__)} - {"aliases"}
+        names |= set(encodings.aliases.aliases) | set(encodings.aliases.aliases.values())
+        self.assertLessEqual({"punycode", "idna", "utf_7", "unicode_escape", "undefined", "zlib_codec"}, names)
+        off_the_list = sorted(
+            name for name in names if encodings.aliases.aliases.get(name, name) not in web_tools.PAGE_CODECS
+        )
+        off_the_list += ["PunyCode", "PUNYCODE", "puny.code", "SYNTHETIC-none", "x" * 5000, "..", "os"]
+        for name in off_the_list:
+            with self.subTest(name[:40]):
+                result = self.read(body, name)
+                self.assertEqual((result.ok, result.text), (True, plain.text))
+
+    def test_a_page_in_a_codec_on_the_list_is_read_with_it(self):
+        words = {
+            "utf-8": "caf\u00e9 \u6771\u4eac", "UTF8": "caf\u00e9 \u6771\u4eac", "utf-16": "caf\u00e9 \u6771\u4eac",
+            "utf-16le": "caf\u00e9", "us-ascii": "cafe", "iso-8859-1": "caf\u00e9", "ISO-8859-15": "10 \u20ac",
+            "iso-8859-2": "\u0141\u00f3d\u017a", "windows-1252": "\u201c10 \u20ac\u201d", "windows-1251": "\u041c\u043e\u0441\u043a\u0432\u0430",
+            "koi8-r": "\u041c\u043e\u0441\u043a\u0432\u0430", "windows-1253": "\u0391\u03b8\u03ae\u03bd\u03b1",
+            "windows-1254": "\u0130zmir", "windows-1255": "\u05e9\u05dc\u05d5\u05dd", "windows-1256": "\u0633\u0644\u0627\u0645",
+            "tis-620": "\u0e44\u0e17\u0e22", "Shift_JIS": "\u6771\u4eac", "euc-jp": "\u6771\u4eac", "iso-2022-jp": "\u6771\u4eac",
+            "gb2312": "\u5317\u4eac", "gbk": "\u5317\u4eac", "gb18030": "\u5317\u4eac", "big5": "\u53f0\u5317",
+            "euc-kr": "\uc11c\uc6b8",
+        }
+        for charset, word in words.items():
+            for name in (charset, f'"{charset}"'):
+                with self.subTest(name):
+                    result = self.read(f"SYNTHETIC {word} 42.".encode(charset), name)
+                    self.assertTrue(result.ok, result.text)
+                    self.assertIn(f"SYNTHETIC {word} 42.", result.text)
+        # Every codec on the list is one this Python has.
+        for name in sorted(web_tools.PAGE_CODECS):
+            with self.subTest(name):
+                self.assertEqual("SYNTHETIC 42.".encode(name).decode(name), "SYNTHETIC 42.")
+
+
 class LongRuns(WebCase):
     """
     N2-2: a result with a long run of bars, zeros or white space is read in linear time, so one hostile
@@ -933,6 +988,10 @@ class LongRuns(WebCase):
                                   python_runner=runner)
         self.assertTrue(result.text.startswith(f'<data id="{BOUNDARY}" source="run_python">'), result.text[:300])
         return result
+
+    def test_a_long_page_that_names_a_slow_codec_is_read_in_linear_time(self):
+        # L2: punycode's decoder took 15 s for 1,000,000 bytes of "a" (m), outside the fetch's time limit.
+        self.fetched("a" * 1_000_000, "text/plain; charset=punycode")
 
     def test_a_long_run_of_bars_is_read_in_linear_time(self):
         # The run of other characters before a cell's role label stops at the next bar, so no bar

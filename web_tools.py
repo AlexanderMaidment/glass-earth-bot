@@ -52,6 +52,8 @@ import asyncio
 import base64
 import binascii
 import copy
+import encodings
+import encodings.aliases
 import html
 import ipaddress
 import json
@@ -166,6 +168,17 @@ FETCH_WINDOW_BYTES = 8400
 MAX_BYTES = 2_000_000  # (e) of the body: as it arrives, and as it opens when it is compressed
 # The compressions a fetch asks for and opens (_Inflater), one to a page.
 COMPRESSIONS = ("gzip", "deflate")
+# The codecs a page may name for its body, as Python names them: the ones sites use, each a decoder in C whose time
+# grows in step with the body: 0.2 s at most for MAX_BYTES of 16 hostile bodies each (m). A page that names any other
+# is read as UTF-8 (_page_codec). punycode, say, is quadratic, and it ran after the fetch's time limit had ended (L2).
+PAGE_CODECS = frozenset(
+    """
+    ascii utf_8 utf_8_sig utf_16 utf_16_le utf_16_be utf_32 utf_32_le utf_32_be latin_1 iso8859_2 iso8859_3 iso8859_4
+    iso8859_5 iso8859_6 iso8859_7 iso8859_8 iso8859_9 iso8859_10 iso8859_11 iso8859_13 iso8859_14 iso8859_15 iso8859_16
+    cp1250 cp1251 cp1252 cp1253 cp1254 cp1255 cp1256 cp1257 cp1258 cp866 cp874 tis_620 koi8_r koi8_u mac_roman
+    mac_cyrillic big5 big5hkscs cp950 gb2312 gbk gb18030 euc_jp shift_jis cp932 iso2022_jp euc_kr cp949
+    """.split()
+)
 MAX_REDIRECTS = 5  # (e)
 FETCH_TIMEOUT_S = 20.0  # (e)
 MAX_URL_CHARS = 2048  # (e)
@@ -1511,6 +1524,18 @@ class _Inflater:
             return self._stream.decompress(piece, limit)
 
 
+def _page_codec(charset: str | None) -> str:
+    """
+    The codec a body is read with: the one the page names when it is in PAGE_CODECS, else UTF-8. The name is
+    looked up in Python's table of aliases only: codecs.lookup would import a module by the page's name.
+    """
+    if charset is None:
+        return "utf_8"
+    name = encodings.normalize_encoding(charset).lower()
+    name = encodings.aliases.aliases.get(name, name)
+    return name if name in PAGE_CODECS else "utf_8"
+
+
 def _content_bytes(text: str) -> int:
     """
     What text takes as a message's content: the bytes of the largest form of its JSON string, the two quotes
@@ -1669,10 +1694,7 @@ class Fetcher:
         return _Page(url=url, content_type=content_type, body=body, encoding=response.charset_encoding)
 
     def _present(self, page: _Page, part: int) -> ToolResult:
-        try:
-            raw = page.body.decode(page.encoding or "utf-8", errors="replace")
-        except LookupError:
-            raw = page.body.decode("utf-8", errors="replace")
+        raw = page.body.decode(_page_codec(page.encoding), errors="replace")
         reason = page_refused(raw, page.url)
         if reason is not None:
             return ToolResult(reason, ok=False, kind="refused")
