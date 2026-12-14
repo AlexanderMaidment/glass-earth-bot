@@ -1,0 +1,45 @@
+{
+  "_synthetic": "SYNTHETIC FIXTURE. An invented post shaped like the Metaculus /api/posts/{id}/ answer for a MiniBench binary question. Nothing here was observed. The crowd's view (CROWD_MARKERS in tests/shadow_fakes.py) sits at several depths; no shadow card may hold it.",
+  "id": 601,
+  "title": "SYNTHETIC: Will the made-up agency publish its winter report by 31 January 2027?",
+  "slug": "synthetic-winter-report",
+  "status": "open",
+  "published_at": "2026-12-14T08:00:00Z",
+  "open_time": "2026-12-14T08:00:00Z",
+  "scheduled_close_time": "2026-12-14T11:00:00Z",
+  "scheduled_resolve_time": "2027-01-31T12:00:00Z",
+  "nr_forecasters": 4321,
+  "forecasts_count": 9876,
+  "projects": {
+    "tournament": [{"id": 88001, "slug": "minibench-2026-12-14", "name": "SYNTHETIC MiniBench"}],
+    "default_project": {"id": 88001, "visibility": "normal"}
+  },
+  "question": {
+    "id": 6001,
+    "title": "SYNTHETIC: Will the made-up agency publish its winter report by 31 January 2027?",
+    "type": "binary",
+    "status": "open",
+    "description": "SYNTHETIC background: the made-up agency has published a winter report every year since 2019, most often in the second half of January.",
+    "resolution_criteria": "SYNTHETIC criteria: resolves Yes if the made-up agency publishes its winter report on its own site on or before 31 January 2027.",
+    "fine_print": "SYNTHETIC fine print: a draft does not count.",
+    "open_time": "2026-12-14T08:00:00Z",
+    "scheduled_close_time": "2026-12-14T11:00:00Z",
+    "scheduled_resolve_time": "2027-01-31T12:00:00Z",
+    "cp_reveal_time": "2026-12-14T09:30:00Z",
+    "include_bots_in_aggregates": true,
+    "question_weight": 1.0,
+    "aggregations": {
+      "recency_weighted": {
+        "latest": {"centers": [0.8123], "means": [0.8123], "forecaster_count": 4321},
+        "history": [{"centers": [0.8123], "start_time": 1797235200.0, "end_time": null, "forecaster_count": 4321}]
+      },
+      "unweighted": {"latest": {"centers": [0.8123]}, "history": []}
+    },
+    "my_forecasts": {
+      "history": [{"forecast_values": [0.1877, 0.8123], "start_time": 1797238800.0, "end_time": null}],
+      "latest": {"forecast_values": [0.1877, 0.8123], "start_time": 1797238800.0, "end_time": null}
+    },
+    "num_forecasters": 4321,
+    "num_predictions": 9876
+  }
+}

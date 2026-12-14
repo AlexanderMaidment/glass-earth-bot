@@ -1,0 +1,44 @@
+{
+  "_synthetic": "SYNTHETIC FIXTURE. An invented post shaped like the Metaculus /api/posts/{id}/ answer for a MiniBench date question. Nothing here was observed. The bounds are Unix times, as the API gives them (1798761600 is 2027-01-01 and 1830297600 is 2028-01-01, both 00:00 UTC). The crowd's view (CROWD_MARKERS in tests/shadow_fakes.py) sits at several depths; no shadow card may hold it.",
+  "id": 605,
+  "title": "SYNTHETIC: When will the made-up bridge open to traffic?",
+  "status": "open",
+  "published_at": "2026-12-14T08:00:00Z",
+  "open_time": "2026-12-14T08:00:00Z",
+  "scheduled_close_time": "2026-12-14T11:00:00Z",
+  "scheduled_resolve_time": "2028-01-31T12:00:00Z",
+  "nr_forecasters": 4321,
+  "projects": {
+    "tournament": [{"id": 88001, "slug": "minibench-2026-12-14", "name": "SYNTHETIC MiniBench"}],
+    "default_project": {"id": 88001, "visibility": "normal"}
+  },
+  "question": {
+    "id": 6005,
+    "title": "SYNTHETIC: When will the made-up bridge open to traffic?",
+    "type": "date",
+    "status": "open",
+    "open_lower_bound": true,
+    "open_upper_bound": false,
+    "scaling": {
+      "range_min": 1798761600,
+      "range_max": 1830297600,
+      "zero_point": null,
+      "inbound_outcome_count": 200,
+      "nominal_min": null,
+      "nominal_max": null,
+      "continuous_range": null
+    },
+    "description": "SYNTHETIC background: the made-up bridge was due to open in 2026 and is late.",
+    "resolution_criteria": "SYNTHETIC criteria: resolves as the date the made-up road office says the bridge opened to traffic.",
+    "fine_print": "SYNTHETIC fine print: an opening for walkers only does not count.",
+    "open_time": "2026-12-14T08:00:00Z",
+    "scheduled_close_time": "2026-12-14T11:00:00Z",
+    "scheduled_resolve_time": "2028-01-31T12:00:00Z",
+    "question_weight": 1.0,
+    "aggregations": {"recency_weighted": {"latest": {"centers": [0.8123], "forecaster_count": 4321}}},
+    "my_forecasts": {"history": [], "latest": null},
+    "nr_forecasters": 4321,
+    "forecasts_count": 9876,
+    "extra": {"deeper": {"community_prediction": {"note": "SYNTHETIC-CROWD"}}}
+  }
+}

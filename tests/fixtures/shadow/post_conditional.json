@@ -1,0 +1,75 @@
+{
+  "_synthetic": "SYNTHETIC FIXTURE. An invented post shaped like the Metaculus /api/posts/{id}/ answer for a MiniBench conditional question: a parent, a child, and the child if the parent resolves yes or no. Nothing here was observed. The crowd's view (CROWD_MARKERS in tests/shadow_fakes.py) sits at several depths, and the parent and child carry an earlier forecast of ours that the live path would reaffirm; no shadow card may hold either.",
+  "id": 610,
+  "title": "SYNTHETIC conditional: if the made-up dam is finished, will the made-up valley flood?",
+  "status": "open",
+  "published_at": "2026-12-14T08:00:00Z",
+  "open_time": "2026-12-14T08:00:00Z",
+  "scheduled_close_time": "2026-12-14T11:00:00Z",
+  "scheduled_resolve_time": "2027-01-31T12:00:00Z",
+  "nr_forecasters": 4321,
+  "forecasts_count": 9876,
+  "projects": {
+    "tournament": [{"id": 88001, "slug": "minibench-2026-12-14", "name": "SYNTHETIC MiniBench"}],
+    "default_project": {"id": 88001, "visibility": "normal"}
+  },
+  "conditional": {
+    "id": 6010,
+    "condition": {
+      "id": 6011,
+      "title": "SYNTHETIC parent: will the made-up dam be finished by 31 January 2027?",
+      "type": "binary",
+      "status": "open",
+      "description": "SYNTHETIC parent background: the made-up dam is nine tenths built.",
+      "resolution_criteria": "SYNTHETIC parent criteria: resolves Yes if the made-up water board says the dam is finished.",
+      "fine_print": "SYNTHETIC parent fine print.",
+      "open_time": "2026-12-14T08:00:00Z",
+      "scheduled_close_time": "2026-12-14T11:00:00Z",
+      "scheduled_resolve_time": "2027-01-31T12:00:00Z",
+      "aggregations": {"recency_weighted": {"latest": {"centers": [0.8123], "forecaster_count": 4321}}},
+      "my_forecasts": {
+        "history": [{"forecast_values": [0.1877, 0.8123], "start_time": 1797238800.0, "end_time": null}],
+        "latest": {"forecast_values": [0.1877, 0.8123]}
+      }
+    },
+    "condition_child": {
+      "id": 6012,
+      "title": "SYNTHETIC child: will the made-up valley flood before 31 January 2027?",
+      "type": "binary",
+      "status": "open",
+      "description": "SYNTHETIC child background: the made-up valley floods in about one winter in five.",
+      "resolution_criteria": "SYNTHETIC child criteria: resolves Yes if the made-up flood office reports a flood in the valley.",
+      "fine_print": "SYNTHETIC child fine print.",
+      "open_time": "2026-12-14T08:00:00Z",
+      "scheduled_close_time": "2026-12-14T11:00:00Z",
+      "scheduled_resolve_time": "2027-01-31T12:00:00Z",
+      "aggregations": {"recency_weighted": {"latest": {"centers": [0.8123], "forecaster_count": 4321}}},
+      "my_forecasts": {
+        "history": [{"forecast_values": [0.1877, 0.8123], "start_time": 1797238800.0, "end_time": null}],
+        "latest": {"forecast_values": [0.1877, 0.8123]}
+      }
+    },
+    "question_yes": {
+      "id": 6013,
+      "title": "SYNTHETIC child, if the dam is finished",
+      "type": "binary",
+      "status": "open",
+      "open_time": "2026-12-14T08:00:00Z",
+      "scheduled_close_time": "2026-12-14T11:00:00Z",
+      "scheduled_resolve_time": "2027-01-31T12:00:00Z",
+      "aggregations": {"recency_weighted": {"latest": {"centers": [0.8123], "forecaster_count": 4321}}},
+      "my_forecasts": {"history": [], "latest": null}
+    },
+    "question_no": {
+      "id": 6014,
+      "title": "SYNTHETIC child, if the dam is not finished",
+      "type": "binary",
+      "status": "open",
+      "open_time": "2026-12-14T08:00:00Z",
+      "scheduled_close_time": "2026-12-14T11:00:00Z",
+      "scheduled_resolve_time": "2027-01-31T12:00:00Z",
+      "aggregations": {"unweighted": {"latest": {"centers": [0.8123]}, "note": "SYNTHETIC-CROWD"}},
+      "my_forecasts": {"history": [], "latest": null}
+    }
+  }
+}

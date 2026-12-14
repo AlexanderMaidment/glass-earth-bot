@@ -1,0 +1,285 @@
+name: Shadow research loop (posts nothing)
+
+# The research loop in shadow (shadow.py). After the live forecast run has
+# posted on a MiniBench question, and while the question is still open, the
+# loop researches and forecasts it too. It posts nothing. What it found is
+# sealed to a public key and kept on the branch shadow-log, never on main.
+#
+# It cannot delay, block or change a live post:
+# - its own group (glass-earth-shadow), so GitHub never queues or cancels a
+#   live run behind it;
+# - it writes only the branch shadow-log, so the live runs' commits never
+#   race it;
+# - its own caps and spend log, on shadow-log;
+# - no job that reads a card holds a Metaculus token;
+# - the cards job plans nothing while a live run is queued or running.
+#
+# Off until the repository variable GLASS_EARTH_SHADOW is true. No push and
+# no pull request starts it. The smoke job runs only when started by hand
+# with mode smoke.
+on:
+  workflow_run:
+    workflows: ["Forecast on new AI tournament questions"]
+    types: [completed]
+    branches: [main]
+  schedule:
+    - cron: "17,37,57 * * * *" # every 20 minutes, 10 minutes after each live run starts
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "shadow: the due questions, as on schedule. smoke: the smoke test, two public questions, at most US$3.00"
+        type: choice
+        options: [shadow, smoke]
+        default: shadow
+
+# One shadow run at a time, and one waiting. A waiting run is never
+# cancelled: each run's record job books what its loop spent.
+concurrency:
+  group: glass-earth-shadow
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  cards:
+    if: vars.GLASS_EARTH_SHADOW == 'true' && (github.event_name != 'workflow_dispatch' || inputs.mode == 'shadow')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      loop: ${{ steps.cards.outputs.loop }}
+      record: ${{ steps.cards.outputs.record }}
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: code
+          persist-credentials: false
+      - name: Check out the shadow log, read only
+        # The branch does not exist before the first record run. The plan
+        # step reads this step's outcome: when the checkout failed and the
+        # branch exists, it halts.
+        id: log
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          ref: shadow-log
+          path: log
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.3.0
+        with:
+          version: "0.13.1"
+      - name: Install dependencies
+        working-directory: code
+        run: uv sync --locked
+      - name: Plan the due questions
+        id: cards
+        working-directory: code
+        # Writes only ids, times, reason codes and money in the clear
+        # (plan.json); the question cards are encrypted (cards.bin).
+        run: uv run python shadow.py cards --ledger forecasts/ledger.jsonl --log ../log/shadow --out ../handoff
+        env:
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GLASS_EARTH_SHADOW: ${{ vars.GLASS_EARTH_SHADOW }}
+          GLASS_EARTH_SHADOW_HANDOFF_KEY: ${{ secrets.GLASS_EARTH_SHADOW_HANDOFF_KEY }}
+          GLASS_EARTH_SHADOW_SEAL_PUBLIC_KEY: ${{ vars.GLASS_EARTH_SHADOW_SEAL_PUBLIC_KEY }}
+          GLASS_EARTH_SHADOW_DAILY_CAP_USD: ${{ vars.GLASS_EARTH_SHADOW_DAILY_CAP_USD }}
+          GLASS_EARTH_SHADOW_TOTAL_CAP_USD: ${{ vars.GLASS_EARTH_SHADOW_TOTAL_CAP_USD }}
+          GLASS_EARTH_SHADOW_UNTIL_UTC: ${{ vars.GLASS_EARTH_SHADOW_UNTIL_UTC }}
+          GLASS_EARTH_SHADOW_CREDIT_FLOOR_USD: ${{ vars.GLASS_EARTH_SHADOW_CREDIT_FLOOR_USD }}
+          GLASS_EARTH_MINIBENCH_TOURNAMENT: ${{ vars.GLASS_EARTH_MINIBENCH_TOURNAMENT }}
+          GLASS_EARTH_SHADOW_LOG_CHECKOUT: ${{ steps.log.outcome }}
+      - name: Keep the plan
+        if: steps.cards.outputs.record == 'yes'
+        uses: actions/upload-artifact@v4
+        with:
+          name: shadow-plan
+          path: handoff/plan.json
+          retention-days: 1
+      - name: Keep the encrypted cards
+        if: steps.cards.outputs.loop == 'yes'
+        uses: actions/upload-artifact@v4
+        with:
+          name: shadow-cards
+          path: handoff/cards.bin
+          retention-days: 1
+
+  loop:
+    needs: cards
+    if: needs.cards.outputs.loop == 'yes'
+    runs-on: ubuntu-latest
+    # The loop stops starting questions at 170 minutes, its step stops at
+    # 195 and the job at 200.
+    timeout-minutes: 200
+    permissions:
+      contents: read
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: code
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.3.0
+        with:
+          version: "0.13.1"
+      - name: Install dependencies
+        working-directory: code
+        run: uv sync --locked
+      - name: Fetch the plan
+        uses: actions/download-artifact@v4
+        with:
+          name: shadow-plan
+          path: handoff
+      - name: Fetch the encrypted cards
+        uses: actions/download-artifact@v4
+        with:
+          name: shadow-cards
+          path: handoff
+      - name: Run the loop in shadow
+        working-directory: code
+        timeout-minutes: 195
+        # No Metaculus token: this job cannot post or read Metaculus.
+        run: uv run python shadow.py loop --plan ../handoff/plan.json --cards ../handoff/cards.bin --out ../out
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GLASS_EARTH_SHADOW: ${{ vars.GLASS_EARTH_SHADOW }}
+          GLASS_EARTH_SHADOW_HANDOFF_KEY: ${{ secrets.GLASS_EARTH_SHADOW_HANDOFF_KEY }}
+          GLASS_EARTH_SHADOW_SEAL_PUBLIC_KEY: ${{ vars.GLASS_EARTH_SHADOW_SEAL_PUBLIC_KEY }}
+          GLASS_EARTH_SHADOW_CREDIT_FLOOR_USD: ${{ vars.GLASS_EARTH_SHADOW_CREDIT_FLOOR_USD }}
+          GLASS_EARTH_SHADOW_PARALLEL: ${{ vars.GLASS_EARTH_SHADOW_PARALLEL }}
+          GLASS_EARTH_SHADOW_EFFORT: ${{ vars.GLASS_EARTH_SHADOW_EFFORT }}
+          GLASS_EARTH_SHADOW_SEARCH_ROUTE: ${{ vars.GLASS_EARTH_SHADOW_SEARCH_ROUTE }}
+          GLASS_EARTH_SHADOW_ASKNEWS: ${{ vars.GLASS_EARTH_SHADOW_ASKNEWS }}
+          GLASS_EARTH_SHADOW_ASKNEWS_USD_PER_CALL: ${{ vars.GLASS_EARTH_SHADOW_ASKNEWS_USD_PER_CALL }}
+          GLASS_EARTH_SHADOW_PYTHON: ${{ vars.GLASS_EARTH_SHADOW_PYTHON }}
+          # Read only for the credit floor: at least twice the live daily cap.
+          GLASS_EARTH_DAILY_CAP_USD: ${{ vars.GLASS_EARTH_DAILY_CAP_USD }}
+          GLASS_EARTH_DAILY_CAP_UNTIL_UTC: ${{ vars.GLASS_EARTH_DAILY_CAP_UNTIL_UTC }}
+          GLASS_EARTH_MINIBENCH_TOURNAMENT: ${{ vars.GLASS_EARTH_MINIBENCH_TOURNAMENT }}
+          # AskNews's keys only while its switch is on.
+          ASKNEWS_CLIENT_ID: ${{ vars.GLASS_EARTH_SHADOW_ASKNEWS == 'on' && secrets.ASKNEWS_CLIENT_ID || '' }}
+          ASKNEWS_SECRET: ${{ vars.GLASS_EARTH_SHADOW_ASKNEWS == 'on' && secrets.ASKNEWS_SECRET || '' }}
+      - name: Keep the sealed results
+        # Even when the loop failed: what finished was written as it ended.
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shadow-out
+          path: out/
+          retention-days: 7
+
+  record:
+    needs: [cards, loop]
+    if: always() && needs.cards.outputs.record == 'yes'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # pushes the branch shadow-log only (scripts/shadow_log.sh)
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: code
+          persist-credentials: false
+      - name: Check out the repository for the shadow log
+        uses: actions/checkout@v4
+        with:
+          path: log
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.3.0
+        with:
+          version: "0.13.1"
+      - name: Install dependencies
+        working-directory: code
+        run: uv sync --locked
+      - name: Open the shadow log
+        id: open
+        run: bash code/scripts/shadow_log.sh open log
+      - name: Fetch the plan
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: shadow-plan
+          path: handoff
+      - name: Fetch the sealed results
+        # Absent when no question was due or the loop job was lost: the
+        # record step then books the rest of the run budget as lost.
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: shadow-out
+          path: out
+      - name: Check every line and add it to the shadow log
+        working-directory: code
+        run: uv run python shadow.py record --plan ../handoff/plan.json --out ../out --log ../log/shadow --loop-result "${{ needs.loop.result }}"
+      - name: Push the shadow log
+        # Also after a rejected run: its spend and runs lines must be kept.
+        if: always() && steps.open.outcome == 'success'
+        run: bash code/scripts/shadow_log.sh push log "Shadow log, run ${{ github.run_id }}"
+
+  smoke:
+    # The smoke test (scripts/shadow_smoke.py): the loop on two public
+    # questions that are not Metaculus questions, at most US$3.00. Only Run
+    # workflow with mode smoke starts it: that is the yes to spend, so it
+    # does not need GLASS_EARTH_SHADOW. No Metaculus token, nothing written.
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'smoke'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: code
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.3.0
+        with:
+          version: "0.13.1"
+      - name: Install dependencies
+        working-directory: code
+        run: uv sync --locked
+      - name: Run the smoke test, at most US$3.00
+        working-directory: code
+        timeout-minutes: 50
+        run: uv run python scripts/shadow_smoke.py --cards tests/fixtures/shadow/smoke_cards.json --out ../out --public-key "$GLASS_EARTH_SHADOW_SEAL_PUBLIC_KEY" --yes-spend-up-to 3.00
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GLASS_EARTH_SHADOW_SEAL_PUBLIC_KEY: ${{ vars.GLASS_EARTH_SHADOW_SEAL_PUBLIC_KEY }}
+          GLASS_EARTH_SHADOW_CREDIT_FLOOR_USD: ${{ vars.GLASS_EARTH_SHADOW_CREDIT_FLOOR_USD }}
+          GLASS_EARTH_SHADOW_EFFORT: ${{ vars.GLASS_EARTH_SHADOW_EFFORT }}
+          GLASS_EARTH_SHADOW_SEARCH_ROUTE: ${{ vars.GLASS_EARTH_SHADOW_SEARCH_ROUTE }}
+          GLASS_EARTH_SHADOW_PYTHON: ${{ vars.GLASS_EARTH_SHADOW_PYTHON }}
+          # Read only for the credit floor: at least twice the live daily cap.
+          GLASS_EARTH_DAILY_CAP_USD: ${{ vars.GLASS_EARTH_DAILY_CAP_USD }}
+          GLASS_EARTH_DAILY_CAP_UNTIL_UTC: ${{ vars.GLASS_EARTH_DAILY_CAP_UNTIL_UTC }}
+      - name: Keep the smoke results
+        # Sealed records, and status, spend and alert lines: ids, codes, times and money in the clear.
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shadow-smoke
+          path: out/
+          retention-days: 7

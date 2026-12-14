@@ -1,0 +1,44 @@
+{
+  "_synthetic": "SYNTHETIC FIXTURE. An invented post shaped like the Metaculus /api/posts/{id}/ answer for a MiniBench discrete question. Nothing here was observed. The crowd's view (CROWD_MARKERS in tests/shadow_fakes.py) sits at several depths; no shadow card may hold it.",
+  "id": 604,
+  "title": "SYNTHETIC: How many made-up rocket launches will there be in January 2027?",
+  "status": "open",
+  "published_at": "2026-12-14T08:00:00Z",
+  "open_time": "2026-12-14T08:00:00Z",
+  "scheduled_close_time": "2026-12-14T11:00:00Z",
+  "scheduled_resolve_time": "2027-01-31T12:00:00Z",
+  "nr_forecasters": 4321,
+  "forecasts_count": 9876,
+  "projects": {
+    "tournament": [{"id": 88001, "slug": "minibench-2026-12-14", "name": "SYNTHETIC MiniBench"}],
+    "default_project": {"id": 88001, "visibility": "normal"}
+  },
+  "question": {
+    "id": 6004,
+    "title": "SYNTHETIC: How many made-up rocket launches will there be in January 2027?",
+    "type": "discrete",
+    "status": "open",
+    "unit": "launches",
+    "open_lower_bound": false,
+    "open_upper_bound": true,
+    "scaling": {
+      "range_min": 0.5,
+      "range_max": 10.5,
+      "zero_point": null,
+      "inbound_outcome_count": 10,
+      "nominal_min": 1.0,
+      "nominal_max": 10.0,
+      "continuous_range": null
+    },
+    "description": "SYNTHETIC background: the made-up launch site had between two and six launches a month this year.",
+    "resolution_criteria": "SYNTHETIC criteria: resolves as the number of launches the made-up launch site lists for January 2027.",
+    "fine_print": "SYNTHETIC fine print: a scrubbed launch does not count.",
+    "open_time": "2026-12-14T08:00:00Z",
+    "scheduled_close_time": "2026-12-14T11:00:00Z",
+    "scheduled_resolve_time": "2027-01-31T12:00:00Z",
+    "question_weight": 1.0,
+    "aggregations": {"unweighted": {"latest": {"centers": [0.8123], "forecaster_count": 4321}}},
+    "my_forecasts": {"history": [], "latest": null},
+    "forecasts": [{"note": "SYNTHETIC-CROWD", "values": [0.8123]}]
+  }
+}

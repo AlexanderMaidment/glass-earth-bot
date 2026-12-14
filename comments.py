@@ -86,8 +86,9 @@ KEY_LIKE = re.compile(
     r"|\b(?:Token|Bearer) [A-Za-z0-9._-]{20,}"
 )
 REMOVED = "[removed: key-like string]"
-# Environment variables whose values are secrets, by name.
-SECRET_NAME = re.compile(r"KEY|TOKEN|SECRET|PASSWORD", re.IGNORECASE)
+# Environment variables whose values are secrets, by name. A client ID (ASKNEWS_CLIENT_ID) goes
+# with its secret, so it is hidden too.
+SECRET_NAME = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|CLIENT_ID", re.IGNORECASE)
 # A shorter value is too likely to occur by chance in a comment.
 SECRET_MIN_CHARACTERS = 12
 

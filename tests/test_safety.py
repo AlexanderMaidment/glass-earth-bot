@@ -151,6 +151,9 @@ class WorkflowGateTests(unittest.TestCase):
             body = text(path)
             if "secrets.OPENROUTER_API_KEY" not in body:
                 continue
+            # The shadow has its own group and caps, checked in test_shadow_workflow.py.
+            if path.name == "shadow_loop.yaml":
+                continue
             group = "glass-earth-forecast" if path.name == "run_bot_on_tournament.yaml" else "glass-earth-model-spend"
             self.assertIn(f"group: {group}", body, path.name)
             self.assertIn("cancel-in-progress: false", body, path.name)

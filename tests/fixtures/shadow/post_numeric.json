@@ -1,0 +1,48 @@
+{
+  "_synthetic": "SYNTHETIC FIXTURE. An invented post shaped like the Metaculus /api/posts/{id}/ answer for a MiniBench numeric question. Nothing here was observed. The crowd's view (CROWD_MARKERS in tests/shadow_fakes.py) sits at several depths; no shadow card may hold it.",
+  "id": 603,
+  "title": "SYNTHETIC: How many tonnes of made-up ore will the made-up mine ship in January 2027?",
+  "status": "open",
+  "published_at": "2026-12-14T08:00:00Z",
+  "open_time": "2026-12-14T08:00:00Z",
+  "scheduled_close_time": "2026-12-14T11:00:00Z",
+  "scheduled_resolve_time": "2027-01-31T12:00:00Z",
+  "nr_forecasters": 4321,
+  "forecasts_count": 9876,
+  "projects": {
+    "tournament": [{"id": 88001, "slug": "minibench-2026-12-14", "name": "SYNTHETIC MiniBench"}],
+    "default_project": {"id": 88001, "visibility": "normal"}
+  },
+  "question": {
+    "id": 6003,
+    "title": "SYNTHETIC: How many tonnes of made-up ore will the made-up mine ship in January 2027?",
+    "type": "numeric",
+    "status": "open",
+    "unit": "SYNTHETIC tonnes",
+    "open_lower_bound": true,
+    "open_upper_bound": false,
+    "scaling": {
+      "range_min": 10.0,
+      "range_max": 90.0,
+      "zero_point": null,
+      "inbound_outcome_count": 200,
+      "nominal_min": null,
+      "nominal_max": null,
+      "continuous_range": null
+    },
+    "description": "SYNTHETIC background: the made-up mine shipped between 20 and 60 tonnes a month this year.",
+    "resolution_criteria": "SYNTHETIC criteria: resolves as the tonnes the made-up mine reports for January 2027.",
+    "fine_print": "SYNTHETIC fine print: revisions after 31 January 2027 are ignored.",
+    "open_time": "2026-12-14T08:00:00Z",
+    "scheduled_close_time": "2026-12-14T11:00:00Z",
+    "scheduled_resolve_time": "2027-01-31T12:00:00Z",
+    "question_weight": 1.0,
+    "aggregations": {
+      "recency_weighted": {
+        "latest": {"centers": [0.8123], "interval_lower_bounds": [0.8123], "forecaster_count": 4321},
+        "history": [{"note": "SYNTHETIC-CROWD", "previous_forecasts": [{"centers": [0.8123]}]}]
+      }
+    },
+    "my_forecasts": {"history": [], "latest": null}
+  }
+}

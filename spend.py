@@ -45,7 +45,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator
+from typing import Any, Callable, Iterable, Iterator, Mapping
 
 logger = logging.getLogger(__name__)
 
@@ -1389,3 +1389,530 @@ def spend_log_paths(github_actions: bool | None = None) -> tuple[Path, list[Path
     if github_actions:
         return SPEND_LOG_PATH, [SPEND_LOG_PATH]
     return LOCAL_SPEND_LOG_PATH, [SPEND_LOG_PATH, LOCAL_SPEND_LOG_PATH]
+
+
+# ---------------------------------------------------------------- the shadow (A1)
+#
+# The research loop runs in shadow (agent_loop.py, shadow.py): after the live
+# path has posted on a question, the loop forecasts it too and seals what it
+# found. It posts nothing. It books against its own spend log and its own
+# caps (ShadowSpendMeter below, and the shadow caps further down), never
+# against forecasts/spend.jsonl or the live daily cap. Everything here is new
+# and nothing above calls it.
+
+# The shadow section's own imports, here so nothing above changes.
+import functools  # noqa: E402
+import unicodedata  # noqa: E402
+from collections.abc import Sequence  # noqa: E402
+
+# The run mode on every shadow spend line. It is not a forecast run mode, so
+# a shadow line can never count as a live run's spending.
+SHADOW_RUN_MODE = "shadow"
+# (rule) A five-minute prompt-cache write costs 1.25 times the input price
+# (Anthropic's pricing; OpenRouter passes it on). The shadow's worst case
+# counts every prompt token at that price, so a call is covered whatever the
+# cache does.
+CACHE_WRITE_SHARE = Decimal("1.25")
+# (rule) PT-A: the loop may spend at most US$1.50 on a question.
+SHADOW_QUESTION_CAP_USD = Decimal("1.50")
+
+
+class QuestionCapReached(SpendCapReached):
+    """A shadow call was refused: no question was running, or it could take its question past the question cap."""
+
+
+def worst_case_cached_call_cost(
+    model: str,
+    prompt_tokens: int,
+    max_output_tokens: int,
+    max_searches: int = 0,
+) -> Decimal:
+    """
+    The most one call can cost when every prompt token may be a cache write:
+    the prompt at CACHE_WRITE_SHARE times the input price, every output
+    token, every search. Never less than worst_case_call_cost.
+    """
+    price = price_for(model)
+    prompt_price, completion_price = price.per_token(prompt_tokens)
+    cost = (
+        Decimal(prompt_tokens) * prompt_price * CACHE_WRITE_SHARE
+        + Decimal(max_output_tokens) * completion_price
+    )
+    if max_searches:
+        cost += Decimal(max_searches) * price.web_search
+    return cost
+
+
+# ------------------------------------------------------------------ the shadow's input bound
+#
+# A true bound of the input tokens a shadow model call sends, for its
+# reservation (only the results search_web reads stay an estimate, in
+# web_tools.py). A text counts the UTF-8 bytes of its largest form, raw or in
+# a Unicode normal form: a tokenizer that works on those bytes makes at most
+# one token a byte (proven for byte-level BPE and SentencePiece; an estimate
+# for the loop model's own tokenizer, which is not public). Each message adds
+# a framing, and a tool list adds the provider's tool-use prompt. After a
+# call, measured_input reads the input count the provider reported, and gives
+# it only when the reported cost shows which tokens it holds.
+
+# (e) The most input tokens one message's framing adds (its role and block markers), over its JSON.
+MESSAGE_FRAMING_TOKENS = 20
+# (e) The provider's tool-use system prompt: twice the largest figure Anthropic gives, 530 tokens (rule: its
+# documentation).
+TOOL_PROMPT_TOKENS = 1000
+# (c) The most UTF-8 bytes one character takes, raw or in a normal form: U+FDFA in NFKD.
+MAX_CHAR_BYTES = 33
+# (c) 1 - 1/1.25 and 1/1.25: reading "iv"'s shares of the cached count and of the cost gap (measured_input).
+UNREPORTED_CACHED_SHARE = Decimal("0.2")
+UNREPORTED_GAP_SHARE = Decimal("0.8")
+# (e) A count under one token for 8 bytes of the request is not a count of it (G3, measured_input). English
+# runs about 4.34 bytes a token on the stand-in tokenizer (m).
+BYTES_PER_TOKEN_FLOOR = 8
+# The Unicode normal forms a text may reach a tokenizer in, besides its raw form.
+FORMS = ("NFC", "NFD", "NFKC", "NFKD")
+
+
+@functools.lru_cache(maxsize=65536)
+def char_bound(character: str) -> int:
+    """(c) The most UTF-8 bytes one character takes raw or in a normal form (33 at most, U+FDFA)."""
+    sizes = [len(character.encode("utf-8", "surrogatepass"))]
+    sizes += [len(unicodedata.normalize(form, character).encode("utf-8", "surrogatepass")) for form in FORMS]
+    return max(sizes)
+
+
+def max_form_bytes(text: str) -> int:
+    """
+    M(text): len(text) when text.isascii(), else the sum of char_bound over
+    its characters. Composing characters never adds bytes (c: every
+    canonical pair), so M is at least the UTF-8 bytes of the whole text raw
+    and in each normal form, and so at least its tokens on a tokenizer that
+    makes at most one token a byte.
+    """
+    if text.isascii():
+        return len(text)
+    return sum(char_bound(character) for character in text)
+
+
+def message_bound(message: Mapping[str, Any]) -> int:
+    """
+    The most input tokens one message adds: M of its JSON
+    (ensure_ascii=False, default=str), each tool call's function.arguments
+    again as json.dumps(arguments, ensure_ascii=True), and
+    MESSAGE_FRAMING_TOKENS. A provider may render the arguments escaped (c:
+    6 bytes a CJK character against 3), so both renderings count.
+    """
+    escaped = 0
+    for call in message.get("tool_calls") or ():
+        function = call.get("function") if isinstance(call, Mapping) else getattr(call, "function", None)
+        arguments = function.get("arguments") if isinstance(function, Mapping) else getattr(function, "arguments", None)
+        if arguments is not None:
+            # A JSON string in every call the loop sends; anything else counts too, which only adds.
+            escaped += len(json.dumps(arguments, ensure_ascii=True, default=str))
+    return max_form_bytes(json.dumps(message, ensure_ascii=False, default=str)) + escaped + MESSAGE_FRAMING_TOKENS
+
+
+def tools_bound(schemas: Sequence[Mapping[str, Any]]) -> int:
+    """
+    The most input tokens a tool list adds: 0 with no schemas; else the
+    larger of M(their JSON) and the length of their ASCII-escaped JSON,
+    MESSAGE_FRAMING_TOKENS a tool and TOOL_PROMPT_TOKENS.
+    """
+    if not schemas:
+        return 0
+    raw = json.dumps(list(schemas), ensure_ascii=False, default=str)
+    escaped = json.dumps(list(schemas), ensure_ascii=True, default=str)
+    return max(max_form_bytes(raw), len(escaped)) + MESSAGE_FRAMING_TOKENS * len(schemas) + TOOL_PROMPT_TOKENS
+
+
+def prompt_bound(prompt: Any) -> int:
+    """
+    The most input tokens a SendOnceLlm prompt (a string or a list of
+    messages) holds: M of its JSON (ensure_ascii=False, default=str) and
+    MESSAGE_FRAMING_TOKENS times max(2, n + 1), n the number of messages (1
+    for a string, which goes out as one user message). Never through
+    metered_llm._prompt_text: ASCII escapes shrink M (c: U+FDFA becomes 6
+    bytes, not 33).
+    """
+    messages = len(prompt) if isinstance(prompt, (list, tuple)) else 1
+    text = json.dumps(prompt, ensure_ascii=False, default=str)
+    return max_form_bytes(text) + MESSAGE_FRAMING_TOKENS * max(2, messages + 1)
+
+
+def g3_bytes(request: Sequence[Mapping[str, Any]]) -> int:
+    """
+    G3's measure: the UTF-8 bytes ("surrogatepass") of json.dumps of the
+    request's non-assistant messages as sent, the system message and the
+    cache marks included (ensure_ascii=False, default=str).
+    """
+    kept = [message for message in request if message.get("role") != "assistant"]
+    return len(json.dumps(kept, ensure_ascii=False, default=str).encode("utf-8", "surrogatepass"))
+
+
+def _whole(value: Any) -> bool:
+    """A whole number from 0, not a bool."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def measured_input(
+    response: Any, *, model: str, max_tokens: int, request_bytes: int
+) -> tuple[int | None, int, str, int | None]:
+    """
+    (input tokens counted or None, reply tokens, reading, floor) for a call
+    that sent max_tokens and whose request's non-assistant messages took
+    request_bytes (g3_bytes). The floor is the count as the readings other
+    than "iv" give it: the count itself for "i" and "ii"; for "iv", which
+    pads, the largest other reading that fits the cost, else P, which is
+    never over the true input; None with no count. A tripwire reads the
+    floor, so the padding alone never trips it.
+
+    P, c, w and C are the reported prompt, cached, cache-write and completion
+    tokens. P may hold the cache reads and writes (OpenRouter's convention),
+    neither, or one of them; the reported cost at list prices (OpenRouter
+    bills list, m) shows which, to half an input token's price (rule):
+    - "i": P holds both, and is the count;
+    - "ii": P holds neither: P + c + w;
+    - "iv": no write count (w 0) but a cached count: P, UNREPORTED_CACHED_SHARE
+      of c, and UNREPORTED_GAP_SHARE of the cost gap in input tokens; at
+      least the count however P holds the reads and writes, at any read
+      price;
+    - "none": no reading fits, or a count or the cost is missing or not a
+      finite number, or P is 0 (what litellm makes of a missing P, m);
+    - "g3": the count is under one token for BYTES_PER_TOKEN_FLOOR bytes of
+      the request (G3).
+    Each reading takes P to count every uncached token, and needs P to hold
+    the reads and the writes or the cached count to be right: when P leaves
+    either out and the cached count is under the truth too, a reading can
+    count low. The reply tokens are C after a count, else max(C, max_tokens),
+    or max_tokens without C: the most the reply can add when it is sent back.
+    """
+    usage = getattr(response, "usage", None)
+    prompt, completion = getattr(usage, "prompt_tokens", None), getattr(usage, "completion_tokens", None)
+    details = getattr(usage, "prompt_tokens_details", None)
+    cached_field = getattr(details, "cached_tokens", None)
+    written_field = getattr(details, "cache_write_tokens", None)
+    cached = 0 if cached_field is None else cached_field
+    written = 0 if written_field is None else written_field
+    reported = usage_from_response(response).reported_cost
+    fallback = max(completion, max_tokens) if _whole(completion) else max_tokens
+    if not all(_whole(n) for n in (prompt, completion, cached, written)) or reported is None:
+        return None, fallback, "none", None
+    if not reported.is_finite():
+        return None, fallback, "none", None  # a NaN or infinite cost: the sums below would raise on it
+    if prompt < 1:
+        # Every request has input tokens; litellm's Usage makes a missing prompt count 0 (m), which "iv" would read.
+        return None, fallback, "none", None
+    price = price_for(model)
+    i, o = price.per_token(prompt + cached + written)
+    half = i / 2  # (rule) the tolerance
+    base = Decimal(written) * i * CACHE_WRITE_SHARE + Decimal(completion) * o
+    reads = Decimal(cached) * price.cache_read
+    g_in = reported - (Decimal(prompt - cached - written) * i + base)
+    g_ex = reported - (Decimal(prompt) * i + base)
+    inclusive_fits = prompt >= cached + written
+    readings: list[tuple[int, str]] = []
+    if inclusive_fits and abs(g_in - reads) <= half:
+        readings.append((prompt, "i"))  # P holds the reads and writes
+    if abs(g_ex - reads) <= half:
+        readings.append((prompt + cached + written, "ii"))  # P holds neither
+    # A third reading, "iii" (P + w when the gap from the list cost lies
+    # between -i/2 and 0.5 c i + i/2, for a read price up to half the input
+    # price), is left out: when P holds the reads but not the writes and the
+    # write count is under the truth, it counts low by the writes missing,
+    # with the cost at list and the cached count right (c: P 45,000, c 40,000
+    # and w 1 against 5,000 written gives 45,001 against 50,000). Without it,
+    # such a call gives no count and its next bound stays on bytes.
+    if written == 0 and _whole(cached_field) and g_in >= -half:
+        extra = UNREPORTED_CACHED_SHARE * cached + UNREPORTED_GAP_SHARE * max(g_in, ZERO) / i
+        readings.append((prompt + math.ceil(extra), "iv"))  # writes not reported
+    if not readings:
+        return None, fallback, "none", None
+    counted, name = max(readings)
+    if counted * BYTES_PER_TOKEN_FLOOR < request_bytes:
+        return None, fallback, "g3", None  # under one token for 8 bytes (e): not a count of this text
+    # P is under the count however P holds the reads and writes, as each reading takes it to count every uncached
+    # token; "i" and "ii" are the count when they fit the cost.
+    floor = max([value for value, reading in readings if reading != "iv"], default=prompt)
+    return counted, completion, name, floor
+
+
+class ShadowSpendMeter(SpendMeter):
+    """
+    The shadow's meter. Its cap is the run budget (shadow.py works it out from
+    the shadow's own daily and total caps), it reads and writes only its own
+    log, and it adds the question cap: every call is made inside a running
+    question (shadow_question), and a call whose worst case could take that
+    question past the cap is refused before it is made (QuestionCapReached).
+    A call outside a question is refused too.
+
+    The run budget does not start again at midnight (refresh_day does
+    nothing): a run is held to the budget it started with.
+
+    The shadow never rests a model (rest_state gives None): a failed call
+    is booked whole, and the question cap and the run budget are the limits
+    on what failed calls can book.
+    """
+
+    def __init__(
+        self,
+        *,
+        run_budget: Decimal,
+        log_path: Path,
+        question_cap: Decimal = SHADOW_QUESTION_CAP_USD,
+        at_once: int = 1,
+        clock: Callable[[], datetime] = _now,
+        dry_run: bool = False,
+    ) -> None:
+        for amount in (run_budget, question_cap):
+            if not isinstance(amount, Decimal) or not amount.is_finite() or amount < ZERO:
+                raise ValueError("The run budget and the question cap must be Decimal amounts, zero or more")
+        if isinstance(at_once, bool) or not isinstance(at_once, int) or at_once < 1:
+            raise ValueError("at_once must be a whole number from 1")
+        super().__init__(
+            cap=run_budget,
+            reserve=ZERO,
+            log_path=log_path,
+            read_paths=[log_path],
+            run_mode=SHADOW_RUN_MODE,
+            dry_run=dry_run,
+            clock=clock,
+            side_allowance=None,
+        )
+        self.question_cap = question_cap
+        self.max_questions_at_once = at_once
+
+    def refresh_day(self) -> None:
+        """Nothing: the run budget is the run's, whatever the UTC day (the base class would start it again)."""
+        return None
+
+    def rest_state(self, model: str) -> str | None:
+        """
+        None, always. The live rule (FAILED_CALL_SHARE) rests a model once
+        failed calls have booked a quarter of a day's cap. Here the cap is
+        one run's budget, as little as one question's cap, and a quarter of
+        that can be less than one failed call's worst case: one failed call
+        would then refuse the question's next calls, its forecast included.
+        """
+        return None
+
+    def _own_hold(self) -> QuestionHold | None:
+        tag = current_question.get()
+        if tag is None:
+            return None
+        return self._holds.get(_tag_key(tag))
+
+    def _ensure_affordable(self, amount: Decimal, model: str, purpose: str) -> Decimal:
+        hold = self._own_hold()
+        if hold is None:
+            self._record_refusal(amount, model, purpose)
+            raise QuestionCapReached(
+                f"Refused a {purpose} call to {price_key(model)}: the shadow makes calls only inside a running question."
+            )
+        if hold.booked + hold.in_flight + amount > self.question_cap:
+            self._record_refusal(amount, model, purpose)
+            left = max(ZERO, self.question_cap - hold.booked - hold.in_flight)
+            raise QuestionCapReached(
+                f"Refused a {purpose} call to {price_key(model)}: it could cost up to "
+                f"US${money_display(amount)}, and its question has US${money_display(left)} left of its "
+                f"US${money_display(self.question_cap)} cap."
+            )
+        return super()._ensure_affordable(amount, model, purpose)
+
+    @contextmanager
+    def shadow_question(self, tag: QuestionTag) -> Iterator[None]:
+        """
+        Held while the loop works on one question. It starts only when the
+        whole question cap fits in what is left of the run budget, after what
+        is spent, in flight and held by the questions already running; the
+        check and the registration happen together, under the lock.
+        """
+        with self._lock:
+            if len(self._holds) >= self.max_questions_at_once:
+                raise QuestionCapReached(
+                    f"At most {self.max_questions_at_once} questions run at once in the shadow."
+                )
+            committed = self.counted_today + self.in_flight + self.held
+            if committed + self.question_cap > self.cap:
+                raise QuestionCapReached(
+                    f"The shadow's run budget has US${money_display(max(ZERO, self.cap - committed))} left, "
+                    f"under one question's US${money_display(self.question_cap)} cap."
+                )
+            token = current_question.set(tag)
+            running = self.question_running(
+                reservation=self.question_cap, worst_case=self.question_cap, whole=True
+            )
+            try:
+                running.__enter__()
+            except BaseException:
+                current_question.reset(token)
+                raise
+        try:
+            yield
+        finally:
+            try:
+                running.__exit__(None, None, None)
+            finally:
+                current_question.reset(token)
+
+    def question_room(self) -> Decimal:
+        """What the current question may still spend: its cap less what it has booked and has in flight."""
+        hold = self._own_hold()
+        if hold is None:
+            return ZERO
+        return max(ZERO, self.question_cap - hold.booked - hold.in_flight)
+
+    def held_worst_case(self) -> Decimal:
+        """What the running questions may still spend at most: each one's cap not yet booked or in flight."""
+        with self._lock:
+            return self.held
+
+    def unbilled_worst_case(self) -> Decimal:
+        """
+        What the running questions may still add to the provider's bill at most: each one's cap not yet
+        booked, its calls in flight included. A call in flight is not billed yet, so a credit report
+        does not show it.
+        """
+        with self._lock:
+            return self.held + self.in_flight
+
+    def settle(self, reservation: Reservation, usage: CallUsage) -> Decimal | None:
+        """
+        As the base meter books a call, except where the cost is no bound: a
+        cost worked out from the tokens (no reported cost came back), which
+        holds only when P counts the cache reads and writes, and a reported
+        cost that is not a finite amount of zero or more. Such a call books
+        as unknown, at its reservation (its worst case), so the question cap
+        stays a bound whatever the cache did and however P is counted, and a
+        NaN never reaches the totals.
+        """
+        cost, source = cost_of_call(reservation.model, usage)
+        if source == "calculated_from_tokens" or (cost is not None and (not cost.is_finite() or cost < ZERO)):
+            self._finish(reservation, None, "unknown", outcome="ok", usage=usage)
+            return None
+        self._finish(reservation, cost, source, outcome="ok", usage=usage)
+        return cost
+
+    def settle_fixed(self, reservation: Reservation, cost: Decimal, *, source: str = "fixed_price") -> None:
+        """Books a call at a set price (a search priced by the call, not by tokens)."""
+        if not isinstance(cost, Decimal) or not cost.is_finite() or cost < ZERO:
+            raise ValueError("A fixed price must be a Decimal amount, zero or more")
+        self._finish(reservation, cost, source, outcome="ok", usage=CallUsage(None, None, None, None))
+
+
+# ------------------------------------------------------------------ the shadow's own caps
+#
+# Separate from the live daily cap (CAP_ENV), and read separately. The
+# cards job (shadow.py) turns them into one run's budget, from the shadow's
+# own spend log on the shadow-log branch, never forecasts/spend.jsonl.
+
+SHADOW_DAILY_CAP_ENV = "GLASS_EARTH_SHADOW_DAILY_CAP_USD"
+SHADOW_TOTAL_CAP_ENV = "GLASS_EARTH_SHADOW_TOTAL_CAP_USD"
+SHADOW_UNTIL_ENV = "GLASS_EARTH_SHADOW_UNTIL_UTC"
+# The shadow spend lines that book money: each model call, and what the
+# record job books for a run whose loop job was lost (the rest of its budget).
+SHADOW_SPEND_EVENTS = frozenset({"model_call", "run_lost"})
+
+
+class ShadowCapSettingError(ValueError):
+    """A shadow cap setting the shadow cannot use, so the job stops."""
+
+
+@dataclass(frozen=True)
+class ShadowCaps:
+    """
+    The shadow's caps: `daily` a UTC day and `total` over every shadow run,
+    both only through the UTC day `until_utc_day`. Unset or 0.00 means
+    nothing starts, and so does an end day that is unset or past.
+    """
+
+    daily: Decimal
+    total: Decimal
+    until_utc_day: str | None
+
+    def for_day(self, day: str) -> tuple[Decimal, Decimal]:
+        """(daily, total) on a UTC day written YYYY-MM-DD: (0, 0) when the end day is unset or past."""
+        if self.until_utc_day is None or _as_date(day) > _as_date(self.until_utc_day):
+            return ZERO, ZERO
+        return self.daily, self.total
+
+
+def _shadow_amount(raw: str | None, name: str) -> Decimal:
+    # GitHub passes an unset repository variable as an empty string.
+    if raw is None or raw.strip() == "":
+        return ZERO
+    try:
+        amount = amount_setting(raw, name)
+    except ValueError as error:
+        raise ShadowCapSettingError(str(error)) from None
+    if amount < ZERO:
+        raise ShadowCapSettingError(f"{name} cannot be negative, but it is {raw!r}.")
+    return amount
+
+
+def shadow_caps_from_env(environ: Mapping[str, str] | None = None) -> ShadowCaps:
+    """The shadow's caps from the repository variables. Unset is 0.00; a bad value stops the job."""
+    environ = os.environ if environ is None else environ
+    daily = _shadow_amount(environ.get(SHADOW_DAILY_CAP_ENV), SHADOW_DAILY_CAP_ENV)
+    total = _shadow_amount(environ.get(SHADOW_TOTAL_CAP_ENV), SHADOW_TOTAL_CAP_ENV)
+    raw_until = environ.get(SHADOW_UNTIL_ENV)
+    until: str | None = None
+    if raw_until is not None and raw_until.strip() != "":
+        text = raw_until.strip()
+        try:
+            if not _UTC_DAY_TEXT.fullmatch(text):
+                raise ValueError(text)
+            until = _as_date(text).isoformat()
+        except ValueError:
+            raise ShadowCapSettingError(
+                f"{SHADOW_UNTIL_ENV} must be a date written YYYY-MM-DD (the last UTC day the shadow may "
+                f"spend), but it is {raw_until!r}. Leave it unset to start nothing."
+            ) from None
+    return ShadowCaps(daily=daily, total=total, until_utc_day=until)
+
+
+def shadow_spent(lines: Iterable[Any], *, day: str | None) -> Decimal:
+    """
+    What shadow spend lines book: the cap basis of each model_call and
+    run_lost line, on the UTC day `day` (YYYY-MM-DD) or on every day (None).
+    It errs high: an amount that cannot be read counts as one question's cap
+    (SHADOW_QUESTION_CAP_USD), and a line whose day cannot be read counts on
+    every day.
+    """
+    total = ZERO
+    for line in lines:
+        if not isinstance(line, Mapping) or line.get("event") not in SHADOW_SPEND_EVENTS:
+            continue
+        line_day = line.get("utc_day")
+        readable_day = isinstance(line_day, str) and _UTC_DAY_TEXT.fullmatch(line_day) is not None
+        if day is not None and readable_day and line_day != day:
+            continue
+        try:
+            amount = to_decimal(line.get("cap_basis_usd"))
+        except (TypeError, ValueError, ArithmeticError):
+            amount = SHADOW_QUESTION_CAP_USD
+        if not amount.is_finite() or amount < ZERO:
+            amount = SHADOW_QUESTION_CAP_USD
+        total += amount
+    return total
+
+
+def shadow_run_budget(
+    caps: ShadowCaps,
+    *,
+    spent_today: Decimal,
+    spent_total: Decimal,
+    n_due: int,
+    today: str,
+    question_cap: Decimal = SHADOW_QUESTION_CAP_USD,
+) -> Decimal:
+    """
+    One shadow run's budget: the least of what the daily cap and the total
+    cap have left and the question cap for each due card. Under one question
+    cap it is 0.00: a run that cannot finish one question starts none.
+    """
+    daily, total = caps.for_day(today)
+    if n_due < 1:
+        return ZERO
+    budget = min(daily - spent_today, total - spent_total, Decimal(n_due) * question_cap)
+    if budget < question_cap:
+        return ZERO
+    return budget
