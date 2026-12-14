@@ -1625,7 +1625,8 @@ def build_records(
             "reasoning": reasoning,
             "research_notes": notes if first else None,
         }
-        records.append(_fit(record))
+        # Before _fit, which measures the record in UTF-8; the seal does it again for whatever it is given.
+        records.append(_fit(shadow_seal.without_surrogates(record)))
     return records
 
 

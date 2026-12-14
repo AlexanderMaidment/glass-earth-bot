@@ -54,6 +54,7 @@ KEY_BYTES = 32
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 _SALT_HEX = re.compile(r"[0-9a-f]{%d}" % (2 * SALT_BYTES))
 _KEY_TEXT = re.compile(r"[A-Za-z0-9+/_-]+={0,2}")
+_SURROGATE = re.compile("[\ud800-\udfff]")
 
 
 class ShadowSealError(ValueError):
@@ -106,15 +107,33 @@ def box_key(shared: bytes, ephemeral_public: bytes, recipient_public: bytes) -> 
     ).derive(shared)
 
 
+def without_surrogates(value: Any) -> Any:
+    """
+    The value with every string in it, keys too, fit for UTF-8. A JSON escape can carry half of a UTF-16 pair
+    into the model's text or a tool call, and canonical_json cannot encode one. Two halves that are a pair
+    become their character; a half alone becomes U+FFFD. A string that holds none is returned as it is.
+    """
+    if isinstance(value, str):
+        if _SURROGATE.search(value) is None:
+            return value
+        return value.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+    if isinstance(value, Mapping):
+        return {without_surrogates(key): without_surrogates(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [without_surrogates(item) for item in value]
+    return value
+
+
 def seal_shadow_record(record: Mapping[str, Any], public_key: X25519PublicKey, *, now: datetime) -> Sealed:
     """
     Seal one shadow record to the public key. The record gets a fresh salt
     (and recorded_at_utc from `now` if it has none); the sealed line shows
-    only SEALED_LINE_FIELDS, with ledger_version "shadow-1".
+    only SEALED_LINE_FIELDS, with ledger_version "shadow-1". No lone
+    surrogate stops a record being sealed (without_surrogates).
     """
     if not isinstance(public_key, X25519PublicKey):
         raise ShadowSealError("The shadow seals only to an X25519 public key")
-    sealed_record = dict(record)
+    sealed_record = without_surrogates(record)
     sealed_record["ledger_version"] = SHADOW_LEDGER_VERSION
     if not sealed_record.get("recorded_at_utc"):
         sealed_record["recorded_at_utc"] = utc_text(now)

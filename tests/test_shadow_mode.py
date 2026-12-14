@@ -225,6 +225,25 @@ class ResearchingModel(ScriptedModel):
         return Reply(calls=[search(), fetch()], seconds=self.seconds)
 
 
+class RealSearchBox(FakeToolBox):
+    """FakeToolBox whose search_web and fetch_page go through the real tools first, on fakes of their own."""
+
+    async def run(self, call, *, deadline, keep):
+        async def no_search(model, prompt, *, route, meter, purpose, max_tokens):
+            return web_tools.SearchAnswer(text=f"SYNTHETIC answer to {prompt[-80:]}", hits=[], cost_usd=Decimal("0"))
+
+        async def no_host(host):
+            raise OSError("SYNTHETIC: no host is looked up")
+
+        box = web_tools.WebToolBox(
+            search=web_tools.WebSearch(meter=self.meter, call=no_search), news=None,
+            fetcher=web_tools.Fetcher(resolve=no_host, client=None, clock=asyncio.get_running_loop().time),
+            python_status=SandboxStatus(on=False, why="SYNTHETIC off"), python_gate=asyncio.Semaphore(1), secrets=(),
+            boundary="0123456789ab",
+        )
+        return await box.run(call, deadline=deadline, keep=keep)
+
+
 class PromptCatcher(ShadowForecaster):
     """The shadow forecaster with its final turn replaced: it keeps each live prompt and answers it."""
 
@@ -2052,6 +2071,78 @@ class Records(ShadowCase):
         [line] = shadow.status_lines(outcome, run_id=RUN_ID, seals={}, recorded_at="2026-12-14T09:00:00Z")
         self.assertEqual((line["status"], line["stop_reason"], line["seal_sha256"], line["cost_usd"]),
                          ("not_started", "credit_floor", None, "0"))
+
+    def opened_records(self):
+        boxes = {line["seal_sha256"]: line["box"] for line in self.out_lines(shadow.BOXES_FILE)}
+        return {line["question_id"]: shadow_seal.open_shadow_box(line["seal_sha256"], boxes[line["seal_sha256"]],
+                                                                 SEAL_KEY)
+                for line in self.out_lines(shadow.SEALED_FILE)}
+
+    def test_a_lone_surrogate_never_stops_a_record_being_sealed(self):
+        """
+        L9: half of a UTF-16 pair has no UTF-8 form, and JSON may carry one as an escape. With one in each place
+        the model's words reach a record from (SYNTHETIC), the question still ends completed, with a seal for
+        every id, and the box opens: the half is U+FFFD there, and two halves that are a pair are the character.
+        """
+        half = "cut \ud83d here, \udc00 there, a pair \ud83d\ude00."
+        mended = "cut \ufffd here, \ufffd there, a pair \U0001F600."
+        thinking = [{"type": "reasoning.text", "text": half, "signature": half, "format": "anthropic-claude-v1",
+                     "index": 0}]
+        places = {
+            "notes": ([Reply(text=half)], None, ("research_notes",)),
+            "notes beside a call": ([Reply(text=half, calls=[search()]), Reply(text="SYNTHETIC.")], None,
+                                    ("research_notes",)),
+            "arguments as JSON escapes": ([Reply(calls=[search(half)]), Reply(text="SYNTHETIC.")], None, ()),
+            "arguments as they are": ([Reply(calls=[("search_web", json.dumps({"query": half}, ensure_ascii=False))]),
+                                       Reply(text="SYNTHETIC.")], None, ("tool_log",)),
+            "arguments that are not JSON": ([Reply(calls=[("search_web", half)]), Reply(text="SYNTHETIC.")], None,
+                                            ("tool_log",)),
+            "an address": ([Reply(calls=[fetch(f"https://www.example.org/{half}")]), Reply(text="SYNTHETIC.")], None,
+                           ()),
+            "a tool's name": ([Reply(calls=[(half, {"query": "x"})]), Reply(text="SYNTHETIC.")], None, ()),
+            "reasoning": ([Reply(calls=[search()], reasoning_details=thinking), Reply(text="SYNTHETIC.")], None, ()),
+            "the final answer": ([Reply(text="SYNTHETIC.")],
+                                 lambda prompt, n: Reply(text=f"{half}\n{live_answer(prompt)}"), ("reasoning",)),
+        }
+        for name in ("binary", "multiple_choice", "numeric", "conditional"):
+            for place, (research, final, fields) in places.items():
+                with self.subTest(question=name, place=place):
+                    self.fresh()
+                    self.full_run((name,), ScriptedModel(list(research), final=final), toolbox=RealSearchBox)
+                    lines = self.out_lines(shadow.STATUS_FILE)
+                    self.assertEqual([line["status"] for line in lines], ["completed"] * len(IDS[name]))
+                    records = self.opened_records()
+                    self.assertEqual(sorted(records), sorted(IDS[name]))
+                    first = records[lines[0]["question_id"]]
+                    for field in fields:
+                        text = json.dumps(first[field], ensure_ascii=False)
+                        self.assertIn(mended, text)
+                    self.assertEqual(shadow.record_gate(self.out, self.plan()), [])
+
+    def test_only_a_lone_surrogate_changes_a_sealed_record(self):
+        """Every other record seals to the bytes it did before: the hash of what was given, and its own salt."""
+        plain = {"question_id": 6001, "reasoning": "SYNTHETIC \u00e9 \U0001F600 \ufffd \x00 \ufeff", "seconds": 1.5,
+                 "tool_log": [{"name": "search_web", "ok": True}], "final_forecast": None, "n": [1, None, False]}
+        sealed = shadow_seal.seal_shadow_record(plain, SEAL_KEY.public_key(), now=NOW)
+        given = {**plain, "ledger_version": "shadow-1", "recorded_at_utc": sealed.record["recorded_at_utc"],
+                 "salt": sealed.record["salt"]}
+        self.assertEqual(sealed.line["seal_sha256"], sealed_ledger.sha256_hex(sealed_ledger.canonical_json(given)))
+        # In a key, in a list in a list, and alone: wherever it is, the record still seals and opens.
+        broken = {"question_id": 6001, "a\ud800": {"b": [["\udfff"], ("\ud800", 1)]}, "c": "\ude00\ud83d"}
+        sealed = shadow_seal.seal_shadow_record(broken, SEAL_KEY.public_key(), now=NOW)
+        record = shadow_seal.open_shadow_box(sealed.line["seal_sha256"], sealed.box_line["box"], SEAL_KEY)
+        self.assertEqual((record["a\ufffd"], record["c"]), ({"b": [["\ufffd"], ["\ufffd", 1]]}, "\ufffd\ufffd"))
+        self.assertEqual(broken["c"], "\ude00\ud83d")
+
+    def test_a_long_record_full_of_surrogates_is_cut_to_size(self):
+        run = self.forecast(shadow.question_from_card(card_of("binary")), ResearchingModel())
+        run.state.notes = ["\ud800" * 200_000]
+        run.answer.reasoning = "\U0001F600\ud83d" * 100_000
+        outcome = shadow.Outcome(card=card_of("binary"), question_ids=[6001], status="completed", run=run,
+                                 started_at_utc="2026-12-14T09:00:00Z", finished_at_utc="2026-12-14T09:05:00Z")
+        [record] = shadow.build_records(outcome, outcome.card, run_url=None, code_commit=None)
+        self.assertLessEqual(len(sealed_ledger.canonical_json(record)), shadow.RECORD_BYTES)
+        self.assertEqual(set(record["research_notes"]), {"\ufffd"})
 
     def test_a_forecast_that_is_not_sealed_is_not_a_completed_question(self):
         """
