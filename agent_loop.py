@@ -275,7 +275,7 @@ class ToolBox(Protocol):
     def worst_case_usd(self, name: str) -> Decimal:
         """The most one call of this tool can cost; 0 for a free tool."""
 
-    async def run(self, call: ToolCall, *, deadline: float) -> ToolResult:
+    async def run(self, call: ToolCall, *, deadline: float, keep: Decimal) -> ToolResult:
         """Runs one call. Its result reaches the model as marked data (web_tools.as_data)."""
 
 
@@ -1015,19 +1015,24 @@ def _answer(conv: Conversation, call_id: str, text: str) -> None:
     conv.messages.append({"role": "tool", "tool_call_id": call_id, "content": text})
 
 
-async def _run_one(toolbox: ToolBox, call: ToolCall, deadline: float, clock: Callable[[], float]) -> ToolResult:
+async def _run_one(
+    toolbox: ToolBox, call: ToolCall, deadline: float, clock: Callable[[], float], keep: Decimal
+) -> ToolResult:
     started = clock()
-    result = await toolbox.run(call, deadline=deadline)
+    result = await toolbox.run(call, deadline=deadline, keep=keep)
     if not result.seconds:
         result = replace(result, seconds=max(0.0, clock() - started))
     return result
 
 
 async def _run_calls(
-    calls: list[ToolCall], toolbox: ToolBox, deadline: float, clock: Callable[[], float]
+    calls: list[ToolCall], toolbox: ToolBox, deadline: float, clock: Callable[[], float], keep: Decimal
 ) -> dict[str, ToolResult]:
-    """Runs the calls at once until the deadline. A call still running then is cancelled; one that failed says so."""
-    tasks = {call.id: asyncio.ensure_future(_run_one(toolbox, call, deadline, clock)) for call in calls}
+    """
+    Runs the calls at once until the deadline. A call still running then is cancelled; one that failed says so.
+    `keep` is what a call that pays for a second try must leave in the question's room (US$).
+    """
+    tasks = {call.id: asyncio.ensure_future(_run_one(toolbox, call, deadline, clock, keep)) for call in calls}
     try:
         if tasks:
             await asyncio.wait(list(tasks.values()), timeout=max(0.0, deadline - clock()))
@@ -1312,7 +1317,8 @@ async def _research_calls(
         paid += worst
         extra += grow
         runnable.append(call)
-    ran = await _run_calls(runnable, toolbox, research_deadline, clock)
+    keep = final_reserve_usd(floor + extra, live_prompt_tokens, n_finals, limits)
+    ran = await _run_calls(runnable, toolbox, research_deadline, clock, keep)
     for call_id, result in ran.items():
         results[call_id] = replace(result, text=clip_to_result_bytes(result.text, limits.result_bytes))
     for call in runnable:

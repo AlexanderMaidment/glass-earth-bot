@@ -446,7 +446,7 @@ class FakeToolBox:
     def worst_case_usd(self, name: str) -> Decimal:
         return self.prices.get(name, ZERO)
 
-    async def run(self, call: ToolCall, *, deadline: float) -> ToolResult:
+    async def run(self, call: ToolCall, *, deadline: float, keep: Decimal) -> ToolResult:
         self.runs.append(call)
         self.running += 1
         self.most_at_once = max(self.most_at_once, self.running)
@@ -530,7 +530,8 @@ def litellm_offline(
     The real litellm.acompletion, for forecasting-tools' models too, with nothing leaving the process:
     httpx's send is replaced (the first `drops` requests lose their connection, the rest get `body`, or
     what `body` gives for the request's JSON; a JSON text goes as it is, so a NaN in it reaches litellm
-    as a provider could send it), no host is looked up and no tokenizer is downloaded.
+    as a provider could send it; `body` may give an httpx.Response, an error status say), no host is
+    looked up and no tokenizer is downloaded.
     Yields the address of each request sent; `bodies`, when given, gets each request's JSON as sent.
     Run the call on a real event loop (asyncio.run), as litellm starts part of each call in a worker
     thread; nothing in it waits on the clock. The caller sets a SYNTHETIC OPENROUTER_API_KEY.
@@ -547,7 +548,11 @@ def litellm_offline(
         if isinstance(body, str):
             return httpx.Response(200, content=body.encode(), headers={"content-type": "application/json"},
                                   request=request)
-        return httpx.Response(200, json=body(request_json) if callable(body) else body, request=request)
+        answer = body(request_json) if callable(body) else body
+        if isinstance(answer, httpx.Response):
+            answer.request = request
+            return answer
+        return httpx.Response(200, json=answer, request=request)
 
     with mock.patch.object(general_llm, "acompletion", litellm.acompletion), \
             mock.patch.object(socket, "getaddrinfo", side_effect=AssertionError("SYNTHETIC: no host lookup")), \

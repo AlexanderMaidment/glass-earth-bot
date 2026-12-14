@@ -51,6 +51,7 @@ from decimal import Decimal
 from pathlib import Path
 from unittest import mock
 
+import forecasting_tools.ai_models.general_llm as general_llm
 import requests
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from forecasting_tools import (
@@ -76,6 +77,7 @@ import sealed_ledger
 import shadow
 import shadow_seal
 import spend
+import web_tools
 from agent_loop import LoopLimits, NoPostClient, ShadowForecaster, ShadowMustNotPost, metered_completion
 from python_tool import SandboxStatus
 from season import season_from_env
@@ -380,7 +382,8 @@ class ShadowCase(OfflineTestCase):
             out_dir=self.out,
             now_utc=now_utc,
             complete=functools.partial(metered_completion, acompletion=model),
-            toolbox_factory=factory,
+            # False: the toolbox the loop job makes itself.
+            toolbox_factory=None if toolbox is False else factory,
             credit_fetch=credit_fetch,
             python_status=SandboxStatus(on=False, why="SYNTHETIC: off in the tests"),
             runner_loop=lambda coroutine: run_virtual(coroutine, VirtualTimeLoop(start=START)),
@@ -1345,6 +1348,84 @@ class Money(ShadowCase):
         self.assertGreater(later[2], ZERO)
         # (c) 12.99 - 1.50 (7042 may still bill all of its cap) - 1.50 (7043) = 9.99 < 10.00.
         self.assertEqual(by_id[7043], ("not_started", "credit_floor"))
+
+    def searching_run(self, *statuses, names=("binary", "numeric"), turns=2, at_once=1):
+        """
+        The loop job with the toolbox it makes itself, one question at a time. Each question asks for
+        `at_once` searches in each of `turns` turns; the search requests get `statuses` in turn, then answers
+        (SYNTHETIC). Returns the status lines and each question's search outcomes, both public.
+        """
+        left = list(statuses)
+        others = self.models.acompletion
+
+        async def acompletion(messages, **kwargs):
+            if kwargs["model"] != web_tools.SEARCH_MODEL_ONLINE:
+                return await others(messages, **kwargs)
+            await asyncio.sleep(1)
+            if left:
+                status = left.pop(0)
+                if status != 200:
+                    raise StatusError(status)
+            text = "Title: SYNTHETIC news\nAddress: https://www.example.org/a\nDate: unknown\nSummary: SYNTHETIC."
+            return ScriptedModel().response(Reply(text=text, cost="0.0123"), {"model": kwargs["model"],
+                                                                              "messages": messages})
+
+        def research(n):
+            done = sum(1 for message in model.requests[-1]["messages"] if message.get("role") == "tool")
+            if done >= turns * at_once:
+                return Reply(text="SYNTHETIC notes.")
+            return Reply(calls=[search(f"SYNTHETIC query {done + i}") for i in range(at_once)])
+
+        model = ScriptedModel(then=research)
+        with mock.patch.object(general_llm, "acompletion", acompletion):
+            self.post(*lines_for(*names))
+            self.assertEqual(self.cards([load_post(name) for name in names])[0], 0)
+            self.assertEqual(self.loop(model, env=self.env(**{shadow.PARALLEL_ENV: "1"}), toolbox=False), 0)
+        lines = self.out_lines(shadow.STATUS_FILE)
+        outcomes = {line["question_id"]: [] for line in lines}
+        for line in self.out_lines(shadow.SPEND_FILE):
+            if line.get("purpose") == web_tools.SEARCH_PURPOSE:
+                outcomes.setdefault(line["question_id"], []).append(line["outcome"])
+        return lines, outcomes
+
+    def test_a_refused_search_leaves_the_other_questions_their_search(self):
+        """L8: the first question's search meets 401, 402, 403 or 429; the second question's search still works."""
+        failed = "failed (StatusError)"
+        for status, first, off in ((401, [failed], 401), (402, [failed], 402), (403, [failed, "ok"], None),
+                                   (429, [failed, "ok", "ok"], None)):
+            with self.subTest(status):
+                self.fresh()
+                lines, outcomes = self.searching_run(status)
+                self.assertEqual([line["status"] for line in lines], ["completed", "completed"])
+                self.assertEqual(outcomes, {6001: first, 6003: ["ok", "ok"]})
+                # The public line says whose search went off, and by which status.
+                self.assertEqual([line["search_off"] for line in lines], [off, None])
+                self.assertEqual(self.record(), 0)
+                self.assertEqual([(line["question_id"], line["search_off"]) for line in self.log(shadow.STATUS_FILE)],
+                                 [(6001, off), (6003, None)])
+
+    def test_searches_that_only_meet_429_leave_the_forecast_its_money(self):
+        """L8: every search of every turn is rate limited; the retries never take what the forecast needs."""
+        for name, ids in (("binary", 1), ("conditional", 4)):
+            with self.subTest(name):
+                self.fresh()
+                lines, outcomes = self.searching_run(*[429] * 100, names=(name,), turns=8, at_once=6)
+                self.assertEqual([line["status"] for line in lines], ["completed"] * ids)
+                self.assertEqual([line["search_off"] for line in lines], [None] * ids)
+                # A conditional's spend lines carry its own id, not a part's.
+                self.assertGreater(len(outcomes[6010 if ids == 4 else 6001]), 2)
+                self.assertLessEqual(Decimal(lines[0]["cost_usd"]), Decimal("1.50"))
+
+    def test_a_question_that_fails_still_says_its_search_went_off(self):
+        class Refused(FakeToolBox):
+            search_off = 402
+
+        model = ResearchingModel(final=lambda prompt, n: Reply(error=StatusError(500)))
+        _, [outcome], _ = self.run_cards([binary_card(1, NOW + timedelta(hours=3))], model,
+                                         factory=lambda meter: lambda: Refused(meter))
+        self.assertEqual(outcome.status, "failed")
+        for status_line in shadow.status_lines(outcome, run_id=RUN_ID, seals={}, recorded_at="2026-12-14T09:00:00Z"):
+            self.assertEqual(status_line["search_off"], 402)
 
     def test_402_stops_for_the_day_and_429_pauses_ten_minutes(self):
         # 429: the question fails, and no question starts for 10 minutes (e).

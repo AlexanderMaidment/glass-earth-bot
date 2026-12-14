@@ -46,6 +46,7 @@ from spend import (
     prompt_bound,
     worst_case_cached_call_cost,
 )
+from virtual_time import run_virtual
 from test_shadow_meter import STAND_IN_SAMPLES
 from web_tools import (
     BLOCK_STATUSES,
@@ -213,7 +214,7 @@ class WebCase(OfflineTestCase):
                     boundary=BOUNDARY,
                     **extra,
                 )
-                return await box.run(call, deadline=1e9), box
+                return await box.run(call, deadline=1e9, keep=Decimal("0")), box
 
         (result, box) = asyncio.run(go())
         return result, web, box
@@ -1457,7 +1458,7 @@ class Search(WebCase):
 
         async def go():
             with meter.shadow_question(TAG):
-                return await search.search("SYNTHETIC harvest 2026")
+                return await search.search("SYNTHETIC harvest 2026", deadline=1e9, keep=Decimal("0"))
 
         result = asyncio.run(go())
         self.assertTrue(result.ok, result.text)
@@ -1576,16 +1577,10 @@ class Search(WebCase):
         self.assertEqual(parse_hits(free_form), [])
 
     def test_search_failures_and_a_query_naming_metaculus(self):
-        stopped = FakeSearch(error=StatusError(429))
-        search = WebSearch(meter=self.meter(), call=stopped)
-        first = asyncio.run(search.search("SYNTHETIC"))
-        second = asyncio.run(search.search("SYNTHETIC again"))
-        self.assertEqual((first.kind, second.kind), ("off", "off"))
-        self.assertEqual(len(stopped.prompts), 1)
         failing = FakeSearch(error=RuntimeError("SYNTHETIC failure"))
         search = WebSearch(meter=self.meter(), call=failing)
-        self.assertEqual(asyncio.run(search.search("a")).kind, "error")
-        self.assertEqual(asyncio.run(search.search("b")).kind, "error")
+        self.assertEqual(asyncio.run(search.search("a", deadline=1e9, keep=Decimal("0"))).kind, "error")
+        self.assertEqual(asyncio.run(search.search("b", deadline=1e9, keep=Decimal("0"))).kind, "error")
         self.assertEqual(len(failing.prompts), 2)
         asked = FakeSearch(self.ANSWER)
         result, _, _ = self.toolbox_run(ToolCall("call_1", "search_web", {"query": "metaculus SYNTHETIC event"}, "{}"),
@@ -1604,6 +1599,197 @@ class Search(WebCase):
                 search_route_from_env({SEARCH_ROUTE_ENV: value})
         with self.assertRaises(SearchSettingError):
             WebSearch(meter=self.meter(), route="server_tool")
+
+
+class SearchRefusals(WebCase):
+    """
+    L8 (Alex's ruling of 14 Dec): a refused search never turns search off for another question, a 429 is sent
+    again within the question's time and money, and a question whose search went off says so (search_off).
+    """
+
+    class Provider:
+        """Stands in for web_search_call: a reservation for each request, and the next status or an answer."""
+
+        def __init__(self, *statuses, then=200, cost="0.0123"):
+            self.statuses = list(statuses)
+            self.then = then
+            self.cost = Decimal(cost)
+            self.sent = []
+
+        async def __call__(self, model, prompt, *, route, meter, purpose, max_tokens):
+            self.sent.append(asyncio.get_running_loop().time())
+            reservation = meter.reserve_call(Decimal("0.10"), model, purpose)
+            status = self.statuses.pop(0) if self.statuses else self.then
+            await asyncio.sleep(1)
+            if status != 200:
+                error = status if isinstance(status, BaseException) else StatusError(status)
+                meter.settle_failed(reservation, type(error).__name__)
+                raise error
+            meter.settle_fixed(reservation, self.cost)
+            return SearchAnswer(text=Search.ANSWER, hits=parse_hits(Search.ANSWER), cost_usd=self.cost)
+
+    def ask(self, provider, *turns, deadline=1000.0, keep="0.30", room=None):
+        """Each turn's searches at once, in one question, on a virtual clock: (their results, the search, the room)."""
+        meter = self.meter()
+        search = WebSearch(meter=meter, call=provider)
+
+        async def go():
+            with meter.shadow_question(TAG):
+                if room is not None:
+                    spent = meter.question_room() - Decimal(room)
+                    meter.settle_fixed(meter.reserve_call(spent, SEARCH_MODEL_ONLINE, "shadow_search"), spent)
+                found = []
+                for n in turns:
+                    found.append(await asyncio.gather(*(
+                        search.search(f"SYNTHETIC {i}", deadline=deadline, keep=Decimal(keep)) for i in range(n))))
+                return found, meter.question_room(), asyncio.get_running_loop().time()
+
+        found, left, ended = run_virtual(go())
+        return [[result.kind for result in turn] for turn in found], search, left, ended
+
+    def test_a_429_is_sent_again_and_search_stays_on(self):
+        provider = self.Provider(429, 429)
+        kinds, search, _, _ = self.ask(provider, 1, 1)
+        self.assertEqual(kinds, [["ok"], ["ok"]])
+        # (e) The waits: 10 s after the first 429 came back (1 s each request, SYNTHETIC), then 30 s.
+        self.assertEqual(provider.sent[:3], [0.0, 11.0, 42.0])
+        self.assertIsNone(search.off_status)
+
+    def test_a_429_that_does_not_end_fails_its_search_only(self):
+        provider = self.Provider(then=429)
+        kinds, search, left, _ = self.ask(provider, 1, 1, 1, keep="0")
+        self.assertEqual(kinds, [["rate_limited"]] * 3)
+        self.assertIsNone(search.off_status)
+        # Four requests for each of the first two searches; then the question's 6 retries are used up, so one.
+        self.assertEqual(len(provider.sent), 9)
+        self.assertEqual(left, Decimal("1.50") - 9 * Decimal("0.10"))
+        # A 429 that ends later: the same question's search works again.
+        provider = self.Provider(*[429] * 4)
+        kinds, _, _, _ = self.ask(provider, 1, 1)
+        self.assertEqual(kinds, [["rate_limited"], ["ok"]])
+
+    def test_retry_after_is_kept_to(self):
+        for text, at in (("25", 26.0), ("3", 11.0), ("nan", 11.0), ("-5", 11.0), ("1e400", 11.0),
+                         ("Mon, 14 Dec 2026 09:00:00 GMT", 11.0)):
+            with self.subTest(text):
+                error = StatusError(429)
+                error.litellm_response_headers = httpx.Headers({"retry-after": text})
+                provider = self.Provider(error)
+                kinds, _, _, _ = self.ask(provider, 1)
+                self.assertEqual((kinds, provider.sent), ([["ok"]], [0.0, at]))
+        # Longer than the question has left: no wait at all.
+        error = StatusError(429)
+        error.litellm_response_headers = httpx.Headers({"retry-after": "3600"})
+        provider = self.Provider(error)
+        kinds, _, _, ended = self.ask(provider, 1)
+        self.assertEqual((kinds, len(provider.sent), ended), ([["rate_limited"]], 1, 1.0))
+
+    def test_a_retry_keeps_to_the_question_s_time(self):
+        # A retry goes out only when its wait and the 60 s a request may take end by the deadline.
+        for deadline, sent in ((1 + 10 + 60, 2), (1 + 10 + 59, 1)):
+            with self.subTest(deadline=deadline):
+                provider = self.Provider(429)
+                kinds, _, _, ended = self.ask(provider, 1, deadline=deadline)
+                self.assertEqual(len(provider.sent), sent)
+                self.assertEqual(kinds, [["ok" if sent == 2 else "rate_limited"]])
+                self.assertLessEqual(ended, deadline)
+
+    def test_a_retry_leaves_the_forecast_its_money(self):
+        # One more search's worst case is US$0.10096775 (c). The first request takes US$0.10 of the room.
+        for room, sent in (("0.50096775", 2), ("0.50096774", 1)):
+            with self.subTest(room=room):
+                provider = self.Provider(then=429)
+                kinds, search, left, _ = self.ask(provider, 1, keep="0.30", room=room)
+                self.assertEqual((kinds, len(provider.sent)), ([["rate_limited"]], sent))
+                self.assertGreaterEqual(left, Decimal("0.30"))
+                self.assertIsNone(search.off_status)
+
+    def test_searches_of_one_turn_that_meet_a_429_do_not_all_retry(self):
+        # One tries again; when it gets through the rest follow at once, one by one.
+        provider = self.Provider(*[429] * 4)
+        kinds, _, _, _ = self.ask(provider, 4, keep="0.30")
+        self.assertEqual(kinds, [["ok"] * 4])
+        self.assertEqual(provider.sent, [0.0] * 4 + [11.0, 12.0, 13.0, 14.0])
+        # When it does not, the rest fail with it: 4 requests and its 3 retries.
+        provider = self.Provider(then=429)
+        kinds, search, left, _ = self.ask(provider, 4, keep="0.30")
+        self.assertEqual((kinds, len(provider.sent)), ([["rate_limited"] * 4], 7))
+        self.assertEqual(left, Decimal("0.80"))
+        self.assertIsNone(search.off_status)
+
+    def test_a_key_or_credit_refusal_turns_one_question_s_search_off(self):
+        for status in (401, 402):
+            with self.subTest(status):
+                provider = self.Provider(status)
+                kinds, search, _, _ = self.ask(provider, 1, 1)
+                self.assertEqual((kinds, len(provider.sent)), ([["off"], ["off"]], 1))
+                self.assertEqual(search.off_status, status)
+
+    def test_a_403_refuses_one_search_and_the_third_turns_the_question_s_search_off(self):
+        provider = self.Provider(403, 403)
+        kinds, search, _, _ = self.ask(provider, 1, 1, 1)
+        self.assertEqual((kinds, search.off_status), ([["error"], ["error"], ["ok"]], None))
+        provider = self.Provider(then=403)
+        kinds, search, _, _ = self.ask(provider, 1, 1, 1, 1)
+        self.assertEqual((kinds, len(provider.sent)), ([["error"], ["error"], ["off"], ["off"]], 3))
+        self.assertEqual(search.off_status, 403)
+
+    def test_a_search_waiting_to_retry_stops_when_the_question_s_search_goes_off(self):
+        # Two meet a 429; the first retry gets a 401, so the second sends nothing more.
+        provider = self.Provider(429, 429, 401)
+        kinds, search, _, _ = self.ask(provider, 2)
+        self.assertEqual((kinds, len(provider.sent), search.off_status), ([["off", "off"]], 3, 401))
+
+    def test_a_cancelled_retry_leaves_the_next_search_free(self):
+        provider = self.Provider(429, 429)
+        meter = self.meter()
+        search = WebSearch(meter=meter, call=provider)
+
+        async def go():
+            with meter.shadow_question(TAG):
+                with self.assertRaises(TimeoutError):
+                    async with asyncio.timeout(5):
+                        await search.search("SYNTHETIC", deadline=1000.0, keep=Decimal("0"))
+                return await search.search("SYNTHETIC", deadline=1000.0, keep=Decimal("0"))
+
+        self.assertEqual(run_virtual(go()).kind, "ok")
+        self.assertEqual(provider.sent, [0.0, 5.0, 16.0])
+
+    def test_the_statuses_of_the_real_client_are_read(self):
+        """The same through the real litellm.acompletion (shadow_fakes.litellm_offline): its own errors."""
+        self.set_env(OPENROUTER_API_KEY="SYNTHETIC-openrouter-key-for-the-tests")
+        good = openrouter_body("openai/gpt-6-luna", Search.ANSWER)
+
+        def run(*statuses, headers=None):
+            left = list(statuses)
+            waits = []
+            meter = ShadowSpendMeter(run_budget=Decimal("12.00"), log_path=Path(f"out/real-{statuses}.jsonl"))
+
+            def body(request):
+                if not left:
+                    return good
+                status = left.pop(0)
+                return httpx.Response(status, json={"error": {"code": status, "message": "SYNTHETIC refusal"}},
+                                      headers=headers)
+
+            async def sleep(seconds):
+                waits.append(seconds)
+
+            search = WebSearch(meter=meter, clock=lambda: sum(waits, 0.0), sleep=sleep)
+
+            async def go():
+                with meter.shadow_question(TAG):
+                    return await search.search("SYNTHETIC", deadline=1000.0, keep=Decimal("0"))
+
+            with litellm_offline(body) as sent:
+                result = asyncio.run(go())
+            return result.kind, len(sent), waits, search.off_status
+
+        self.assertEqual(run(401), ("off", 1, [], 401))
+        self.assertEqual(run(402), ("off", 1, [], 402))
+        self.assertEqual(run(403), ("error", 1, [], None))
+        self.assertEqual(run(429), ("ok", 2, [10.0], None))
+        self.assertEqual(run(429, 429, headers={"Retry-After": "17"}), ("ok", 3, [17.0, 30.0], None))
 
 
 class News(WebCase):

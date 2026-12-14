@@ -238,8 +238,8 @@ class SizedPages(FakeToolBox):
         super().__init__(meter, names=("fetch_page",), prices={})
         self.size = size
 
-    async def run(self, call, *, deadline):
-        await super().run(call, deadline=deadline)
+    async def run(self, call, *, deadline, keep):
+        await super().run(call, deadline=deadline, keep=keep)
         size = 9000 if "big" in call.arguments["url"] else self.size
         text = ("The SYNTHETIC ministry said wheat output rose 4.2% in the third quarter. " * 400)[:size]
         return ToolResult(text=text, ok=True, kind="fetch_page")
@@ -649,6 +649,30 @@ class Money(LoopCase):
         self.assertLessEqual(booked, Decimal("1.50"))
         self.assertEqual(self.spend_lines("call_refused"), [])
 
+    def test_a_tool_that_spends_all_but_what_it_must_keep_leaves_the_whole_forecast(self):
+        """
+        L8: a search that meets a 429 pays for another try only from what is above `keep`. Here one search takes
+        all of it (SYNTHETIC), beside five page reads at their longest; the final turn still goes out with its
+        full 10,000 tokens, its parse is still covered, and no result had to be rolled back to pay for it.
+        """
+        kept = []
+
+        class AllBut(FakeToolBox):
+            async def run(self, call, *, deadline, keep):
+                if call.name != "search_web":
+                    return ToolResult(text="x" * 8998, ok=True, kind="fetch_page")
+                spare = self.meter.question_room() - keep
+                kept.append(keep)
+                self.meter.settle_fixed(self.meter.reserve_call(spare, "SYNTHETIC", "shadow_search"), spare)
+                return ToolResult(text="x" * 8998, ok=True, kind="ok")
+
+        model = ScriptedModel([Reply(calls=[search()] + [fetch(f"https://example.org/{n}") for n in range(5)])])
+        _, state, text, *_ = self.research_then_final(model, AllBut(self.meter))
+        self.assertEqual((len(kept), state.tool_calls, text), (1, 6, live_answer(LIVE_PROMPT)))
+        self.assertEqual(state.rolled_back, 0)
+        self.assertGreater(kept[0], Decimal("0.2"))
+        self.assertEqual([request["max_tokens"] for request in model.final_requests], [10_000])
+
     def test_page_results_run_only_while_the_forecast_fits(self):
         """
         Six real page fetches in one turn, with the question cap set just over what the first turn needs: the
@@ -986,8 +1010,8 @@ class Money(LoopCase):
         class PageBox(FakeToolBox):
             """FakeToolBox whose fetch_page returns a long Chinese page, as no WebToolBox would (it cuts its own)."""
 
-            async def run(self, call, *, deadline):
-                result = await super().run(call, deadline=deadline)
+            async def run(self, call, *, deadline, keep):
+                result = await super().run(call, deadline=deadline, keep=keep)
                 if call.name == "fetch_page":
                     result = ToolResult(text=chinese, ok=True, kind="fetch_page")
                 return result
@@ -1904,8 +1928,8 @@ class Bounds(LoopCase):
                 return super().response(reply, kwargs)
 
         class PageBox(FakeToolBox):
-            async def run(self, call, *, deadline):
-                await super().run(call, deadline=deadline)
+            async def run(self, call, *, deadline, keep):
+                await super().run(call, deadline=deadline, keep=keep)
                 if call.name == "run_python":
                     return ToolResult(text="SYNTHETIC: 42 rows.", ok=True, kind="run_python")
                 return ToolResult(text=pages[call.arguments["url"]], ok=True, kind="fetch_page")

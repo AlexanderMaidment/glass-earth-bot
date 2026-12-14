@@ -218,6 +218,8 @@ STATUS_FIELDS = (
     "cost_usd",
     "python_on",
     "search_route",
+    # The status (401, 402 or 403) that turned search_web off for the question, or null.
+    "search_off",
     "seal_sha256",
     "recorded_at_utc",
 )
@@ -1146,6 +1148,7 @@ class Outcome:
     python_on: bool = False
     python_why: str | None = None
     search_route: str = "online"
+    search_off: int | None = None
     error_kind: str | None = None
 
     @property
@@ -1226,6 +1229,7 @@ async def shadow_one(
     outcome.started_at_utc = utc_text(started_utc)
     tag_question_id: int | None = None
     by_close: bool | None = None
+    toolbox: Any = None
     try:
         outcome.question_ids = card_ids(card)
         question = question_from_card(card)
@@ -1290,6 +1294,7 @@ async def shadow_one(
         finished_utc = now_utc()
         outcome.finished_at_utc = utc_text(finished_utc)
         outcome.seconds = round(max(0.0, clock() - started), 1)
+        outcome.search_off = getattr(toolbox, "search_off", None)
         if outcome.status == "running":
             outcome.status = "failed"
             outcome.reason = outcome.reason or "error"
@@ -1651,6 +1656,7 @@ def status_lines(
                 "cost_usd": money_text(outcome.cost_usd if first else ZERO),
                 "python_on": outcome.python_on,
                 "search_route": outcome.search_route,
+                "search_off": outcome.search_off,
                 "seal_sha256": seals.get(question_id),
                 "recorded_at_utc": recorded_at,
             }
@@ -1817,7 +1823,6 @@ def run_in_shadow(
         if toolbox_factory is not None:
             factory = toolbox_factory(meter)
         else:
-            search = web_tools.WebSearch(meter=meter, route=settings.search_route)
             news = _news_search(settings, environ, meter, now_utc)
             client = web_tools.make_fetch_client()
             fetcher = web_tools.Fetcher(resolve=web_tools.system_resolve, client=client, clock=loop.time)
@@ -1825,6 +1830,8 @@ def run_in_shadow(
             hidden = comments.known_secrets(environ)
 
             def factory() -> Any:
+                # A search of its own for each question: one question's refusal never turns off another's.
+                search = web_tools.WebSearch(meter=meter, route=settings.search_route)
                 return web_tools.WebToolBox(
                     search=search, news=news, fetcher=fetcher, python_status=status, python_gate=gate,
                     secrets=hidden, boundary=web_tools.new_boundary(),

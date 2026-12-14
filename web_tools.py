@@ -119,8 +119,18 @@ SEARCH_HITS = 5  # (e)
 SEARCH_RESULT_CHARS = 6000  # (e)
 SEARCH_ROUTES = ("online", "server_tool")
 SEARCH_ROUTE_ENV = "GLASS_EARTH_SHADOW_SEARCH_ROUTE"
-# Statuses that stop a search source for the rest of the run: key refused, out of credit, rate limited.
-SEARCH_STOP_STATUSES = frozenset({401, 402, 403, 429})
+# What a refused search does to its own question's search, and never to another question's (Alex's ruling of 14 Dec
+# on L8). A 401 (key refused) or a 402 (out of credit) turns it off. A 403 is a refusal of one request, not of the
+# key, so it fails that search, and the question's third turns it off. A 429 (rate limited) never turns it off: the
+# search is sent again after these waits in seconds, or Retry-After's when that is longer, while the question has the
+# time and the money.
+SEARCH_OFF_STATUSES = frozenset({401, 402})
+SEARCH_REFUSED_LIMIT = 3  # (e)
+SEARCH_RETRY_WAITS_S = (10.0, 30.0, 60.0)  # (e)
+# (e) A 429 is booked at its worst case, about US$0.10, as any failed call is, so one question's retries are capped.
+SEARCH_RETRIES_A_QUESTION = 6
+RATE_LIMITED = (f"error: the search failed: the search provider is limiting requests now. {FETCH_TOOL} and "
+                f"{DOCUMENT_TOOL} still work, and a later search may.")
 
 SEARCH_PROMPT = (
     "Search the web for: {query}\n\n"
@@ -1294,8 +1304,31 @@ async def web_search_call(
 SearchCall = Callable[..., Awaitable[SearchAnswer]]
 
 
+def retry_after_s(error: BaseException) -> float:
+    """The seconds a failed call's Retry-After asks for, or 0.0: none, a date, or not a wait at all."""
+    item: BaseException | None = error
+    for _ in range(10):
+        if item is None:
+            break
+        for headers in (getattr(item, "litellm_response_headers", None),
+                        getattr(getattr(item, "response", None), "headers", None)):
+            value = headers.get("retry-after") if isinstance(headers, Mapping) else None
+            if value is not None:
+                try:
+                    seconds = float(value)
+                except (TypeError, ValueError):
+                    return 0.0
+                return seconds if math.isfinite(seconds) and seconds > 0 else 0.0
+        item = item.__cause__ or item.__context__
+    return 0.0
+
+
 class WebSearch:
-    """search_web: one web_search_call a query; its hits pass kept_hits before the model sees them."""
+    """
+    search_web for one question: one web_search_call a query, and more only after a 429; its hits pass
+    kept_hits before the model sees them. Each question has a WebSearch of its own, so a refusal on one
+    question never turns search off for another. `off_status` is the status that turned this one off.
+    """
 
     def __init__(
         self,
@@ -1304,6 +1337,8 @@ class WebSearch:
         route: str = "online",
         model: str = SEARCH_MODEL_ONLINE,
         call: SearchCall = web_search_call,
+        clock: Callable[[], float] | None = None,
+        sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
     ) -> None:
         if route != "online":
             raise SearchSettingError(f"The {route!r} search route is not built")
@@ -1311,7 +1346,15 @@ class WebSearch:
         self.route = route
         self.model = model
         self._call = call
-        self.off_reason: str | None = None
+        # The clock a call's deadline is on: the running loop's, unless given.
+        self._clock = clock or (lambda: asyncio.get_running_loop().time())
+        self._sleep = sleep
+        self.off_status: int | None = None
+        self._refused = 0
+        self._retries = 0
+        # One search retries at a time, so searches of one turn do not all meet the same limit again.
+        self._retrying = asyncio.Lock()
+        self._gave_up = 0
 
     def worst_case_usd(self) -> Decimal:
         """
@@ -1325,12 +1368,13 @@ class WebSearch:
             self.model, SEARCH_PROMPT_BOUND + SEARCH_CONTEXT_TOKENS, SEARCH_MAX_TOKENS, SHADOW_SEARCH_MAX_SEARCHES
         )
 
-    async def search(self, query: str) -> ToolResult:
-        if self.off_reason is not None:
-            return ToolResult(f"error: {SEARCH_TOOL} is off for the rest of this run: {self.off_reason}", ok=False,
-                              kind="off")
+    def _off(self) -> ToolResult:
+        return ToolResult(f"error: {SEARCH_TOOL} is off for the rest of this question: the provider answered "
+                          f"{self.off_status}", ok=False, kind="off")
+
+    async def _once(self, query: str) -> SearchAnswer:
         try:
-            answer = await self._call(
+            return await self._call(
                 self.model,
                 SEARCH_PROMPT.format(query=query),
                 route=self.route,
@@ -1342,11 +1386,75 @@ class WebSearch:
             raise
         except Exception as error:
             status = status_of(error)
-            if status in SEARCH_STOP_STATUSES:
-                self.off_reason = f"the provider answered {status}"
-                logger.warning("search_web is off for the rest of this run: the provider answered %s.", status)
-                return ToolResult(f"error: the search failed, and {SEARCH_TOOL} is off for the rest of this run: "
-                                  f"{self.off_reason}", ok=False, kind="off")
+            if status == 403:
+                self._refused += 1
+            if self.off_status is None and (
+                status in SEARCH_OFF_STATUSES or (status == 403 and self._refused >= SEARCH_REFUSED_LIMIT)
+            ):
+                self.off_status = status
+                logger.warning("search_web is off for the rest of one question: the provider answered %s.", status)
+            raise
+
+    def _may_retry(self, at: float, deadline: float, keep: Decimal) -> bool:
+        """
+        True while a request sent at `at` could take all its time and all its worst case, and leave the
+        research its deadline and the forecast its money (keep).
+        """
+        # SpendMeter has no question's room: only the shadow's meter does.
+        room = getattr(self.meter, "question_room", lambda: ZERO)()
+        return (
+            self.off_status is None
+            and self._retries < SEARCH_RETRIES_A_QUESTION
+            and at + SEARCH_TIMEOUT_S <= deadline
+            and room >= self.worst_case_usd() + keep
+        )
+
+    async def _answer(self, query: str, deadline: float, keep: Decimal) -> SearchAnswer:
+        """The answer, sent for again after each 429 as SEARCH_RETRY_WAITS_S says. Raises the last error."""
+        try:
+            return await self._once(query)
+        except Exception as error:
+            if isinstance(error, SpendCapReached) or status_of(error) != 429:
+                raise
+            refused, refused_at, gave_up = error, self._clock(), self._gave_up
+        async with self._retrying:
+            # While this one waited its turn, another search's retries ran out: this one's would too.
+            if self._gave_up != gave_up:
+                raise refused
+            for wait in SEARCH_RETRY_WAITS_S:
+                due = max(refused_at + max(wait, retry_after_s(refused)), self._clock())
+                if not self._may_retry(due, deadline, keep):
+                    break
+                if due > self._clock():
+                    await self._sleep(due - self._clock())
+                if not self._may_retry(self._clock(), deadline, keep):
+                    break
+                self._retries += 1
+                try:
+                    return await self._once(query)
+                except Exception as error:
+                    if isinstance(error, SpendCapReached) or status_of(error) != 429:
+                        raise
+                    refused, refused_at = error, self._clock()
+            self._gave_up += 1
+            raise refused
+
+    async def search(self, query: str, *, deadline: float, keep: Decimal) -> ToolResult:
+        """
+        One search's result, whatever the provider answers. `deadline` is the research's end, on this
+        search's clock; `keep` is the money of the question's room that a retry must leave (US$).
+        """
+        if self.off_status is not None:
+            return self._off()
+        try:
+            answer = await self._answer(query, deadline, keep)
+        except SpendCapReached:
+            raise
+        except Exception as error:
+            if self.off_status is not None:
+                return self._off()
+            if status_of(error) == 429:
+                return ToolResult(RATE_LIMITED, ok=False, kind="rate_limited")
             return ToolResult(f"error: the search failed ({type(error).__name__})", ok=False, kind="error")
         if answer.hits:
             hits, dropped = kept_hits(answer.hits)
@@ -1825,8 +1933,13 @@ class WebToolBox:
             return self.news.price_usd
         return ZERO
 
-    async def run(self, call: ToolCall, *, deadline: float) -> ToolResult:
-        result, source = await self._dispatch(call, deadline)
+    @property
+    def search_off(self) -> int | None:
+        """The status that turned search_web off for this toolbox's question, or None."""
+        return self.search.off_status
+
+    async def run(self, call: ToolCall, *, deadline: float, keep: Decimal) -> ToolResult:
+        result, source = await self._dispatch(call, deadline, keep)
         # The characters as_data removes go first, so none can split a secret past the scrub.
         text, _ = comments.without_key_like_strings(_plain(result.text), self.secrets)
         return replace(result, text=self._fitted(source, text))
@@ -1855,7 +1968,7 @@ class WebToolBox:
                 high = middle - 1
         return self._wrapped(source, cut(low))
 
-    async def _dispatch(self, call: ToolCall, deadline: float) -> tuple[ToolResult, str]:
+    async def _dispatch(self, call: ToolCall, deadline: float, keep: Decimal) -> tuple[ToolResult, str]:
         arguments = call.arguments if isinstance(call.arguments, dict) else {}
         name = call.name
         if name == SEARCH_TOOL or (name == NEWS_TOOL and self.news is not None):
@@ -1871,9 +1984,10 @@ class WebToolBox:
                 reason = REFUSED_METACULUS
             if reason is not None:
                 return ToolResult(reason, ok=False, kind="refused"), name
-            engine = self.search if name == SEARCH_TOOL else self.news
-            assert engine is not None
-            return await engine.search(query), name
+            if name == SEARCH_TOOL:
+                return await self.search.search(query, deadline=deadline, keep=keep), name
+            assert self.news is not None
+            return await self.news.search(query), name
         if name in (FETCH_TOOL, DOCUMENT_TOOL):
             url = arguments.get("url")
             if not isinstance(url, str) or not url.strip():
