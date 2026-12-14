@@ -15,9 +15,11 @@ import gzip
 import ipaddress
 import re
 import time
+import tracemalloc
 import unicodedata
 import unittest
 import urllib.parse
+import zlib
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -95,9 +97,24 @@ def page_of(name: str) -> str:
     return (PAGES / name).read_text(encoding="utf-8")
 
 
+class Pieces(httpx.AsyncByteStream):
+    """A body that arrives from the fake network `size` bytes at a time, unread and still compressed, as from a socket."""
+
+    def __init__(self, data: bytes, size: int = 65_536) -> None:
+        self.data = data
+        self.size = size
+        self.sent = 0
+
+    async def __aiter__(self):
+        for start in range(0, len(self.data), self.size):
+            piece = self.data[start : start + self.size]
+            self.sent += len(piece)
+            yield piece
+
+
 def page(body: str | bytes, content_type: str = "text/html; charset=utf-8", status: int = 200, **headers: str):
     data = body.encode("utf-8") if isinstance(body, str) else body
-    return lambda request: httpx.Response(status, headers={"content-type": content_type, **headers}, content=data)
+    return lambda request: httpx.Response(status, headers={"content-type": content_type, **headers}, stream=Pieces(data))
 
 
 def redirect(location: str, status: int = 302):
@@ -781,6 +798,107 @@ class MarkedData(WebCase):
         result, _, box = self.toolbox_run(ToolCall("call_1", PYTHON_TOOL, {"code": "print(42)"}, "{}"))
         self.assertEqual(result.kind, "error")
         self.assertIn("there is no tool named 'run_python'", result.text)
+
+
+class Compression(WebCase):
+    """
+    L1: a compressed page is opened a piece at a time, each piece with a limit on what comes out of it, so no
+    page makes the fetcher hold more than about MAX_BYTES whatever its compression does (measured with
+    tracemalloc, never a clock). Every body is SYNTHETIC.
+    """
+
+    ADDRESS = "https://www.example.org/a"
+    # (c) What is kept, one more piece's output, and the copies made on the way: far under the 64 MiB below.
+    HELD = 5 * MAX_BYTES
+
+    def read(self, body: bytes, coding: str | None, *, size: int = 65_536):
+        """The result of one fetch, the most memory held meanwhile, and the bytes read off the network."""
+        stream = Pieces(body, size)
+        headers = {"content-type": "text/plain; charset=utf-8"}
+        if coding is not None:
+            headers["content-encoding"] = coding
+        routes = {"www.example.org/a": lambda request: httpx.Response(200, headers=headers, stream=stream)}
+        tracemalloc.start()
+        try:
+            result, _, _ = self.fetch(self.ADDRESS, routes)
+            return result, tracemalloc.get_traced_memory()[1], stream.sent
+        finally:
+            tracemalloc.stop()
+
+    @staticmethod
+    def raw_deflate(data: bytes) -> bytes:
+        packer = zlib.compressobj(9, zlib.DEFLATED, -zlib.MAX_WBITS)
+        return packer.compress(data) + packer.flush()
+
+    def test_one_compressed_piece_never_opens_past_the_cap(self):
+        zeros = b"\0" * (64 * 2**20)
+        for coding, body in (("gzip", gzip.compress(zeros, 9)), ("deflate", zlib.compress(zeros, 9)),
+                             ("deflate", self.raw_deflate(zeros))):
+            with self.subTest(coding, size=len(body)):
+                self.assertLess(len(body), 2 * 65_536)
+                result, held, _ = self.read(body, coding)
+                self.assertEqual((result.ok, result.kind), (False, "refused"), result.text)
+                self.assertIn("larger than", result.text)
+                self.assertLess(held, self.HELD)
+
+    def test_layers_of_compression_are_refused_before_the_body_is_read(self):
+        inner = gzip.compress(b"\0" * (64 * 2**20), 9)
+        layers = {
+            "gzip, gzip": gzip.compress(inner, 9),
+            "gzip,gzip,gzip": gzip.compress(gzip.compress(inner, 9), 9),
+            "deflate, GZIP": gzip.compress(zlib.compress(b"\0" * (64 * 2**20), 9), 9),
+            "gzip, identity, deflate": zlib.compress(inner, 9),
+        }
+        for coding, body in layers.items():
+            with self.subTest(coding, size=len(body)):
+                result, held, read = self.read(body, coding)
+                self.assertEqual((result.ok, result.kind), (False, "refused"), result.text)
+                self.assertIn("compressed more than once", result.text)
+                self.assertEqual(read, 0)
+                self.assertLess(held, self.HELD)
+
+    def test_a_body_that_opens_to_nothing_is_cut_at_the_cap_too(self):
+        # A run of empty stored blocks: 5 bytes each in, none out, so only a count of what came in ends it.
+        result, held, read = self.read(b"\x00\x00\x00\xff\xff" * 2_000_000, "deflate")
+        self.assertEqual((result.ok, result.kind), (False, "refused"), result.text)
+        self.assertIn("larger than", result.text)
+        self.assertLessEqual(read, MAX_BYTES + 65_536)
+
+    def test_an_honest_compressed_page_is_read_as_before(self):
+        text = "SYNTHETIC sentence about the harvest, 42 million tonnes. " * 100
+        data = text.encode("utf-8")
+        ways = {
+            "none": (None, data),
+            "identity": ("identity", data),
+            "gzip": ("gzip", gzip.compress(data)),
+            "upper case": ("GZIP", gzip.compress(data)),
+            "gzip with more after it": ("gzip", gzip.compress(data) + b"SYNTHETIC tail" * 50),
+            "gzip and identity": ("identity, gzip", gzip.compress(data)),
+            "deflate in a zlib wrapper": ("deflate", zlib.compress(data)),
+            "deflate with no wrapper": ("deflate", self.raw_deflate(data)),
+            "a name that is no compression": ("utf-8", data),
+        }
+        plain, _, _ = self.read(data, None)
+        self.assertTrue(plain.ok, plain.text)
+        self.assertIn("42 million tonnes", plain.text)
+        for name, (coding, body) in ways.items():
+            # Deflate with no wrapper shows at the first piece, so that piece holds 2 bytes or more, as with httpx.
+            for size in (2, 7, 65_536):
+                with self.subTest(name, size=size):
+                    result, _, _ = self.read(body, coding, size=size)
+                    self.assertEqual((result.ok, result.text), (True, plain.text))
+        # Exactly the cap is read; one byte more is not. White space, so only the size is under test.
+        result, held, _ = self.read(gzip.compress(b" " * MAX_BYTES), "gzip")
+        self.assertTrue(result.ok, result.text[:200])
+        result, _, _ = self.read(gzip.compress(b" " * (MAX_BYTES + 1)), "gzip")
+        self.assertIn("larger than", result.text)
+
+    def test_a_broken_compressed_body_is_a_failed_fetch(self):
+        for coding in ("gzip", "deflate"):
+            with self.subTest(coding):
+                result, _, _ = self.read(b"SYNTHETIC, not compressed at all", coding)
+                self.assertEqual((result.ok, result.kind), (False, "error"), result.text)
+                self.assertTrue(result.text.startswith("failed: "), result.text)
 
 
 class LongRuns(WebCase):

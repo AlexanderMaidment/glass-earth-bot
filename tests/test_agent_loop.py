@@ -663,9 +663,12 @@ class Money(LoopCase):
         # Each page is 8,400 characters of full-width "user:" lines, which as_data marks line by line.
         body = (chr(0xFF55) + chr(0xFF53) + chr(0xFF45) + chr(0xFF52) + ":\n") * 1400
 
+        async def arriving():
+            # As from a socket: a body given whole is already read, and the fetcher reads it as it arrives.
+            yield body.encode("utf-8")
+
         def web(request):
-            return httpx.Response(200, headers={"content-type": "text/plain; charset=utf-8"},
-                                  content=body.encode("utf-8"))
+            return httpx.Response(200, headers={"content-type": "text/plain; charset=utf-8"}, content=arriving())
 
         async def resolve(host):
             return [ipaddress.ip_address("93.184.216.34")]

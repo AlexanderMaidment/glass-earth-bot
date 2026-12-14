@@ -61,6 +61,7 @@ import re
 import socket
 import unicodedata
 import urllib.parse
+import zlib
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -162,7 +163,9 @@ RESULT_BYTES = LoopLimits().result_bytes
 # notes, the data block's wrapper and the marks on quoted lines: 8,000 characters of English, about 2,800 of
 # Chinese (c).
 FETCH_WINDOW_BYTES = 8400
-MAX_BYTES = 2_000_000  # (e) of the decompressed body
+MAX_BYTES = 2_000_000  # (e) of the body: as it arrives, and as it opens when it is compressed
+# The compressions a fetch asks for and opens (_Inflater), one to a page.
+COMPRESSIONS = ("gzip", "deflate")
 MAX_REDIRECTS = 5  # (e)
 FETCH_TIMEOUT_S = 20.0  # (e)
 MAX_URL_CHARS = 2048  # (e)
@@ -1480,6 +1483,34 @@ class _Page:
     encoding: str | None
 
 
+class _Inflater:
+    """
+    Opens a gzip or deflate body piece by piece, as httpx does, but with a limit on what each piece may open
+    to. httpx has none: one 65 kB piece can open to 1,032 times its size (c), and a second layer multiplies
+    that, before its caller sees a byte (L1: 273 bytes held 148 MB, m).
+    """
+
+    def __init__(self, compression: str) -> None:
+        self._bare_allowed = compression == "deflate"
+        self._stream = zlib.decompressobj(zlib.MAX_WBITS | 16 if compression == "gzip" else zlib.MAX_WBITS)
+
+    def open(self, piece: bytes, limit: int) -> bytes:
+        """What the piece opens to, `limit` bytes at most. A caller that gets `limit` bytes stops there."""
+        if limit < 1:
+            raise ValueError("zlib reads a limit of 0 as no limit")
+        if self._stream.eof:
+            return b""  # what follows the compressed body is left out, and zlib does not collect it
+        bare_allowed, self._bare_allowed = self._bare_allowed, False
+        try:
+            return self._stream.decompress(piece, limit)
+        except zlib.error:
+            if not bare_allowed:
+                raise
+            # Some sites send deflate with no zlib wrapper, which shows at the first piece.
+            self._stream = zlib.decompressobj(-zlib.MAX_WBITS)
+            return self._stream.decompress(piece, limit)
+
+
 def _content_bytes(text: str) -> int:
     """
     What text takes as a message's content: the bytes of the largest form of its JSON string, the two quotes
@@ -1611,14 +1642,28 @@ class Fetcher:
             raise FetchRefused(PDF_REFUSED, "refused")
         if content_type not in READ_TYPES:
             raise FetchRefused(f"refused: {content_type or 'a page with no type'} is not read", "refused")
-        chunks: list[bytes] = []
-        total = 0
-        async for chunk in response.aiter_bytes():
-            total += len(chunk)
-            if total > MAX_BYTES:
-                raise FetchRefused(f"refused: the page is larger than {MAX_BYTES:,} bytes", "refused")
-            chunks.append(chunk)
-        body = b"".join(chunks)
+        # A coding with another name is passed over, as httpx does: that body is read as it came.
+        named = response.headers.get_list("content-encoding", split_commas=True)
+        compressions = [name for name in (value.strip().lower() for value in named) if name in COMPRESSIONS]
+        if len(compressions) > 1:
+            raise FetchRefused("refused: the page is compressed more than once", "refused")
+        inflater = _Inflater(compressions[0]) if compressions else None
+        too_large = f"refused: the page is larger than {MAX_BYTES:,} bytes"
+        opened = bytearray()
+        arrived = 0
+        async for piece in response.aiter_raw():
+            arrived += len(piece)
+            if arrived > MAX_BYTES:
+                raise FetchRefused(too_large, "refused")
+            if inflater is not None:
+                try:
+                    piece = inflater.open(piece, MAX_BYTES + 1 - len(opened))
+                except zlib.error:
+                    raise FetchRefused("failed: the page's compression could not be read", "error") from None
+            opened += piece
+            if len(opened) > MAX_BYTES:
+                raise FetchRefused(too_large, "refused")
+        body = bytes(opened)
         if body.lstrip()[:5] == b"%PDF-":
             raise FetchRefused(PDF_REFUSED, "refused")
         return _Page(url=url, content_type=content_type, body=body, encoding=response.charset_encoding)
