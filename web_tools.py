@@ -123,10 +123,11 @@ SEARCH_ROUTE_ENV = "GLASS_EARTH_SHADOW_SEARCH_ROUTE"
 # on L8). A 401 (key refused) or a 402 (out of credit) turns it off. A 403 is a refusal of one request, not of the
 # key, so it fails that search, and the question's third turns it off. A 429 (rate limited) never turns it off: the
 # search is sent again after these waits in seconds, or Retry-After's when that is longer, while the question has the
-# time and the money.
+# time and the money. A Retry-After over SEARCH_LONGEST_WAIT_S is not waited for: that search fails.
 SEARCH_OFF_STATUSES = frozenset({401, 402})
 SEARCH_REFUSED_LIMIT = 3  # (e)
 SEARCH_RETRY_WAITS_S = (10.0, 30.0, 60.0)  # (e)
+SEARCH_LONGEST_WAIT_S = 120.0  # (e)
 # (e) A 429 is booked at its worst case, about US$0.10, as any failed call is, so one question's retries are capped.
 SEARCH_RETRIES_A_QUESTION = 6
 RATE_LIMITED = (f"error: the search failed: the search provider is limiting requests now. {FETCH_TOOL} and "
@@ -1352,6 +1353,8 @@ class WebSearch:
         self.off_status: int | None = None
         self._refused = 0
         self._retries = 0
+        # True from a 429 until the next answer.
+        self._limited = False
         # One search retries at a time, so searches of one turn do not all meet the same limit again.
         self._retrying = asyncio.Lock()
         self._gave_up = 0
@@ -1374,7 +1377,7 @@ class WebSearch:
 
     async def _once(self, query: str) -> SearchAnswer:
         try:
-            return await self._call(
+            answer = await self._call(
                 self.model,
                 SEARCH_PROMPT.format(query=query),
                 route=self.route,
@@ -1382,10 +1385,14 @@ class WebSearch:
                 purpose=SEARCH_PURPOSE,
                 max_tokens=SEARCH_MAX_TOKENS,
             )
+            self._limited = False
+            return answer
         except SpendCapReached:
             raise
         except Exception as error:
             status = status_of(error)
+            if status == 429:
+                self._limited = True
             if status == 403:
                 self._refused += 1
             if self.off_status is None and (
@@ -1395,18 +1402,22 @@ class WebSearch:
                 logger.warning("search_web is off for the rest of one question: the provider answered %s.", status)
             raise
 
+    def _leaves(self, keep: Decimal) -> bool:
+        """True when the question's room holds one more search's worst case and `keep`."""
+        # SpendMeter has no question's room: only the shadow's meter does.
+        room = getattr(self.meter, "question_room", lambda: ZERO)()
+        return room >= self.worst_case_usd() + keep
+
     def _may_retry(self, at: float, deadline: float, keep: Decimal) -> bool:
         """
         True while a request sent at `at` could take all its time and all its worst case, and leave the
         research its deadline and the forecast its money (keep).
         """
-        # SpendMeter has no question's room: only the shadow's meter does.
-        room = getattr(self.meter, "question_room", lambda: ZERO)()
         return (
             self.off_status is None
             and self._retries < SEARCH_RETRIES_A_QUESTION
             and at + SEARCH_TIMEOUT_S <= deadline
-            and room >= self.worst_case_usd() + keep
+            and self._leaves(keep)
         )
 
     async def _answer(self, query: str, deadline: float, keep: Decimal) -> SearchAnswer:
@@ -1421,31 +1432,38 @@ class WebSearch:
             # While this one waited its turn, another search's retries ran out: this one's would too.
             if self._gave_up != gave_up:
                 raise refused
-            for wait in SEARCH_RETRY_WAITS_S:
-                due = max(refused_at + max(wait, retry_after_s(refused)), self._clock())
-                if not self._may_retry(due, deadline, keep):
+            retried = False
+            for planned in SEARCH_RETRY_WAITS_S:
+                wait = max(planned, retry_after_s(refused))
+                due = max(refused_at + wait, self._clock())
+                if wait > SEARCH_LONGEST_WAIT_S or not self._may_retry(due, deadline, keep):
                     break
                 if due > self._clock():
                     await self._sleep(due - self._clock())
                 if not self._may_retry(self._clock(), deadline, keep):
                     break
                 self._retries += 1
+                retried = True
                 try:
                     return await self._once(query)
                 except Exception as error:
                     if isinstance(error, SpendCapReached) or status_of(error) != 429:
                         raise
                     refused, refused_at = error, self._clock()
-            self._gave_up += 1
+            # One that never tried again says nothing of the others' chances.
+            self._gave_up += retried
             raise refused
 
     async def search(self, query: str, *, deadline: float, keep: Decimal) -> ToolResult:
         """
         One search's result, whatever the provider answers. `deadline` is the research's end, on this
-        search's clock; `keep` is the money of the question's room that a retry must leave (US$).
+        search's clock; `keep` is the money of the question's room that a retry must leave (US$), and
+        so must a new search while the last one met a 429: it may well be refused and booked too.
         """
         if self.off_status is not None:
             return self._off()
+        if self._limited and not self._leaves(keep):
+            return ToolResult(RATE_LIMITED, ok=False, kind="rate_limited")
         try:
             answer = await self._answer(query, deadline, keep)
         except SpendCapReached:

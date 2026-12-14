@@ -1389,7 +1389,7 @@ class Money(ShadowCase):
         # (c) 12.99 - 1.50 (7042 may still bill all of its cap) - 1.50 (7043) = 9.99 < 10.00.
         self.assertEqual(by_id[7043], ("not_started", "credit_floor"))
 
-    def searching_run(self, *statuses, names=("binary", "numeric"), turns=2, at_once=1):
+    def searching_run(self, *statuses, names=("binary", "numeric"), turns=2, at_once=1, final=None):
         """
         The loop job with the toolbox it makes itself, one question at a time. Each question asks for
         `at_once` searches in each of `turns` turns; the search requests get `statuses` in turn, then answers
@@ -1404,6 +1404,8 @@ class Money(ShadowCase):
             await asyncio.sleep(1)
             if left:
                 status = left.pop(0)
+                if isinstance(status, BaseException):
+                    raise status
                 if status != 200:
                     raise StatusError(status)
             text = "Title: SYNTHETIC news\nAddress: https://www.example.org/a\nDate: unknown\nSummary: SYNTHETIC."
@@ -1416,7 +1418,7 @@ class Money(ShadowCase):
                 return Reply(text="SYNTHETIC notes.")
             return Reply(calls=[search(f"SYNTHETIC query {done + i}") for i in range(at_once)])
 
-        model = ScriptedModel(then=research)
+        model = ScriptedModel(then=research, final=final)
         with mock.patch.object(general_llm, "acompletion", acompletion):
             self.post(*lines_for(*names))
             self.assertEqual(self.cards([load_post(name) for name in names])[0], 0)
@@ -1455,6 +1457,44 @@ class Money(ShadowCase):
                 # A conditional's spend lines carry its own id, not a part's.
                 self.assertGreater(len(outcomes[6010 if ids == 4 else 6001]), 2)
                 self.assertLessEqual(Decimal(lines[0]["cost_usd"]), Decimal("1.50"))
+
+    def test_retries_leave_a_failed_forecast_its_second_try(self):
+        """
+        L8, found by its checker: the live code asks again when a final turn fails. With every search rate
+        limited and the first final turn answered 500, the second must still have its money.
+        """
+        for turns, at_once in ((2, 2), (3, 3), (2, 6)):
+            with self.subTest(turns=turns, at_once=at_once):
+                self.fresh()
+                lines, _ = self.searching_run(
+                    *[429] * 100, names=("binary",), turns=turns, at_once=at_once,
+                    final=lambda prompt, n: Reply(error=StatusError(500)) if n == 1 else Reply(text=live_answer(prompt)))
+                self.assertEqual([(line["status"], line["search_off"]) for line in lines], [("completed", None)])
+
+    def test_a_long_retry_after_does_not_hold_the_question(self):
+        """L8: a wait of 850 s would leave a slow forecast no time for its second try; the search fails at once."""
+        error = StatusError(429)
+        error.litellm_response_headers = {"retry-after": "850"}
+        lines, outcomes = self.searching_run(
+            error, names=("binary",),
+            final=lambda prompt, n: (Reply(error=StatusError(500), seconds=150) if n == 1
+                                     else Reply(text=live_answer(prompt), seconds=200)))
+        self.assertEqual([line["status"] for line in lines], ["completed"])
+        self.assertEqual(outcomes, {6001: ["failed (StatusError)", "ok"]})
+        self.assertLess(lines[0]["seconds"], 400)
+
+    def test_a_search_that_went_off_shows_however_the_question_ended(self):
+        """L8: on every id of a conditional, and on a question that ran out of time or could not be sealed."""
+        lines, _ = self.searching_run(401, names=("conditional",))
+        self.assertEqual([line["search_off"] for line in lines], [401] * 4)
+        self.fresh()
+        lines, _ = self.searching_run(402, names=("binary",), final=lambda prompt, n: Reply(text="", seconds=5000))
+        self.assertEqual([(line["status"], line["search_off"]) for line in lines], [("overrun", 402)])
+        self.fresh()
+        with mock.patch.object(shadow_seal, "seal_shadow_record", side_effect=ValueError("SYNTHETIC")):
+            lines, _ = self.searching_run(403, 403, 403, names=("binary",), turns=3)
+        self.assertEqual([(line["status"], line["stop_reason"], line["search_off"]) for line in lines],
+                         [("failed", "not_sealed", 403)])
 
     def test_a_question_that_fails_still_says_its_search_went_off(self):
         class Refused(FakeToolBox):

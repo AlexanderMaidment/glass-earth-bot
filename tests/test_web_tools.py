@@ -42,6 +42,7 @@ from spend import (
     MAX_CHAR_BYTES,
     QuestionTag,
     ShadowSpendMeter,
+    SpendCapReached,
     message_bound,
     prompt_bound,
     worst_case_cached_call_cost,
@@ -1677,12 +1678,66 @@ class SearchRefusals(WebCase):
                 provider = self.Provider(error)
                 kinds, _, _, _ = self.ask(provider, 1)
                 self.assertEqual((kinds, provider.sent), ([["ok"]], [0.0, at]))
-        # Longer than the question has left: no wait at all.
+        # 120 s is the longest wait (e): a longer one is not waited for at all, and the next search is sent.
+        for seconds, sent in (("120", [0.0, 121.0]), ("121", [0.0]), ("3600", [0.0])):
+            with self.subTest(seconds):
+                error = StatusError(429)
+                error.litellm_response_headers = httpx.Headers({"retry-after": seconds})
+                provider = self.Provider(error)
+                kinds, _, _, ended = self.ask(provider, 1, 1)
+                self.assertEqual(provider.sent[:len(sent)], sent)
+                self.assertEqual((kinds, len(provider.sent)), ([["ok"], ["ok"]], 3) if len(sent) == 2
+                                 else ([["rate_limited"], ["ok"]], 2))
+
+    def test_a_search_that_does_not_wait_leaves_the_others_their_retry(self):
+        # The first is told to wait an hour and fails; the second, refused beside it, still tries again.
         error = StatusError(429)
         error.litellm_response_headers = httpx.Headers({"retry-after": "3600"})
-        provider = self.Provider(error)
-        kinds, _, _, ended = self.ask(provider, 1)
-        self.assertEqual((kinds, len(provider.sent), ended), ([["rate_limited"]], 1, 1.0))
+        provider = self.Provider(error, 429)
+        kinds, _, _, _ = self.ask(provider, 2)
+        self.assertEqual((kinds, provider.sent), ([["rate_limited", "ok"]], [0.0, 0.0, 11.0]))
+
+    def test_after_a_429_a_new_search_leaves_the_forecast_its_money_too(self):
+        # The room is US$0.45 (SYNTHETIC): one request, then less than a worst case above the 0.30 to keep.
+        provider = self.Provider(then=429)
+        kinds, _, left, _ = self.ask(provider, 1, 1, 1, keep="0.30", room="0.45")
+        self.assertEqual((kinds, len(provider.sent), left), ([["rate_limited"]] * 3, 1, Decimal("0.35")))
+        # With no 429, or after an answer, a first request goes out as the loop admitted it.
+        provider = self.Provider(429, 200)
+        kinds, _, _, _ = self.ask(provider, 1, 1, 1, 1, 1, keep="0.30", room="0.52")
+        self.assertEqual(kinds, [["ok"]] * 5)
+
+    def test_a_retry_checks_the_money_again_after_its_wait(self):
+        # Another call spends the room down to what must be kept while the search waits (SYNTHETIC).
+        provider = self.Provider(429)
+        meter = self.meter()
+        search = WebSearch(meter=meter, call=provider)
+
+        async def go():
+            with meter.shadow_question(TAG):
+                waiting = asyncio.ensure_future(search.search("SYNTHETIC", deadline=1000.0, keep=Decimal("0.30")))
+                await asyncio.sleep(5)
+                spare = meter.question_room() - Decimal("0.30")
+                meter.settle_fixed(meter.reserve_call(spare, SEARCH_MODEL_ONLINE, "shadow_search"), spare)
+                return await waiting
+
+        self.assertEqual((run_virtual(go()).kind, len(provider.sent)), ("rate_limited", 1))
+
+    def test_a_retry_the_meter_refuses_is_kept_for_the_forecast(self):
+        # The run's own budget has no room for another try: the loop answers KEPT_FOR_FORECAST for it.
+        provider = self.Provider(429)
+        meter = self.meter()
+        search = WebSearch(meter=meter, call=provider)
+
+        async def go():
+            with meter.shadow_question(TAG):
+                waiting = asyncio.ensure_future(search.search("SYNTHETIC", deadline=1000.0, keep=Decimal("0")))
+                await asyncio.sleep(5)
+                with mock.patch.object(meter, "reserve_call", side_effect=SpendCapReached("SYNTHETIC")):
+                    with self.assertRaises(SpendCapReached):
+                        await waiting
+
+        run_virtual(go())
 
     def test_a_retry_keeps_to_the_question_s_time(self):
         # A retry goes out only when its wait and the 60 s a request may take end by the deadline.
@@ -1733,6 +1788,10 @@ class SearchRefusals(WebCase):
         kinds, search, _, _ = self.ask(provider, 1, 1, 1, 1)
         self.assertEqual((kinds, len(provider.sent)), ([["error"], ["error"], ["off"], ["off"]], 3))
         self.assertEqual(search.off_status, 403)
+        # An answer between them, or a 403 that a retry meets, counts the same.
+        provider = self.Provider(403, 200, 429, 403, 403)
+        kinds, search, _, _ = self.ask(provider, 1, 1, 1, 1)
+        self.assertEqual((kinds, search.off_status), ([["error"], ["ok"], ["error"], ["off"]], 403))
 
     def test_a_search_waiting_to_retry_stops_when_the_question_s_search_goes_off(self):
         # Two meet a 429; the first retry gets a 401, so the second sends nothing more.

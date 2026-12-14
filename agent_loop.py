@@ -1338,7 +1338,11 @@ async def _research_calls(
         paid += worst
         extra += grow
         runnable.append(call)
-    keep = final_reserve_usd(floor + extra, live_prompt_tokens, n_finals, limits)
+    # A retry is money the plan above does not count, so it leaves the forecast's reserve and one more try of a
+    # final turn with its parse: the live functions ask again when a forecast fails.
+    again = worst_case_cached_call_cost(LOOP_MODEL, floor + extra + live_prompt_tokens, limits.final_max_tokens)
+    keep = (final_reserve_usd(floor + extra, live_prompt_tokens, n_finals, limits) + again
+            + limits.parse_reserve_usd)
     ran = await _run_calls(runnable, toolbox, research_deadline, clock, keep)
     for call_id, result in ran.items():
         results[call_id] = replace(result, text=clip_to_result_bytes(result.text, limits.result_bytes))
