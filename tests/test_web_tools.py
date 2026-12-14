@@ -1729,6 +1729,44 @@ class SearchRefusals(WebCase):
         provider = self.Provider(error, 429)
         kinds, _, _, _ = self.ask(provider, 2)
         self.assertEqual((kinds, provider.sent), ([["rate_limited", "ok"]], [0.0, 0.0, 11.0]))
+        # The same while a third, refused with them, is still waiting its turn.
+        provider = self.Provider(429, error, 429)
+        kinds, _, _, _ = self.ask(provider, 3)
+        self.assertEqual((kinds, provider.sent), ([["ok", "rate_limited", "ok"]], [0.0, 0.0, 0.0, 11.0, 12.0]))
+
+    def test_a_retry_keeps_to_the_loop_s_retry_by_and_not_to_the_research_s_end(self):
+        provider = self.Provider(429)
+        meter = self.meter()
+        call = ToolCall("call_1", "search_web", {"query": "SYNTHETIC"}, '{"query": "SYNTHETIC"}')
+
+        async def go(retry_by):
+            box = WebToolBox(search=WebSearch(meter=meter, call=provider), news=None,
+                             fetcher=Fetcher(resolve=FakeResolver(), client=httpx.AsyncClient(
+                                 transport=httpx.MockTransport(FakeWeb({}))), clock=lambda: 0.0),
+                             python_status=SandboxStatus(on=False, why="SYNTHETIC off"),
+                             python_gate=asyncio.Semaphore(1), secrets=(), boundary=BOUNDARY)
+            with meter.shadow_question(TAG):
+                result = await box.run(call, deadline=1000.0, keep=Decimal("0"), retry_by=retry_by)
+            return result.kind, box.rate_limited, box.search_off
+
+        self.assertEqual(run_virtual(go(70.0)), ("rate_limited", True, 429))
+        provider.statuses = [429]
+        self.assertEqual(run_virtual(go(71.0)), ("ok", True, None))
+
+    def test_searches_cancelled_while_they_wait_are_lost(self):
+        # One waits to retry and one waits its turn when the research ends.
+        meter = self.meter()
+        search = WebSearch(meter=meter, call=self.Provider(429, 429))
+
+        async def go():
+            with meter.shadow_question(TAG):
+                with self.assertRaises(TimeoutError):
+                    async with asyncio.timeout(5):
+                        await asyncio.gather(*(search.search("SYNTHETIC", deadline=1000.0, keep=Decimal("0"))
+                                               for _ in range(2)))
+
+        run_virtual(go())
+        self.assertEqual((search.lost_to_429, search.public_status), (2, 429))
 
     def test_retry_after_is_read_from_the_error_beneath(self):
         error = StatusError(429)
@@ -1784,6 +1822,7 @@ class SearchRefusals(WebCase):
                         await waiting
 
         run_virtual(go())
+        self.assertEqual(search.public_status, 429)
 
     def test_a_retry_keeps_to_the_question_s_time(self):
         # A retry goes out only when its wait and the 60 s a request may take end by the deadline.
