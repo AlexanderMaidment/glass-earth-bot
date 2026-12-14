@@ -1357,8 +1357,9 @@ class WebSearch:
         self.off_status: int | None = None
         self._refused = 0
         self._retries = 0
-        # True from a 429 until the next answer.
-        self._limited = False
+        # True once any request met a 429; and the searches that met one and have no answer.
+        self.rate_limited = False
+        self.lost_to_429 = 0
         # One search retries at a time, so searches of one turn do not all meet the same limit again.
         self._retrying = asyncio.Lock()
         self._gave_up = 0
@@ -1375,13 +1376,18 @@ class WebSearch:
             self.model, SEARCH_PROMPT_BOUND + SEARCH_CONTEXT_TOKENS, SEARCH_MAX_TOKENS, SHADOW_SEARCH_MAX_SEARCHES
         )
 
+    @property
+    def public_status(self) -> int | None:
+        """What the question's public line says of its search: off_status, else 429 when a 429 cost it a search."""
+        return self.off_status if self.off_status is not None else 429 if self.lost_to_429 else None
+
     def _off(self) -> ToolResult:
         return ToolResult(f"error: {SEARCH_TOOL} is off for the rest of this question: the provider answered "
                           f"{self.off_status}", ok=False, kind="off")
 
     async def _once(self, query: str) -> SearchAnswer:
         try:
-            answer = await self._call(
+            return await self._call(
                 self.model,
                 SEARCH_PROMPT.format(query=query),
                 route=self.route,
@@ -1389,14 +1395,12 @@ class WebSearch:
                 purpose=SEARCH_PURPOSE,
                 max_tokens=SEARCH_MAX_TOKENS,
             )
-            self._limited = False
-            return answer
         except SpendCapReached:
             raise
         except Exception as error:
             status = status_of(error)
             if status == 429:
-                self._limited = True
+                self.rate_limited = True
             if status == 403:
                 self._refused += 1
             if self.off_status is None and (
@@ -1406,22 +1410,18 @@ class WebSearch:
                 logger.warning("search_web is off for the rest of one question: the provider answered %s.", status)
             raise
 
-    def _leaves(self, keep: Decimal) -> bool:
-        """True when the question's room holds one more search's worst case and `keep`."""
-        # SpendMeter has no question's room: only the shadow's meter does.
-        room = getattr(self.meter, "question_room", lambda: ZERO)()
-        return room >= self.worst_case_usd() + keep
-
     def _may_retry(self, at: float, deadline: float, keep: Decimal) -> bool:
         """
         True while a request sent at `at` could take all its time and all its worst case, and leave the
         research its deadline and the forecast its money (keep).
         """
+        # SpendMeter has no question's room: only the shadow's meter does.
+        room = getattr(self.meter, "question_room", lambda: ZERO)()
         return (
             self.off_status is None
             and self._retries < SEARCH_RETRIES_A_QUESTION
             and at + SEARCH_TIMEOUT_S <= deadline
-            and self._leaves(keep)
+            and room >= self.worst_case_usd() + keep
         )
 
     async def _answer(self, query: str, deadline: float, keep: Decimal) -> SearchAnswer:
@@ -1432,6 +1432,8 @@ class WebSearch:
             if isinstance(error, SpendCapReached) or status_of(error) != 429:
                 raise
             refused, refused_at, gave_up = error, self._clock(), self._gave_up
+        # Lost, however this ends, until an answer comes.
+        self.lost_to_429 += 1
         async with self._retrying:
             # While this one waited its turn, another search's retries ran out: this one's would too.
             if self._gave_up != gave_up:
@@ -1449,7 +1451,9 @@ class WebSearch:
                 self._retries += 1
                 retried = True
                 try:
-                    return await self._once(query)
+                    answer = await self._once(query)
+                    self.lost_to_429 -= 1
+                    return answer
                 except Exception as error:
                     if isinstance(error, SpendCapReached) or status_of(error) != 429:
                         raise
@@ -1460,14 +1464,11 @@ class WebSearch:
 
     async def search(self, query: str, *, deadline: float, keep: Decimal) -> ToolResult:
         """
-        One search's result, whatever the provider answers. `deadline` is the research's end, on this
-        search's clock; `keep` is the money of the question's room that a retry must leave (US$), and
-        so must a new search while the last one met a 429: it may well be refused and booked too.
+        One search's result, whatever the provider answers. A retry ends by `deadline`, on this search's
+        clock, and leaves `keep` (US$) of the question's room.
         """
         if self.off_status is not None:
             return self._off()
-        if self._limited and not self._leaves(keep):
-            return ToolResult(RATE_LIMITED, ok=False, kind="rate_limited")
         try:
             answer = await self._answer(query, deadline, keep)
         except SpendCapReached:
@@ -1958,11 +1959,15 @@ class WebToolBox:
 
     @property
     def search_off(self) -> int | None:
-        """The status that turned search_web off for this toolbox's question, or None."""
-        return self.search.off_status
+        """The status that cost this toolbox's question its search_web, or a search of it, or None."""
+        return self.search.public_status
 
-    async def run(self, call: ToolCall, *, deadline: float, keep: Decimal) -> ToolResult:
-        result, source = await self._dispatch(call, deadline, keep)
+    @property
+    def rate_limited(self) -> bool:
+        return self.search.rate_limited
+
+    async def run(self, call: ToolCall, *, deadline: float, keep: Decimal, retry_by: float) -> ToolResult:
+        result, source = await self._dispatch(call, deadline, keep, retry_by)
         # The characters as_data removes go first, so none can split a secret past the scrub.
         text, _ = comments.without_key_like_strings(_plain(result.text), self.secrets)
         return replace(result, text=self._fitted(source, text))
@@ -1991,7 +1996,9 @@ class WebToolBox:
                 high = middle - 1
         return self._wrapped(source, cut(low))
 
-    async def _dispatch(self, call: ToolCall, deadline: float, keep: Decimal) -> tuple[ToolResult, str]:
+    async def _dispatch(
+        self, call: ToolCall, deadline: float, keep: Decimal, retry_by: float
+    ) -> tuple[ToolResult, str]:
         arguments = call.arguments if isinstance(call.arguments, dict) else {}
         name = call.name
         if name == SEARCH_TOOL or (name == NEWS_TOOL and self.news is not None):
@@ -2008,7 +2015,7 @@ class WebToolBox:
             if reason is not None:
                 return ToolResult(reason, ok=False, kind="refused"), name
             if name == SEARCH_TOOL:
-                return await self.search.search(query, deadline=deadline, keep=keep), name
+                return await self.search.search(query, deadline=retry_by, keep=keep), name
             assert self.news is not None
             return await self.news.search(query), name
         if name in (FETCH_TOOL, DOCUMENT_TOOL):

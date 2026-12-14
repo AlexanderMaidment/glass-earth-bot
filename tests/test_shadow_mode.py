@@ -249,7 +249,7 @@ def refuse_halves(request):
 class RealSearchBox(FakeToolBox):
     """FakeToolBox whose search_web and fetch_page go through the real tools first, on fakes of their own."""
 
-    async def run(self, call, *, deadline, keep):
+    async def run(self, call, *, deadline, keep, retry_by):
         async def no_search(model, prompt, *, route, meter, purpose, max_tokens):
             return web_tools.SearchAnswer(text=f"SYNTHETIC answer \ud83d to {prompt[-80:]}", hits=[], cost_usd=Decimal("0"))
 
@@ -262,7 +262,7 @@ class RealSearchBox(FakeToolBox):
             python_status=SandboxStatus(on=False, why="SYNTHETIC off"), python_gate=asyncio.Semaphore(1), secrets=(),
             boundary="0123456789ab",
         )
-        return await box.run(call, deadline=deadline, keep=keep)
+        return await box.run(call, deadline=deadline, keep=keep, retry_by=retry_by)
 
 
 class PromptCatcher(ShadowForecaster):
@@ -1389,7 +1389,7 @@ class Money(ShadowCase):
         # (c) 12.99 - 1.50 (7042 may still bill all of its cap) - 1.50 (7043) = 9.99 < 10.00.
         self.assertEqual(by_id[7043], ("not_started", "credit_floor"))
 
-    def searching_run(self, *statuses, names=("binary", "numeric"), turns=2, at_once=1, final=None):
+    def searching_run(self, *statuses, names=("binary", "numeric"), turns=2, at_once=1, final=None, cost="0.010"):
         """
         The loop job with the toolbox it makes itself, one question at a time. Each question asks for
         `at_once` searches in each of `turns` turns; the search requests get `statuses` in turn, then answers
@@ -1404,6 +1404,10 @@ class Money(ShadowCase):
             await asyncio.sleep(1)
             if left:
                 status = left.pop(0)
+                if isinstance(status, tuple):
+                    # (the seconds it takes, the status)
+                    await asyncio.sleep(status[0])
+                    status = status[1]
                 if isinstance(status, BaseException):
                     raise status
                 if status != 200:
@@ -1416,7 +1420,7 @@ class Money(ShadowCase):
             done = sum(1 for message in model.requests[-1]["messages"] if message.get("role") == "tool")
             if done >= turns * at_once:
                 return Reply(text="SYNTHETIC notes.")
-            return Reply(calls=[search(f"SYNTHETIC query {done + i}") for i in range(at_once)])
+            return Reply(calls=[search(f"SYNTHETIC query {done + i}") for i in range(at_once)], cost=cost)
 
         model = ScriptedModel(then=research, final=final)
         with mock.patch.object(general_llm, "acompletion", acompletion):
@@ -1453,7 +1457,7 @@ class Money(ShadowCase):
                 self.fresh()
                 lines, outcomes = self.searching_run(*[429] * 100, names=(name,), turns=8, at_once=6)
                 self.assertEqual([line["status"] for line in lines], ["completed"] * ids)
-                self.assertEqual([line["search_off"] for line in lines], [None] * ids)
+                self.assertEqual([line["search_off"] for line in lines], [429] * ids)
                 # A conditional's spend lines carry its own id, not a part's.
                 self.assertGreater(len(outcomes[6010 if ids == 4 else 6001]), 2)
                 self.assertLessEqual(Decimal(lines[0]["cost_usd"]), Decimal("1.50"))
@@ -1461,15 +1465,43 @@ class Money(ShadowCase):
     def test_retries_leave_a_failed_forecast_its_second_try(self):
         """
         L8, found by its checker: the live code asks again when a final turn fails. With every search rate
-        limited and the first final turn answered 500, the second must still have its money.
+        limited and the first final turn answered 500, the second must still have its money, however many
+        turns of research follow the retries.
         """
-        for turns, at_once in ((2, 2), (3, 3), (2, 6)):
+        for turns, at_once, cost in ((2, 2, "0.010"), (3, 3, "0.010"), (2, 6, "0.010"), (5, 1, "0.010"),
+                                     (3, 1, "0.05"), (8, 1, "0.05"), (5, 2, "0.10")):
+            with self.subTest(turns=turns, at_once=at_once, cost=cost):
+                self.fresh()
+                lines, _ = self.searching_run(
+                    *[429] * 100, names=("binary",), turns=turns, at_once=at_once, cost=cost,
+                    final=lambda prompt, n: Reply(error=StatusError(500)) if n == 1 else Reply(text=live_answer(prompt)))
+                self.assertEqual([(line["status"], line["search_off"]) for line in lines], [("completed", 429)])
+
+    def test_retries_leave_a_slow_forecast_the_time_of_its_second_try(self):
+        """L8: refusals that take 59 s each and ask for 100 s more, then finals of 150 s (a 500) and 200 s."""
+        def slow():
+            error = StatusError(429)
+            error.litellm_response_headers = {"retry-after": "100"}
+            return 59, error
+
+        for turns, at_once in ((1, 1), (2, 1), (3, 3)):
             with self.subTest(turns=turns, at_once=at_once):
                 self.fresh()
                 lines, _ = self.searching_run(
-                    *[429] * 100, names=("binary",), turns=turns, at_once=at_once,
-                    final=lambda prompt, n: Reply(error=StatusError(500)) if n == 1 else Reply(text=live_answer(prompt)))
-                self.assertEqual([(line["status"], line["search_off"]) for line in lines], [("completed", None)])
+                    *[slow() for _ in range(40)], names=("binary",), turns=turns, at_once=at_once,
+                    final=lambda prompt, n: (Reply(error=StatusError(500), seconds=150) if n == 1
+                                             else Reply(text=live_answer(prompt), seconds=200)))
+                self.assertEqual([line["status"] for line in lines], ["completed"])
+
+    def test_a_search_lost_to_429_shows_on_every_public_line(self):
+        """
+        L8, found by its checker: after one 429 told to wait too long, a conditional's other searches may have no
+        money left beside its forecasts. Nothing turned its search off, and the public line must say so anyway.
+        """
+        error = StatusError(429)
+        error.litellm_response_headers = {"retry-after": "121"}
+        lines, _ = self.searching_run(error, names=("conditional",), turns=8, cost="0.05")
+        self.assertEqual([(line["status"], line["search_off"]) for line in lines], [("completed", 429)] * 4)
 
     def test_a_long_retry_after_does_not_hold_the_question(self):
         """L8: a wait of 850 s would leave a slow forecast no time for its second try; the search fails at once."""

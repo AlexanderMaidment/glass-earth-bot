@@ -218,7 +218,8 @@ STATUS_FIELDS = (
     "cost_usd",
     "python_on",
     "search_route",
-    # The status (401, 402 or 403) that turned search_web off for the question, or null.
+    # 401, 402 or 403: the status that turned search_web off for the question. 429: its search stayed on, but at
+    # least one search met a 429 and never got its answer. Else null.
     "search_off",
     "seal_sha256",
     "recorded_at_utc",

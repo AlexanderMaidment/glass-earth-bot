@@ -216,7 +216,7 @@ class WebCase(OfflineTestCase):
                     boundary=BOUNDARY,
                     **extra,
                 )
-                return await box.run(call, deadline=1e9, keep=Decimal("0")), box
+                return await box.run(call, deadline=1e9, keep=Decimal("0"), retry_by=1e9), box
 
         (result, box) = asyncio.run(go())
         return result, web, box
@@ -1730,15 +1730,28 @@ class SearchRefusals(WebCase):
         kinds, _, _, _ = self.ask(provider, 2)
         self.assertEqual((kinds, provider.sent), ([["rate_limited", "ok"]], [0.0, 0.0, 11.0]))
 
-    def test_after_a_429_a_new_search_leaves_the_forecast_its_money_too(self):
-        # The room is US$0.45 (SYNTHETIC): one request, then less than a worst case above the 0.30 to keep.
-        provider = self.Provider(then=429)
-        kinds, _, left, _ = self.ask(provider, 1, 1, 1, keep="0.30", room="0.45")
-        self.assertEqual((kinds, len(provider.sent), left), ([["rate_limited"]] * 3, 1, Decimal("0.35")))
-        # With no 429, or after an answer, a first request goes out as the loop admitted it.
-        provider = self.Provider(429, 200)
-        kinds, _, _, _ = self.ask(provider, 1, 1, 1, 1, 1, keep="0.30", room="0.52")
-        self.assertEqual(kinds, [["ok"]] * 5)
+    def test_retry_after_is_read_from_the_error_beneath(self):
+        error = StatusError(429)
+        error.__cause__ = StatusError(429)
+        error.__cause__.litellm_response_headers = httpx.Headers({"retry-after": "25"})
+        self.assertEqual(web_tools.retry_after_s(error), 25.0)
+
+    def test_a_search_lost_to_429_is_counted_until_its_answer(self):
+        # (statuses, searches of each turn) -> (any 429 met, searches a 429 left with no answer)
+        for statuses, turns, met, lost in (((), (2,), False, 0), ((429,), (1,), True, 0), ((429, 429), (2, 1), True, 0),
+                                           ((429,) * 4, (1, 1), True, 1), ((403, 503), (1, 1), False, 0),
+                                           ((429, 503), (1,), True, 1)):
+            with self.subTest(statuses=statuses, turns=turns):
+                _, search, _, _ = self.ask(self.Provider(*statuses), *turns)
+                self.assertEqual((search.rate_limited, search.lost_to_429), (met, lost))
+                self.assertEqual(search.public_status, 429 if lost else None)
+        # One that was cancelled while it waited is lost too, and a status that turns search off comes first.
+        _, search, _, _ = self.ask(self.Provider(429, 429, 401), 2)
+        self.assertEqual((search.lost_to_429, search.public_status), (2, 401))
+
+    def test_the_first_status_that_turns_search_off_is_the_one_kept(self):
+        _, search, _, _ = self.ask(self.Provider(401, 402), 2)
+        self.assertEqual(search.off_status, 401)
 
     def test_a_retry_checks_the_money_again_after_its_wait(self):
         # Another call spends the room down to what must be kept while the search waits (SYNTHETIC).
@@ -1846,6 +1859,7 @@ class SearchRefusals(WebCase):
 
         self.assertEqual(run_virtual(go()).kind, "ok")
         self.assertEqual(provider.sent, [0.0, 5.0, 16.0])
+        self.assertEqual(search.lost_to_429, 1)
 
     def test_the_statuses_of_the_real_client_are_read(self):
         """The same through the real litellm.acompletion (shadow_fakes.litellm_offline): its own errors."""

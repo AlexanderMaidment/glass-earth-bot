@@ -239,8 +239,8 @@ class SizedPages(FakeToolBox):
         super().__init__(meter, names=("fetch_page",), prices={})
         self.size = size
 
-    async def run(self, call, *, deadline, keep):
-        await super().run(call, deadline=deadline, keep=keep)
+    async def run(self, call, *, deadline, keep, retry_by):
+        await super().run(call, deadline=deadline, keep=keep, retry_by=retry_by)
         size = 9000 if "big" in call.arguments["url"] else self.size
         text = ("The SYNTHETIC ministry said wheat output rose 4.2% in the third quarter. " * 400)[:size]
         return ToolResult(text=text, ok=True, kind="fetch_page")
@@ -698,7 +698,7 @@ class Money(LoopCase):
         kept = []
 
         class AllBut(FakeToolBox):
-            async def run(self, call, *, deadline, keep):
+            async def run(self, call, *, deadline, keep, retry_by):
                 if call.name != "search_web":
                     return ToolResult(text="x" * 8998, ok=True, kind="fetch_page")
                 spare = self.meter.question_room() - keep
@@ -712,6 +712,67 @@ class Money(LoopCase):
         self.assertEqual(state.rolled_back, 0)
         self.assertGreater(kept[0], Decimal("0.2"))
         self.assertEqual([request["max_tokens"] for request in model.final_requests], [10_000])
+
+    def test_after_a_429_the_research_leaves_the_forecast_a_second_try(self):
+        """
+        L8, found by its checker: from the turn after a question's first 429 every turn and every tool leaves the
+        money of a second try of the forecast, whole and with its parse, and not only a search's own retry.
+        """
+        rooms = {}
+        for limited in (False, True):
+            for finals in (1, 4):
+                with self.subTest(limited=limited, finals=finals):
+                    self.meter = shadow_meter()
+                    box = FakeToolBox(self.meter, prices={"search_web": Decimal("0.001")},
+                                      spend={"search_web": Decimal("0")})
+                    box.rate_limited = limited
+                    model = ScriptedModel(then=lambda n: Reply(calls=[search()], cost="0.03"))
+                    _, state, _, room, bound, _ = self.research_then_final(
+                        model, box, limits=LoopLimits(tool_calls=500, wall_s=9000.0), finals=finals, final=False)
+                    self.assertEqual(state.stop_reason, "money")
+                    rooms[limited, finals] = room
+                    live = live_prompt_bound_for(binary_question(), build_brief(binary_question(), now=NOW))
+                    one = worst_case_cached_call_cost(LOOP_MODEL, bound + live, 10_000) + Decimal("0.02")
+                    rest = (finals - 1) * Decimal("0.17")
+                    self.assertGreaterEqual(room, one * (2 if limited else 1) + rest)
+        for finals in (1, 4):
+            self.assertGreater(rooms[True, finals], rooms[False, finals] + Decimal("0.1"))
+
+    def test_a_retry_s_money_and_time(self):
+        """
+        What a search may pay a retry from, and until when: both tries of the first final, the further finals of a
+        conditional, and their time. A conditional's four windows hold the second try's too.
+        """
+        for finals, windows in ((1, 2), (2, 2), (4, 4)):
+            with self.subTest(finals=finals):
+                seen = []
+
+                class Box(FakeToolBox):
+                    async def run(self, call, *, deadline, keep, retry_by):
+                        seen.append((keep, deadline - retry_by, retry_by - START))
+                        return ToolResult(text="x" * 8998, ok=True, kind="ok")
+
+                self.meter = shadow_meter()
+                model = ScriptedModel([Reply(calls=[search()])])
+                _, _, _, _, bound, _ = self.research_then_final(model, Box(self.meter), finals=finals, final=False)
+                [(keep, apart, by)] = seen
+                live = live_prompt_bound_for(binary_question(), build_brief(binary_question(), now=NOW))
+                # The bound the plan used holds this turn's result at its most, and not the reply after it.
+                low = worst_case_cached_call_cost(LOOP_MODEL, live + 10_000, 10_000)
+                self.assertGreater(keep, 2 * (low + Decimal("0.02")) + (finals - 1) * Decimal("0.17"))
+                self.assertLess(keep, 2 * (worst_case_cached_call_cost(LOOP_MODEL, bound + live, 10_000)
+                                           + Decimal("0.02")) + (finals - 1) * Decimal("0.17"))
+                self.assertEqual((apart, by), ((windows - finals) * 240.0, 1200.0 - windows * 240.0))
+
+    def test_after_a_429_the_research_leaves_the_time_of_a_second_try(self):
+        for limited, ends in ((False, 960.0), (True, 720.0)):
+            with self.subTest(limited=limited):
+                self.meter = shadow_meter()
+                box = FakeToolBox(self.meter, prices={}, spend={}, seconds={"search_web": 110.0})
+                box.rate_limited = limited
+                model = ScriptedModel(then=lambda n: Reply(calls=[search()], cost="0.0001", seconds=10))
+                _, state, _, _, _, seconds = self.research_then_final(model, box, final=False)
+                self.assertEqual((state.stop_reason, seconds), ("time", ends))
 
     def test_page_results_run_only_while_the_forecast_fits(self):
         """
@@ -1050,8 +1111,8 @@ class Money(LoopCase):
         class PageBox(FakeToolBox):
             """FakeToolBox whose fetch_page returns a long Chinese page, as no WebToolBox would (it cuts its own)."""
 
-            async def run(self, call, *, deadline, keep):
-                result = await super().run(call, deadline=deadline, keep=keep)
+            async def run(self, call, *, deadline, keep, retry_by):
+                result = await super().run(call, deadline=deadline, keep=keep, retry_by=retry_by)
                 if call.name == "fetch_page":
                     result = ToolResult(text=chinese, ok=True, kind="fetch_page")
                 return result
@@ -1968,8 +2029,8 @@ class Bounds(LoopCase):
                 return super().response(reply, kwargs)
 
         class PageBox(FakeToolBox):
-            async def run(self, call, *, deadline, keep):
-                await super().run(call, deadline=deadline, keep=keep)
+            async def run(self, call, *, deadline, keep, retry_by):
+                await super().run(call, deadline=deadline, keep=keep, retry_by=retry_by)
                 if call.name == "run_python":
                     return ToolResult(text="SYNTHETIC: 42 rows.", ok=True, kind="run_python")
                 return ToolResult(text=pages[call.arguments["url"]], ok=True, kind="fetch_page")

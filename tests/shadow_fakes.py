@@ -432,6 +432,7 @@ class FakeToolBox:
         self.runs: list[ToolCall] = []
         self.running = 0
         self.most_at_once = 0
+        self.rate_limited = False
 
     def schemas(self) -> list[dict[str, Any]]:
         return [
@@ -446,7 +447,7 @@ class FakeToolBox:
     def worst_case_usd(self, name: str) -> Decimal:
         return self.prices.get(name, ZERO)
 
-    async def run(self, call: ToolCall, *, deadline: float, keep: Decimal) -> ToolResult:
+    async def run(self, call: ToolCall, *, deadline: float, keep: Decimal, retry_by: float) -> ToolResult:
         self.runs.append(call)
         self.running += 1
         self.most_at_once = max(self.most_at_once, self.running)
