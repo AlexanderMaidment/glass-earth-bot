@@ -42,6 +42,7 @@ import functools
 import ipaddress
 import json
 import logging
+import re
 import unittest
 from decimal import Decimal
 from pathlib import Path
@@ -455,6 +456,45 @@ class RequestShape(LoopCase):
                           ("parse", 4000)])
         self.assertEqual((LoopLimits().research_max_tokens, LoopLimits().final_max_tokens, main.HELPER_MAX_TOKENS,
                           web_tools.SEARCH_MAX_TOKENS), (6000, 10000, 4000, 1000))
+
+
+class Replay(OfflineTestCase):
+    """L9: a reply is mended only where it holds half of a UTF-16 pair; every other goes back as it came."""
+
+    def replayed(self, **message):
+        return agent_loop.replay_message({"choices": [{"message": {"role": "assistant", **message}}]})
+
+    def test_a_reply_with_no_half_goes_back_byte_for_byte(self):
+        # The order of the keys, an escape, spaces in the JSON, and a letter in two forms (SYNTHETIC): the cached
+        # prefix and the signed reasoning hold only while not one byte of it changes.
+        arguments = ('{"query":  "caf\\u00e9 \\ud83d\\ude00 e\u0301", "b": 1, "a": 2}', "not JSON \\u00e9 {", "", '{"n": 1e400}')
+        calls = [{"type": "function", "id": f"call_{n}", "function": {"name": "search_web", "arguments": text}}
+                 for n, text in enumerate(arguments)]
+        calls.append({"id": "call_x", "function": {"name": "search_web"}})
+        blocks = [{"type": "thinking", "thinking": " e\u0301 \u00e9 ", "signature": "SYNTHETIC", "a": None}]
+        reply = self.replayed(content=" e\u0301 \u00e9 \U0001F600 ", tool_calls=calls, reasoning_details=blocks,
+                              thinking_blocks=blocks)
+        self.assertEqual(json.dumps(reply, ensure_ascii=False), json.dumps(
+            {"role": "assistant", "content": " e\u0301 \u00e9 \U0001F600 ", "tool_calls": calls, "reasoning_details": blocks,
+             "thinking_blocks": blocks}, ensure_ascii=False))
+
+    def test_a_half_is_mended_in_every_part_of_a_reply(self):
+        half, blocks = "x \ud83d", [{"type": "thinking", "thinking": "x \ud83d"}]
+        reply = self.replayed(content=half, reasoning_details=blocks, thinking_blocks=blocks, tool_calls=[
+            {"id": half, "function": {"name": half, "arguments": '{"q": "x \\ud83d", "n": 1}'}}])
+        self.assertEqual(reply["tool_calls"][0]["function"]["arguments"], '{"q": "x \ufffd", "n": 1}')
+        self.assertIsNone(re.search("[\ud800-\udfff]", json.dumps(reply, ensure_ascii=False)))
+
+    def test_arguments_nested_very_deep_go_back_as_they_came(self):
+        # Found by L9's checker: 600 lists in lists, with an escape in them, ended the question (RecursionError).
+        for depth in (100, 600, 900):
+            for escape in ("\\u00e9", "\\ud83d"):
+                with self.subTest(depth=depth, escape=escape):
+                    arguments = f'{{"query": "{escape}", "d": ' + "[" * depth + "]" * depth + "}"
+                    reply = self.replayed(content=None, tool_calls=[
+                        {"id": "call_1", "function": {"name": "search_web", "arguments": arguments}}])
+                    if depth > 100 or escape == "\\u00e9":
+                        self.assertEqual(reply["tool_calls"][0]["function"]["arguments"], arguments)
 
 
 class Limits(LoopCase):

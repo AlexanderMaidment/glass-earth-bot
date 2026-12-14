@@ -961,7 +961,7 @@ def replay_message(response: Any) -> dict[str, Any]:
     replay = without_surrogates(replay)
     for call in replay.get("tool_calls") or []:
         function = call.get("function")
-        if isinstance(function, dict):
+        if isinstance(function, dict) and "arguments" in function:
             function["arguments"] = _mended_arguments(function.get("arguments"))
     return replay
 
@@ -972,10 +972,11 @@ def _mended_arguments(raw: Any) -> Any:
         return raw
     try:
         value = json.loads(raw)
-    except ValueError:
+        mended = without_surrogates(value)
+        return raw if mended == value else json.dumps(mended, ensure_ascii=False)
+    except (ValueError, RecursionError):
+        # Not JSON, or nested too deep to walk: no real call to a tool here is.
         return raw
-    mended = without_surrogates(value)
-    return raw if mended == value else json.dumps(mended, ensure_ascii=False)
 
 
 def finish_reason_of(response: Any) -> str | None:
