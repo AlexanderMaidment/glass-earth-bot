@@ -23,7 +23,7 @@ What glass-earth-bot learns from the questions it has forecast, once they resolv
 
 ## Calibration so far
 
-From the 138 resolved questions reported so far.
+From the 144 resolved questions reported so far.
 
 Yes/no questions, by our forecast of Yes. Each bin holds forecasts from its lower edge up to, not including, its upper edge; the last one includes 100%.
 
@@ -31,8 +31,8 @@ Yes/no questions, by our forecast of Yes. Each bin holds forecasts from its lowe
 | --- | --- | --- | --- |
 | 0% to 10% | 1 | 3% | 0% |
 | 10% to 20% | 8 | 16.4% | 25% |
-| 20% to 30% | 7 | 22.4% | 42.9% |
-| 30% to 40% | 6 | 34% | 33.3% |
+| 20% to 30% | 8 | 22.6% | 50% |
+| 30% to 40% | 7 | 34.6% | 28.6% |
 | 40% to 50% | 6 | 41.5% | 16.7% |
 | 50% to 60% | 5 | 55.8% | 40% |
 | 60% to 70% | 4 | 62% | 50% |
@@ -44,15 +44,32 @@ By question type:
 
 | Type | Count | Mean Brier | Mean log score | Mean above uniform |
 | --- | --- | --- | --- | --- |
-| Yes/no | 43 | 0.202 | -0.587 | 0.107 |
-| Multiple choice | 20 | n/a | -1.156 | 0.442 |
-| Numeric | 41 | n/a | -4.817 | 0.406 |
-| Discrete | 34 | n/a | -3.774 | 0.389 |
+| Yes/no | 45 | 0.209 | -0.603 | 0.090 |
+| Multiple choice | 21 | n/a | -1.147 | 0.468 |
+| Numeric | 43 | n/a | -4.740 | 0.435 |
+| Discrete | 35 | n/a | -3.725 | 0.401 |
 | Date | 0 | n/a | n/a | n/a |
 
 ## Mornings
 
 Newest first.
+
+### 16 December 2026
+
+6 newly resolved questions.
+
+| Question | Type | Outcome | Our forecast | Brier | Log score | Above uniform | Metaculus baseline | Metaculus peer |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| [Question 46580](https://www.metaculus.com/questions/46347/) | Multiple choice | option 6 of 7 | 38% on the outcome | n/a | -0.968 | 0.978 | 40.8 | -15.4 |
+| [Question 46719](https://www.metaculus.com/questions/46463/) | Discrete | 11.0 | 12.6% in the outcome's bin | n/a | -2.070 | 0.808 | 37.8 | 0.0 |
+| [Question 46884](https://www.metaculus.com/questions/46624/) | Yes/no | No | 38% Yes | 0.144 | -0.478 | 0.215 | 29.1 | -7.8 |
+| [Question 47073](https://www.metaculus.com/questions/46815/) | Numeric | 17.12 | 0.555% in the outcome's bin | n/a | -5.194 | 0.209 | 9.8 | -0.9 |
+| [Question 47074](https://www.metaculus.com/questions/46816/) | Numeric | below the lower bound | 32.2% beyond the bound | n/a | -1.133 | 1.862 | 87.2 | 81.1 |
+| [Question 47188](https://www.metaculus.com/questions/46934/) | Yes/no | Yes | 24% Yes | 0.578 | -1.427 | -0.734 | -99.6 | -27.4 |
+
+Worst misses:
+
+1. [Question 47188](https://www.metaculus.com/questions/46934/): 24% Yes, outcome Yes, log score -1.427. Cause: It over-weighted the shorter month and recent declines, underestimating how ordinary fluctuations could keep encounters above the threshold.
 
 ### 14 December 2026
 
