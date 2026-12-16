@@ -71,6 +71,8 @@ Worst misses:
 
 1. [Question 47188](https://www.metaculus.com/questions/46934/): 24% Yes, outcome Yes, log score -1.427. Cause: It over-weighted the shorter month and recent declines, underestimating how ordinary fluctuations could keep encounters above the threshold.
 
+Stopped early: a request failed (ReadTimeout). 8 of 171 posts were checked and nothing was retried; the rest wait for the next morning.
+
 ### 14 December 2026
 
 37 newly resolved questions.
