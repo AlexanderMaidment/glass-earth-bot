@@ -23,7 +23,7 @@ What glass-earth-bot learns from the questions it has forecast, once they resolv
 
 ## Calibration so far
 
-From the 144 resolved questions reported so far.
+From the 145 resolved questions reported so far.
 
 Yes/no questions, by our forecast of Yes. Each bin holds forecasts from its lower edge up to, not including, its upper edge; the last one includes 100%.
 
@@ -33,7 +33,7 @@ Yes/no questions, by our forecast of Yes. Each bin holds forecasts from its lowe
 | 10% to 20% | 8 | 16.4% | 25% |
 | 20% to 30% | 8 | 22.6% | 50% |
 | 30% to 40% | 7 | 34.6% | 28.6% |
-| 40% to 50% | 6 | 41.5% | 16.7% |
+| 40% to 50% | 7 | 42.4% | 28.6% |
 | 50% to 60% | 5 | 55.8% | 40% |
 | 60% to 70% | 4 | 62% | 50% |
 | 70% to 80% | 3 | 71.7% | 100% |
@@ -44,7 +44,7 @@ By question type:
 
 | Type | Count | Mean Brier | Mean log score | Mean above uniform |
 | --- | --- | --- | --- | --- |
-| Yes/no | 45 | 0.209 | -0.603 | 0.090 |
+| Yes/no | 46 | 0.210 | -0.606 | 0.088 |
 | Multiple choice | 21 | n/a | -1.147 | 0.468 |
 | Numeric | 43 | n/a | -4.740 | 0.435 |
 | Discrete | 35 | n/a | -3.725 | 0.401 |
@@ -53,6 +53,18 @@ By question type:
 ## Mornings
 
 Newest first.
+
+### 17 December 2026
+
+1 newly resolved question.
+
+| Question | Type | Outcome | Our forecast | Brier | Log score | Above uniform | Metaculus baseline | Metaculus peer |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| [Question 47196](https://www.metaculus.com/questions/46942/) | Yes/no | Yes | 48% Yes | 0.270 | -0.734 | -0.041 | -1.9 | -4.2 |
+
+Worst misses:
+
+1. [Question 47196](https://www.metaculus.com/questions/46942/): 48% Yes, outcome Yes, log score -0.734. Cause: It underweighted how strongly the early December attack surge would persist, assuming the burst was more likely to fade before the forecast week.
 
 ### 16 December 2026
 

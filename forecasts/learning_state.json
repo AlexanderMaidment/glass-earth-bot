@@ -414,6 +414,15 @@
    "worst": [
     47188
    ]
+  },
+  "2026-12-17": {
+   "notes": [],
+   "questions": [
+    47196
+   ],
+   "worst": [
+    47196
+   ]
   }
  },
  "questions": {
@@ -3582,6 +3591,28 @@
    "question_id": 47188,
    "reported_on": "2026-12-16",
    "resolved_at_utc": "2026-12-15T12:31:00Z",
+   "score_note": null,
+   "type": "binary"
+  },
+  "47196": {
+   "above_uniform": -0.040821994520255145,
+   "brier": 0.27040000000000003,
+   "cause": "It underweighted how strongly the early December attack surge would persist, assuming the burst was more likely to fade before the forecast week.",
+   "closed_at_utc": "2026-12-11T09:00:00Z",
+   "forecast_recorded_at_utc": "2026-12-11T08:01:17Z",
+   "forecast_source": "ledger",
+   "forecast_text": "48% Yes",
+   "log_score": -0.7339691750802004,
+   "metaculus_baseline_score": -1.92103819481085,
+   "metaculus_peer_score": -4.154654212853734,
+   "outcome": "yes",
+   "outcome_text": "Yes",
+   "post_id": 46942,
+   "probability_on_outcome": 0.48,
+   "probability_yes": 0.48,
+   "question_id": 47196,
+   "reported_on": "2026-12-17",
+   "resolved_at_utc": "2026-12-16T13:56:00Z",
    "score_note": null,
    "type": "binary"
   }
