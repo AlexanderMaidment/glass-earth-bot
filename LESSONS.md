@@ -23,7 +23,7 @@ What glass-earth-bot learns from the questions it has forecast, once they resolv
 
 ## Calibration so far
 
-From the 145 resolved questions reported so far.
+From the 148 resolved questions reported so far.
 
 Yes/no questions, by our forecast of Yes. Each bin holds forecasts from its lower edge up to, not including, its upper edge; the last one includes 100%.
 
@@ -31,12 +31,12 @@ Yes/no questions, by our forecast of Yes. Each bin holds forecasts from its lowe
 | --- | --- | --- | --- |
 | 0% to 10% | 1 | 3% | 0% |
 | 10% to 20% | 8 | 16.4% | 25% |
-| 20% to 30% | 8 | 22.6% | 50% |
+| 20% to 30% | 9 | 23.2% | 44.4% |
 | 30% to 40% | 7 | 34.6% | 28.6% |
 | 40% to 50% | 7 | 42.4% | 28.6% |
 | 50% to 60% | 5 | 55.8% | 40% |
 | 60% to 70% | 4 | 62% | 50% |
-| 70% to 80% | 3 | 71.7% | 100% |
+| 70% to 80% | 4 | 71.5% | 100% |
 | 80% to 90% | 2 | 87% | 100% |
 | 90% to 100% | 1 | 90% | 100% |
 
@@ -44,15 +44,27 @@ By question type:
 
 | Type | Count | Mean Brier | Mean log score | Mean above uniform |
 | --- | --- | --- | --- | --- |
-| Yes/no | 46 | 0.210 | -0.606 | 0.088 |
+| Yes/no | 48 | 0.205 | -0.594 | 0.099 |
 | Multiple choice | 21 | n/a | -1.147 | 0.468 |
 | Numeric | 43 | n/a | -4.740 | 0.435 |
-| Discrete | 35 | n/a | -3.725 | 0.401 |
+| Discrete | 36 | n/a | -3.669 | 0.401 |
 | Date | 0 | n/a | n/a | n/a |
 
 ## Mornings
 
 Newest first.
+
+### 18 December 2026
+
+3 newly resolved questions.
+
+| Question | Type | Outcome | Our forecast | Brier | Log score | Above uniform | Metaculus baseline | Metaculus peer |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| [Question 46729](https://www.metaculus.com/questions/46473/) | Discrete | 4.0 | 18.3% in the outcome's bin | n/a | -1.699 | 0.431 | 17.9 | 34.6 |
+| [Question 47190](https://www.metaculus.com/questions/46936/) | Yes/no | No | 28% Yes | 0.078 | -0.329 | 0.365 | 49.6 | 13.0 |
+| [Question 47192](https://www.metaculus.com/questions/46938/) | Yes/no | Yes | 71% Yes | 0.084 | -0.342 | 0.351 | 31.5 | 1.4 |
+
+No misses: every forecast did at least as well as a uniform one.
 
 ### 17 December 2026
 
