@@ -23,8 +23,10 @@ differently but give the same forecast, such as one in percentages and one in
 fractions, or an option name written two ways. structure_output compares the
 readings as written, so the try failed, though the bot reads both the same
 (option_list_from_raw). The parser fix of 9 November 2026 named this as a
-known limit. The other shapes are answers the bot cannot use, and they are
-refused as before. Everything here is SYNTHETIC; nothing reaches the network.
+known limit. The bot now compares the readings by the forecast each gives
+(option_parsing.agreed_reading), so such an answer gets its forecast. The
+other shapes are answers the bot cannot use, and they are refused as before.
+Everything here is SYNTHETIC; nothing reaches the network.
 """
 
 import asyncio
@@ -36,7 +38,7 @@ from pathlib import Path
 
 from forecasting_tools import ForecastReport, MultipleChoiceQuestion
 
-from option_parsing import RawPredictedOptionList, option_list_from_raw
+from option_parsing import RawPredictedOptionList, agreed_reading, option_list_from_raw
 from support import OfflineTestCase, load_fixture
 
 import main  # noqa: E402  (after support, which clears the environment)
@@ -141,6 +143,101 @@ class EachReadingOnItsOwn(unittest.TestCase):
         self.assertTrue(read(NAMED_ANOTHER_WAY) != read(AS_NAMED))
 
 
+class AgreedReading(unittest.TestCase):
+    """The parser's two readings of one answer: one reading, or a failed try."""
+
+    def agreed(self, *readings):
+        return agreed_reading(OPTIONS, [read(reading) for reading in readings])
+
+    def assert_refused(self, *readings):
+        with self.assertRaises(ValueError):
+            self.agreed(*readings)
+
+    def test_readings_equal_as_written_are_one_reading_as_before(self):
+        self.assertEqual(self.agreed(IN_FRACTIONS, IN_FRACTIONS), read(IN_FRACTIONS))
+        # Not read here: the caller reads the first, and refuses it as before.
+        empty = {"predicted_options": []}
+        self.assertEqual(self.agreed(empty, empty), read(empty))
+
+    def test_one_answer_in_two_notations_is_one_reading(self):
+        for readings in ((IN_PERCENTAGES, IN_FRACTIONS), (IN_FRACTIONS, IN_PERCENTAGES)):
+            with self.subTest(first=values_of(read(readings[0]))):
+                with self.assertLogs("option_parsing", level="INFO") as logs:
+                    self.assertEqual(self.agreed(*readings), read(readings[0]))
+                self.assertIn("give the same forecast: read as one", logs.output[-1])
+
+    def test_sums_within_the_tolerance_of_100_in_two_notations_are_one_reading(self):
+        # 98.5 and 102, the sums of question 46579's case (tests/test_option_parsing.py).
+        for total in (98.5, 102):
+            with self.subTest(total=total):
+                in_percentages = rows(zip(OPTIONS, [share * total for share in SHARES]))
+                in_fractions = rows(zip(OPTIONS, [share * total / 100 for share in SHARES]))
+                with self.assertLogs("option_parsing", level="INFO"):
+                    self.agreed(in_percentages, in_fractions)
+
+    def test_names_written_two_ways_are_one_reading(self):
+        with self.assertLogs("option_parsing", level="INFO"):
+            self.assertEqual(self.agreed(AS_NAMED, NAMED_ANOTHER_WAY), read(AS_NAMED))
+
+    def test_the_same_rows_in_another_order_are_one_reading(self):
+        pairs = list(zip(OPTIONS, SHARES))
+        with self.assertLogs("option_parsing", level="INFO"):
+            self.agreed(rows(pairs), rows(pairs[::-1]))
+
+    def test_an_option_at_0_written_or_left_out_is_one_reading(self):
+        # The parser is told to write an option at 0%; one it leaves out gets 0.
+        pairs = list(zip(OPTIONS[:4], [0.5, 0.3, 0.15, 0.05]))
+        with self.assertLogs("option_parsing", level="INFO"):
+            self.agreed(rows(pairs + [("Shade E", 0)]), rows(pairs))
+
+    def test_readings_that_say_different_things_are_refused(self):
+        pairs = list(zip(OPTIONS, SHARES))
+        different = {
+            "a number": [("Shade A", 0.41), ("Shade B", 0.323)] + pairs[2:],
+            "ten times the numbers": [(name, share * 10) for name, share in pairs],
+            "percentages that sum to 60": [(name, share * 60) for name, share in pairs],
+            "fractions that sum to 0.6": [(name, share * 0.6) for name, share in pairs],
+        }
+        for what, other in different.items():
+            with self.subTest(what=what):
+                for reading in (IN_FRACTIONS, IN_PERCENTAGES):
+                    self.assert_refused(reading, rows(other))
+                    self.assert_refused(rows(other), reading)
+
+    def test_a_row_left_out_that_held_a_share_is_refused(self):
+        # Left out, Shade E gets 0 and then the floor, not its 3.6%.
+        pairs = list(zip(OPTIONS, SHARES))
+        for reading in (IN_FRACTIONS, IN_PERCENTAGES):
+            with self.assertLogs("option_parsing", level="WARNING"):
+                self.assert_refused(reading, rows(pairs[:-1]))
+
+    def test_readings_that_differ_with_a_name_that_is_no_option_are_refused(self):
+        pairs = list(zip(OPTIONS, SHARES))
+        for other in (
+            [("Shade Z", 0.46)] + pairs[1:],
+            pairs + [("Total", 1.0)],
+            [],
+        ):
+            with self.subTest(other=other):
+                self.assert_refused(IN_FRACTIONS, rows(other))
+                self.assert_refused(rows(other), IN_FRACTIONS)
+
+    def test_percentages_mostly_on_a_name_that_is_no_option_are_refused(self):
+        # Read on its own, a list in percentages with 99 on a name that is no
+        # option and 1 on an option is read as fractions, so the option gets
+        # the whole forecast (option_list_from_raw, unchanged; measured at
+        # 78e26fe). Two readings of such an answer never agree here, in two
+        # notations or with a name written another way.
+        in_percentages = rows([("Shade A", 1), ("Shade Z", 99)])
+        for other in (
+            rows([("Shade A", 0.01), ("Shade Z", 0.99)]),
+            rows([("shade a", 1), ("Shade Z", 99)]),
+        ):
+            with self.subTest(other=other):
+                self.assert_refused(in_percentages, other)
+                self.assert_refused(other, in_percentages)
+
+
 class WhatTheParserIsShown(unittest.TestCase):
     def test_the_schema_the_parser_must_fill(self):
         # The class docstring is prompt text: it is the description in the
@@ -238,9 +335,11 @@ class InsideTheBot(OfflineTestCase):
         self.assert_forecast(report)
 
     def test_two_readings_that_differ_get_no_forecast(self):
+        # Refused by agreed_reading now, where structure_output refused them
+        # before: the bot reads each answer twice and compares the readings.
         with self.assertLogs("main", level="WARNING"):
             report = self.forecast("two_readings_that_differ")
-        self.assert_fails_as_question_47348_did(report, "ValueError", "structure_output")
+        self.assert_fails_as_question_47348_did(report, "ValueError", "agreed_reading")
 
     def test_no_option_read_gets_no_forecast(self):
         with self.assertLogs("main", level="WARNING"):
@@ -270,6 +369,21 @@ class InsideTheBot(OfflineTestCase):
         )
         [alert] = self.bot.alerts.alerts
         self.assertEqual(alert.detail, f"parsing failed (ValueError); {main.SECOND_PARSER_MODEL} stands in")
+
+    def test_with_the_second_lab_on_readings_that_agree_but_cannot_be_used_are_refused_as_before(self):
+        # L4 as before: the second lab stands in for a parse that fails, not
+        # for an answer that the parser read the same way twice and the bot
+        # cannot use.
+        self.set_env(GLASS_EARTH_SECOND_LAB="true")
+        with self.assertLogs("main", level="WARNING"):
+            report = self.forecast("no_option_read")
+        self.assert_fails_as_question_47348_did(report, "ValueError", "option_list_from_raw")
+        self.assertNotIn(main.SECOND_PARSER_MODEL, [call["model"] for call in self.models.calls])
+
+    def test_with_the_second_lab_on_one_answer_in_two_notations_needs_no_second_lab(self):
+        self.set_env(GLASS_EARTH_SECOND_LAB="true")
+        self.assert_forecast(self.forecast("one_answer_in_two_notations"))
+        self.assertEqual([call["model"] for call in self.parser_calls()], [main.HELPER_MODEL] * 2)
 
 
 if __name__ == "__main__":
