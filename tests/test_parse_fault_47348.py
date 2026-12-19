@@ -37,15 +37,19 @@ import subprocess
 import sys
 import tempfile
 import traceback
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 # First: no .env, no network, the fakes installed (tests/support.py).
 from support import OfflineTestCase, load_fixture  # isort: skip
 
-from forecasting_tools import ForecastReport, MultipleChoiceQuestion
+import forecasting_tools.util.misc as library_tries
+from forecasting_tools import BinaryQuestion, ForecastReport, MultipleChoiceQuestion
 
 from option_parsing import RawPredictedOptionList, agreed_reading, option_list_from_raw
+from spend import SpendCapReached
 
 import main  # noqa: E402  (after support, which clears the environment)
 
@@ -430,6 +434,95 @@ class InsideTheBot(OfflineTestCase):
         self.set_env(GLASS_EARTH_SECOND_LAB="true")
         self.assert_forecast(self.forecast("one_answer_in_two_notations"))
         self.assertEqual([call["model"] for call in self.parser_calls()], [main.HELPER_MODEL] * 2)
+
+
+def yes_no_question():
+    return BinaryQuestion(
+        question_text="Will the SYNTHETIC event happen?",
+        id_of_post=106,
+        id_of_question=1006,
+        page_url="https://www.metaculus.com/questions/106/",
+        background_info="SYNTHETIC background.",
+        resolution_criteria="SYNTHETIC criteria.",
+        fine_print="SYNTHETIC fine print.",
+        tournament_slugs=["bot-testing-area"],
+    )
+
+
+class TheCapAndTheSecondLab(OfflineTestCase):
+    """
+    The daily cap is never retried past: a parse the cap refuses ends the
+    question, and the second lab's parser does not stand in (_parse_with). The
+    multiple choice path and the yes/no path both parse through _parse_with.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.set_env(GLASS_EARTH_SECOND_LAB="true")
+        # forecasting-tools waits a second before it tries a failed parser
+        # call again. Here the wait is noted, not taken.
+        self.waits = []
+
+        async def note_the_wait(seconds):
+            self.waits.append(seconds)
+
+        patch = mock.patch.object(library_tries, "asyncio", types.SimpleNamespace(sleep=note_the_wait))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def forecast_with_the_parser_refused(self, question, refusal):
+        """The question forecast while the meter refuses every call made for the parser, with this error."""
+        self.bot = self.make_bot(publish=False, skip=False)
+        allow = self.bot.meter.ensure_affordable
+
+        def refuse_the_parser(amount, model, purpose):
+            if purpose == "parser":
+                raise refusal
+            return allow(amount, model, purpose)
+
+        with mock.patch.object(self.bot.meter, "ensure_affordable", side_effect=refuse_the_parser):
+            [report] = asyncio.run(self.bot.forecast_questions([question], return_exceptions=True))
+        return report
+
+    def parser_calls(self):
+        return [call for call in self.models.calls if PARSER_PROMPT in call["prompt"]]
+
+    def what_happened(self, report):
+        called = [call["model"] for call in self.models.calls]
+        return f"{type(report).__name__}; calls: {called}; alerts: {self.bot.alerts.counts()}"
+
+    def assert_ended_by_the_cap(self, report):
+        self.assertTrue(isinstance(report, BaseException), self.what_happened(report))
+        self.assertTrue(main._caused_by(report, SpendCapReached), self.what_happened(report))
+        self.assertEqual(self.parser_calls(), [])
+        self.assertNotIn(main.SECOND_PARSER_MODEL, [call["model"] for call in self.models.calls])
+        self.assertNotIn("second_lab", self.bot.alerts.counts())
+        # No new try: the forecaster was asked once.
+        self.assertEqual(len(self.models.forecast_calls), 1)
+
+    def answer_the_multiple_choice_question(self):
+        answer = "\n".join(SHAPES["one_answer_in_two_notations"]["forecaster_answer"])
+        self.models.forecast_answer = lambda model, prompt, n: answer
+        self.models.parse_answer = readings_in_turn([IN_FRACTIONS])
+
+    def test_a_multiple_choice_parse_refused_by_the_cap_ends_the_question(self):
+        self.answer_the_multiple_choice_question()
+        refusal = SpendCapReached("SYNTHETIC: the cap has no room for the parser")
+        self.assert_ended_by_the_cap(self.forecast_with_the_parser_refused(question(), refusal))
+
+    def test_a_yes_no_parse_refused_by_the_cap_ends_the_question(self):
+        refusal = SpendCapReached("SYNTHETIC: the cap has no room for the parser")
+        self.assert_ended_by_the_cap(self.forecast_with_the_parser_refused(yes_no_question(), refusal))
+
+    def test_a_parse_that_fails_for_another_reason_goes_to_the_second_lab(self):
+        # The same refusal, but not the cap's: the second lab's parser stands
+        # in, and the question gets its forecast.
+        self.answer_the_multiple_choice_question()
+        report = self.forecast_with_the_parser_refused(question(), RuntimeError("SYNTHETIC: the parser failed"))
+        self.assertTrue(isinstance(report, ForecastReport), self.what_happened(report))
+        self.assertEqual([call["model"] for call in self.parser_calls()], [main.SECOND_PARSER_MODEL] * 2)
+        self.assertEqual(self.bot.alerts.counts(), {"second_lab": 1})
+        self.assertEqual(len(self.models.forecast_calls), 1)
 
 
 # Imports this module in a new Python with every connection that is not to
