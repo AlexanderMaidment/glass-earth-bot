@@ -161,6 +161,20 @@ jobs:
           GLASS_EARTH_P2_EVEN_FLOOR: ${{ vars.GLASS_EARTH_P2_EVEN_FLOOR }}
           # P2's shadow allowance, in US dollars a UTC day, apart from the daily cap. Unset: 0, so the shadow asks nothing. Read only while P2 is in shadow.
           GLASS_EARTH_P2_SHADOW_ALLOWANCE_USD: ${{ vars.GLASS_EARTH_P2_SHADOW_ALLOWANCE_USD }}
+          # Parity (parity.py): true gives a binary or multiple choice
+          # question five forecasts from GLASS_EARTH_PARITY_MODEL (unset:
+          # anthropic/claude-opus-5.5) at its highest reasoning setting, at
+          # most GLASS_EARTH_PARITY_MAX_USD a question (unset: 0.80), beside
+          # today's single forecast, kept unposted. Unset or false: off.
+          GLASS_EARTH_PARITY: ${{ vars.GLASS_EARTH_PARITY }}
+          GLASS_EARTH_PARITY_MODEL: ${{ vars.GLASS_EARTH_PARITY_MODEL }}
+          GLASS_EARTH_PARITY_MAX_USD: ${{ vars.GLASS_EARTH_PARITY_MAX_USD }}
+          # The optional AskNews source (asknews_source.py): true adds
+          # AskNews's articles to each question's research, each search
+          # booked at GLASS_EARTH_ASKNEWS_USD_PER_CALL (unset: 0). It uses
+          # the AskNews secrets above. Unset or false: off.
+          GLASS_EARTH_ASKNEWS: ${{ vars.GLASS_EARTH_ASKNEWS }}
+          GLASS_EARTH_ASKNEWS_USD_PER_CALL: ${{ vars.GLASS_EARTH_ASKNEWS_USD_PER_CALL }}
       - name: Commit the forecast ledger and spend record
         # Runs even if the bot step failed, so forecasts submitted and money
         # spent before the failure are still recorded, and so is the day a

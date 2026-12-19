@@ -121,6 +121,10 @@ MODEL_FORECAST_FIELDS = ("model", "forecast")
 # by its 0-based index in the question's option order, as text ("0", "1",
 # ...), never by its label, which is site text.
 RECORD_EXTRA_FIELDS = ("option_count", "salt")
+# Fields a record has only when the entry has them, placed after
+# RECORD_FIELDS: "parity" is parity's note (parity.note), numbers and fixed
+# words only, written only for a question parity planned.
+OPTIONAL_RECORD_FIELDS = ("parity",)
 # A sealed line is revealed only once Metaculus reports its question with one
 # of these statuses, never because its scheduled close time has passed:
 # Metaculus can move a close.

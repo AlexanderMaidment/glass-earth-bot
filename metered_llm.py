@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from contextvars import ContextVar
 from decimal import Decimal
 from typing import Any, Callable
 
@@ -112,6 +113,12 @@ def _prompt_text(prompt: Any) -> str:
         return str(prompt)
 
 
+# The purpose the calls made now are booked under, when it is not the model's
+# own: a parity draw's parsing is booked as part of the draw, and the unposted
+# single forecast under its own name (parity.py). Unset, nothing changes.
+booked_as: ContextVar[str | None] = ContextVar("booked_as", default=None)
+
+
 class MeteredLlm(GeneralLlm):
     def __init__(
         self,
@@ -130,7 +137,7 @@ class MeteredLlm(GeneralLlm):
             raise ValueError("Every metered model needs a positive max_tokens")
         price_for(model)  # fail at start-up, not mid-run, for an unpriced model
         super().__init__(model=model, max_tokens=max_tokens, **kwargs)
-        self.purpose = purpose
+        self._purpose = purpose
         self.meter = meter
         self.max_output_tokens = max_tokens
         self.max_searches = max_searches
@@ -138,6 +145,10 @@ class MeteredLlm(GeneralLlm):
         self.watch = watch
         # Waits before each new try after a dropped connection; none: no new try.
         self.retry_waits = tuple(retry_waits)
+
+    @property
+    def purpose(self) -> str:
+        return booked_as.get() or self._purpose
 
     def worst_case_for_prompt(self, prompt: Any) -> Decimal:
         prompt_tokens = estimate_tokens(_prompt_text(prompt)) + self.search_context_tokens

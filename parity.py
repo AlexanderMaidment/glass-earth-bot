@@ -1,0 +1,720 @@
+"""
+Parity with the public bot template (GLASS_EARTH_PARITY, off by default).
+
+The public Metaculus bot template makes five forecasts from one research
+text and combines them: the median for a yes/no question, the mean for a
+multiple choice one. Today's bot makes one forecast. With the switch on, a
+binary or multiple choice question on the usual route gets five separate
+forecasts ("draws") from the same research text, each from the parity model
+(GLASS_EARTH_PARITY_MODEL) at its highest reasoning setting:
+
+- Binary: the median of the draws that were read, held between 1% and 99%.
+- Multiple choice: the mean of the draws' option vectors, rescaled to sum to
+  1, with no option under 1% (the multiple choice guardrail's floor).
+- A draw that fails or cannot be read is dropped. With at least 3 of the 5
+  read, those are aggregated. With fewer, one more round makes only the
+  draws still missing to reach 3. With fewer than 3 after that round, the
+  question gets today's single call. Parity never skips a question.
+- When a money limit stops the draws, the draws already read are aggregated
+  (reading 3 below).
+- Numeric, discrete, date and conditional questions keep today's path
+  (takes_parity is the switch point; see LATER below).
+
+The paired record: with parity on, today's single forecast is made as well,
+never posted, and sealed in the ledger line of the posted forecast together
+with every draw, the plan, the costs and the times (the "parity" field).
+
+Money. Every call of a draw is booked in the spend log under
+parity_forecaster and every call of the unposted single forecast under
+parity_old_shadow, and the daily cap counts them like any other call. Two
+more limits apply, both on worst cases, so neither can be passed:
+
+- GLASS_EARTH_PARITY_MAX_USD (default 0.80) caps what one question may book
+  in all. A draw starts only if the question's bookings so far, the worst
+  cases of its draws still running and this draw's worst case fit under it.
+  When it stops further draws, the draws already made are aggregated. A
+  draw at its worst case (opus-5.5 writing its 10,000-token limit) costs
+  about US$0.21 (c), so draws that write that much stop at three under the
+  default cap, and those three are aggregated (scripts/parity_dry_run.py).
+- The reserve. Before a question, today's single-call price (the mean cost
+  of a question over the 7 UTC days before today, at least US$0.15) is held
+  back for every question still to come today: those waiting in this batch,
+  plus the busiest of the 14 UTC days before today minus the questions done
+  today. Extra draws are paid only from what is left above that reserve.
+  When it runs short the plan drops the unposted single forecast first, then
+  makes 3 draws, then today's single call (choose_plan). The plan is made
+  when the question starts, from money and counts only: arrival order
+  decides, never the question's content.
+
+LATER (not built: P2 is not on main). Once the P2 numeric engine is on main,
+numeric and discrete questions take parity as five P2 runs from the same
+research text at the parity model's highest setting, their CDFs averaged
+point by point (P2 pools its members by their mean), with the same 3 of 5
+rule, one retry round and fall-back, booked under parity_forecaster. The
+change is then: takes_parity accepts those types, the draw calls P2's member
+run, and aggregate gets a branch that averages the CDFs.
+
+Readings of cases the rule leaves open, each the one that spends less and
+never skips a question (tests/test_parity.py names a test for each):
+
+1. "One retry" is one more round of only the missing draws, not a retry of
+   every failed draw.
+2. The per-question cap counts everything booked for the question, its
+   research and summary included, and is checked on worst cases.
+3. When a money limit stops the draws (the per-question cap, the plan's
+   extra, the daily cap, or the meter's rest for a failing model), the
+   draws already read are aggregated, even 1 or 2, and no other call is
+   made: the rule's words for the cap are that it "aggregates the draws
+   already made", and this spends less than a single call on top. With no
+   draw read the question gets today's single call. The 3 of 5 rule and its
+   retry round are for draws that were made and could not be read.
+4. A draw's parsing calls are booked under parity_forecaster too.
+5. The reserve counts the questions waiting in this batch and, on top, the
+   busiest day's count minus those done today (the literal sum).
+6. The 7 and 14 days are complete UTC days before today.
+7. With more than 50 options a 1% floor would take over half of the
+   probability, so the multiple choice guardrail's floor for such a
+   question (half the probability shared equally) stands.
+8. The question's cheaper path (degrade before skip) keeps today's path.
+9. With no spend history the price is the floor and the busiest day is 0.
+10. The fall-back single call is today's call and is always made, also when
+    the question's bookings are at the per-question cap: never skipping a
+    question comes first. The question's hold on the daily cap covers it.
+11. A draw is read by today's parsing, unchanged, so a multiple choice
+    draw's options are floored at 1% as each is read, before the mean, and
+    the mean is floored again.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import statistics
+from dataclasses import dataclass, field
+from datetime import date, timedelta
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Iterable, Mapping, Sequence
+
+from forecasting_tools import BinaryQuestion, MetaculusQuestion, MultipleChoiceQuestion, PredictedOptionList
+
+from guardrails import binary_bounds, guard_option_list, multiple_choice_floor
+from spend import FORECAST_RUN_MODES, ZERO, amount_setting, money_text
+
+logger = logging.getLogger(__name__)
+
+PARITY_ENV = "GLASS_EARTH_PARITY"
+MODEL_ENV = "GLASS_EARTH_PARITY_MODEL"
+MAX_USD_ENV = "GLASS_EARTH_PARITY_MAX_USD"
+
+DRAWS = 5
+MIN_DRAWS = 3
+# How the spend log names the calls parity adds.
+FORECASTER_PURPOSE = "parity_forecaster"
+OLD_FORECAST_PURPOSE = "parity_old_shadow"
+# (rule) The median of a binary question's draws is held between these.
+BINARY_LOW = 0.01
+BINARY_HIGH = 0.99
+# (rule) The per-question cap, unless set.
+DEFAULT_MAX_USD = Decimal("0.80")
+# (rule) The reserve: the single-call price is at least this, from the mean
+# of this many complete UTC days, for the busiest of this many.
+SINGLE_CALL_FLOOR_USD = Decimal("0.15")
+PRICE_DAYS = 7
+BUSIEST_DAYS = 14
+
+# The models the setting may name, each with its highest reasoning setting,
+# as OpenRouter's public model list gives them (GET
+# https://openrouter.ai/api/v1/models, no key), read 2026-12-19T21:44:49Z
+# (m). All three list reasoning efforts max, xhigh, high, medium, low. Their
+# prices are in spend.MODEL_PRICES. gpt-6.3-astra is the strongest OpenAI
+# model on that list with high reasoning (its flagship, created 2026-12-11).
+HIGHEST_EFFORT: dict[str, str] = {
+    "anthropic/claude-opus-5.5": "max",
+    "anthropic/claude-fable-5.2": "max",
+    "openai/gpt-6.3-astra": "max",
+}
+DEFAULT_MODEL = "anthropic/claude-opus-5.5"
+
+LEVEL_FULL = "five_and_old"
+LEVEL_FIVE = "five"
+LEVEL_THREE = "three"
+LEVEL_SINGLE = "single"
+# What the posted forecast is, in the sealed note.
+SOURCE_DRAWS = "draws"
+SOURCE_SINGLE = "single call"
+NOTE_VERSION = 1
+
+# A draw's yes/no answer is held between these as it is read (start_draw),
+# the template's bounds, not today's 2% and 98%.
+DRAW_BOUNDS = (BINARY_LOW, BINARY_HIGH)
+
+
+class ParitySettingError(ValueError):
+    """A parity setting the bot cannot use, so the run stops before anything is fetched or spent."""
+
+
+# ------------------------------------------------------------------ settings
+
+
+@dataclass(frozen=True)
+class ParitySettings:
+    on: bool = False
+    # The model as litellm names it, and its highest reasoning setting.
+    model: str = "openrouter/" + DEFAULT_MODEL
+    effort: str = HIGHEST_EFFORT[DEFAULT_MODEL]
+    max_usd: Decimal = DEFAULT_MAX_USD
+
+    @property
+    def model_label(self) -> str:
+        return self.model.removeprefix("openrouter/")
+
+    def describe(self) -> str:
+        """One line for the run log. It holds settings only."""
+        return (
+            f"Parity: on ({PARITY_ENV}). A binary or multiple choice question gets {DRAWS} forecasts from "
+            f"{self.model_label} at reasoning effort {self.effort} ({MODEL_ENV}), at most "
+            f"US${money_text(self.max_usd)} a question ({MAX_USD_ENV}), plus today's single forecast, unposted."
+        )
+
+
+def _unset(raw: str | None) -> bool:
+    # GitHub passes an unset repository variable as an empty string.
+    return raw is None or raw.strip() == ""
+
+
+def parity_on_from_env(environ: Mapping[str, str] | None = None) -> bool:
+    """GLASS_EARTH_PARITY: true or false, any case; off when unset."""
+    raw = (os.environ if environ is None else environ).get(PARITY_ENV)
+    if _unset(raw):
+        return False
+    assert raw is not None
+    text = raw.strip().lower()
+    if text in ("true", "false"):
+        return text == "true"
+    raise ParitySettingError(f"{PARITY_ENV} must be true or false, but it is {raw!r}. Leave it unset for off.")
+
+
+def parity_model_from_env(environ: Mapping[str, str] | None = None) -> str:
+    """GLASS_EARTH_PARITY_MODEL: one of HIGHEST_EFFORT's models, with or without "openrouter/"; unset is the default."""
+    raw = (os.environ if environ is None else environ).get(MODEL_ENV)
+    if _unset(raw):
+        return DEFAULT_MODEL
+    assert raw is not None
+    name = raw.strip().removeprefix("openrouter/")
+    if name not in HIGHEST_EFFORT:
+        raise ParitySettingError(
+            f"{MODEL_ENV} must be one of {', '.join(sorted(HIGHEST_EFFORT))}, but it is {raw!r}. "
+            f"Leave it unset for {DEFAULT_MODEL}."
+        )
+    return name
+
+
+def parity_max_usd_from_env(environ: Mapping[str, str] | None = None) -> Decimal:
+    """GLASS_EARTH_PARITY_MAX_USD: an amount above zero; unset is US$0.80."""
+    raw = (os.environ if environ is None else environ).get(MAX_USD_ENV)
+    if _unset(raw):
+        return DEFAULT_MAX_USD
+    assert raw is not None
+    try:
+        amount = amount_setting(raw, MAX_USD_ENV)
+    except ValueError as error:
+        raise ParitySettingError(str(error)) from error
+    if amount <= ZERO:
+        raise ParitySettingError(f"{MAX_USD_ENV} must be above zero, but it is {raw!r}.")
+    return amount
+
+
+def settings_from_env(environ: Mapping[str, str] | None = None) -> ParitySettings:
+    """
+    The parity settings. With the switch off the other two are not read, so
+    a value left in them cannot stop a run that does not use them.
+    """
+    if not parity_on_from_env(environ):
+        return ParitySettings()
+    model = parity_model_from_env(environ)
+    return ParitySettings(
+        on=True,
+        model="openrouter/" + model,
+        effort=HIGHEST_EFFORT[model],
+        max_usd=parity_max_usd_from_env(environ),
+    )
+
+
+def check_ensemble(settings: ParitySettings, ensemble_size: int, ensemble_env: str) -> None:
+    """Parity is five draws beside today's single forecast, so it needs an ensemble of one."""
+    if settings.on and ensemble_size != 1:
+        raise ParitySettingError(
+            f"{PARITY_ENV} is on, and parity is five draws beside today's single forecast: "
+            f"{ensemble_env} must be 1 (or unset), not {ensemble_size}."
+        )
+
+
+def reasoning_request(effort: str) -> dict[str, Any]:
+    """
+    The request fields that ask OpenRouter for this reasoning effort. They go
+    in extra_body, which litellm sends as it is: litellm 1.105.1 rewrites
+    reasoning_effort="max" to "xhigh" for OpenRouter, a lower setting on
+    OpenRouter's list today.
+    """
+    return {"extra_body": {"reasoning": {"effort": effort}}}
+
+
+def takes_parity(question: MetaculusQuestion) -> bool:
+    """
+    The switch point: the question types parity forecasts. Numeric, discrete,
+    date and conditional questions keep today's path until P2 is on main
+    (LATER, at the top of this file).
+    """
+    return isinstance(question, (BinaryQuestion, MultipleChoiceQuestion))
+
+
+# ------------------------------------------------------------------ aggregation
+
+
+def start_draw() -> None:
+    """
+    Called first in a draw's own task. From then on, in that task only, the
+    guardrail on a yes/no answer as it is read (guardrails.guard_binary)
+    holds it between 1% and 99%. Every other forecast keeps today's bounds.
+    """
+    binary_bounds.set(DRAW_BOUNDS)
+
+
+def median_clipped(probabilities: Sequence[float]) -> float:
+    """
+    The median of the draws, held between 1% and 99%, to four decimal places
+    (the comment shows a percent to two, so it states what is submitted).
+    """
+    if not probabilities:
+        raise ValueError("The median needs at least one draw")
+    median = statistics.median(float(p) for p in probabilities)
+    return round(min(BINARY_HIGH, max(BINARY_LOW, median)), 4)
+
+
+def mean_of_option_lists(predictions: Sequence[PredictedOptionList]) -> PredictedOptionList:
+    """
+    Each option's mean across the draws, rescaled to sum to 1 with no option
+    under the multiple choice floor (guardrails.guard_option_list: 1%, or
+    with more than 50 options the share that guardrail gives; reading 7).
+    """
+    if not predictions:
+        raise ValueError("The mean needs at least one draw")
+    names = [option.option_name for option in predictions[0].predicted_options]
+    means = []
+    for prediction in predictions:
+        if [option.option_name for option in prediction.predicted_options] != names:
+            raise ValueError("All draws must give the same options in the same order")
+    for index in range(len(names)):
+        means.append(statistics.fmean(p.predicted_options[index].probability for p in predictions))
+    return guard_option_list(names, means)
+
+
+def aggregate(question: MetaculusQuestion, predictions: Sequence[Any]) -> Any:
+    """The posted forecast from the draws that were read."""
+    if isinstance(question, BinaryQuestion):
+        return median_clipped(predictions)
+    if isinstance(question, MultipleChoiceQuestion):
+        return mean_of_option_lists(predictions)
+    raise ValueError(f"Parity does not aggregate a {type(question).__name__}")
+
+
+def forecast_values(prediction: Any) -> Any:
+    """
+    A forecast for the sealed note, with no question text: a yes/no
+    probability, or the option probabilities as a list in the question's
+    option order.
+    """
+    if isinstance(prediction, PredictedOptionList):
+        return {"probabilities": [option.probability for option in prediction.predicted_options]}
+    if isinstance(prediction, (int, float)) and not isinstance(prediction, bool):
+        return {"probability_yes": float(prediction)}
+    return None
+
+
+def combination_rule(question: MetaculusQuestion, settings: ParitySettings, read: int, made: int) -> str:
+    """How the posted forecast was made, for the comment and the ledger."""
+    source = (
+        f"{read} of {made} forecasts from {settings.model_label} at reasoning effort {settings.effort} "
+        f"on the same research ({PARITY_ENV})"
+    )
+    if isinstance(question, MultipleChoiceQuestion):
+        floor = multiple_choice_floor(len(question.options))
+        return (
+            f"the mean of each option's probability across {source}, rescaled to sum to 100%, "
+            f"with every option at least {round(floor * 100, 2):g}%."
+        )
+    return f"the median of {source}, held between {BINARY_LOW:.0%} and {BINARY_HIGH:.0%}."
+
+
+def draw_label(model_label: str, number: int) -> str:
+    return f"{model_label} (parity draw {number})"
+
+
+# ------------------------------------------------------------------ the reserve
+
+# A question counts as done on a day when the spend log has one of these
+# calls for it, and its single-call cost is everything booked for it but its
+# draws (their calls are the extra that parity adds).
+_SINGLE_FORECAST_PURPOSES = frozenset({"forecaster", "forecaster_fallback", OLD_FORECAST_PURPOSE})
+_QUESTION_PURPOSES = _SINGLE_FORECAST_PURPOSES | {FORECASTER_PURPOSE}
+
+
+@dataclass(frozen=True)
+class History:
+    """What the spend log says about the days before `day`, and about `day` so far."""
+
+    day: str
+    single_call_price_usd: Decimal = SINGLE_CALL_FLOOR_USD
+    # The questions the mean was taken over (0: no history, so the floor).
+    priced_questions: int = 0
+    busiest_day: int = 0
+    done_today: frozenset[int] = frozenset()
+
+
+def _amount(line: Mapping[str, Any]) -> Decimal:
+    for name in ("cap_basis_usd", "cost_usd"):
+        try:
+            amount = Decimal(str(line.get(name)))
+        except (InvalidOperation, ValueError):
+            continue
+        if amount.is_finite():
+            return amount
+    return ZERO
+
+
+def read_history(paths: Iterable[Path], day: str) -> History:
+    """
+    The single-call price and the busiest day from the spend log's lines of
+    forecast runs (not dry runs): the mean cost of a question over the
+    PRICE_DAYS complete UTC days before `day`, at least the floor, and the
+    most questions forecast on one of the BUSIEST_DAYS days before it. A line
+    that cannot be read is left out: this only sizes a reserve.
+    """
+    today = date.fromisoformat(day)
+    first_priced = (today - timedelta(days=PRICE_DAYS)).isoformat()
+    first_counted = (today - timedelta(days=BUSIEST_DAYS)).isoformat()
+    cost: dict[tuple[str, int], Decimal] = {}
+    forecast: set[tuple[str, int]] = set()
+    single: set[tuple[str, int]] = set()
+    seen: set[Path] = set()
+    for path in paths:
+        path = Path(path)
+        if path in seen or not path.exists():
+            continue
+        seen.add(path)
+        with path.open(encoding="utf-8") as lines:
+            for text in lines:
+                try:
+                    line = json.loads(text)
+                except ValueError:
+                    continue
+                if not isinstance(line, dict) or line.get("event") != "model_call" or line.get("dry_run"):
+                    continue
+                line_day, question_id = line.get("utc_day"), line.get("question_id")
+                if line.get("run_mode") not in FORECAST_RUN_MODES or not isinstance(line_day, str):
+                    continue
+                if isinstance(question_id, bool) or not isinstance(question_id, int):
+                    continue
+                if not first_counted <= line_day <= day:
+                    continue
+                key, purpose = (line_day, question_id), line.get("purpose")
+                if purpose in _QUESTION_PURPOSES:
+                    forecast.add(key)
+                if purpose in _SINGLE_FORECAST_PURPOSES:
+                    single.add(key)
+                if purpose != FORECASTER_PURPOSE:
+                    cost[key] = cost.get(key, ZERO) + _amount(line)
+    per_day: dict[str, int] = {}
+    for line_day, _ in forecast:
+        per_day[line_day] = per_day.get(line_day, 0) + 1
+    priced = [cost[key] for key in single if first_priced <= key[0] < day and key in cost]
+    price = SINGLE_CALL_FLOOR_USD
+    if priced:
+        price = max(SINGLE_CALL_FLOOR_USD, sum(priced, ZERO) / len(priced))
+    return History(
+        day=day,
+        single_call_price_usd=price,
+        priced_questions=len(priced),
+        busiest_day=max((count for line_day, count in per_day.items() if line_day < day), default=0),
+        done_today=frozenset(question_id for line_day, question_id in forecast if line_day == day),
+    )
+
+
+def questions_to_come(open_now: int, busiest_day: int, done_today: int) -> int:
+    """(rule) Those open now plus the 14-day busiest day minus those done today (reading 5)."""
+    return max(0, open_now) + max(0, busiest_day - done_today)
+
+
+# ------------------------------------------------------------------ the plan
+
+
+@dataclass(frozen=True)
+class Plan:
+    """What one question gets, decided when it starts from money and counts only."""
+
+    level: str
+    draws: int
+    old_forecast: bool
+    # What the plan may add to the question's bookings, at worst. The
+    # question holds this much more of the daily cap while it runs.
+    extra_usd: Decimal
+    why: str
+    draw_worst_usd: Decimal = ZERO
+    old_worst_usd: Decimal = ZERO
+    max_usd: Decimal = DEFAULT_MAX_USD
+    room_usd: Decimal | None = None
+    reserve_usd: Decimal | None = None
+    to_come: int | None = None
+    single_call_price_usd: Decimal | None = None
+
+    def as_note(self) -> dict[str, Any]:
+        def text(amount: Decimal | None) -> str | None:
+            return money_text(amount) if amount is not None else None
+
+        return {
+            "draws": self.draws,
+            "old_forecast": self.old_forecast,
+            "extra_usd": text(self.extra_usd),
+            "question_cap_usd": text(self.max_usd),
+            "draw_worst_case_usd": text(self.draw_worst_usd),
+            "room_usd": text(self.room_usd),
+            "reserve_usd": text(self.reserve_usd),
+            "questions_to_come": self.to_come,
+            "single_call_price_usd": text(self.single_call_price_usd),
+        }
+
+
+def single_plan(why: str, **record: Any) -> Plan:
+    return Plan(level=LEVEL_SINGLE, draws=0, old_forecast=False, extra_usd=ZERO, why=why, **record)
+
+
+def choose_plan(
+    *,
+    room: Decimal,
+    draw_worst: Decimal,
+    old_worst: Decimal,
+    max_usd: Decimal,
+    reserve: Decimal | None = None,
+    to_come: int | None = None,
+    single_call_price: Decimal | None = None,
+) -> Plan:
+    """
+    The most the money allows, in this order: five draws and the unposted
+    single forecast, five draws, three draws, today's single call. `room` is
+    what is left of the daily cap after everything committed, this question
+    on today's path at its worst case, and the reserve. A level's extra is
+    its calls at their worst case, and never more than the per-question cap,
+    which stops its draws before they could pass it.
+    """
+    record = dict(
+        draw_worst_usd=draw_worst,
+        old_worst_usd=old_worst,
+        max_usd=max_usd,
+        room_usd=room,
+        reserve_usd=reserve,
+        to_come=to_come,
+        single_call_price_usd=single_call_price,
+    )
+    levels = (
+        (LEVEL_FULL, DRAWS, True, DRAWS * draw_worst + old_worst),
+        (LEVEL_FIVE, DRAWS, False, DRAWS * draw_worst),
+        (LEVEL_THREE, MIN_DRAWS, False, MIN_DRAWS * draw_worst),
+    )
+    for level, draws, old_forecast, worst in levels:
+        extra = min(worst, max_usd)
+        if extra <= room:
+            why = "room above the reserve" if level == LEVEL_FULL else "the reserve left room for this much"
+            return Plan(level=level, draws=draws, old_forecast=old_forecast, extra_usd=extra, why=why, **record)
+    return single_plan("the reserve left no room for extra draws", **record)
+
+
+# ------------------------------------------------------------------ the draws
+
+
+@dataclass
+class DrawResult:
+    number: int
+    # "ok": read. "failed": the call failed or its answer could not be read.
+    # "not started": a limit left no room for it.
+    outcome: str
+    # A failure's exception type or the limit's name only: a message can hold model output.
+    error: str | None = None
+    prediction: Any = None
+    started_s: float | None = None
+    seconds: float | None = None
+    # Set when the meter refused the draw: the limit's name. It ends the draws.
+    stop: str | None = None
+
+    def as_note(self) -> dict[str, Any]:
+        note: dict[str, Any] = {"n": self.number, "outcome": self.outcome}
+        if self.error is not None:
+            note["error"] = self.error
+        if self.prediction is not None:
+            note["forecast"] = forecast_values(self.prediction.prediction_value)
+        if self.started_s is not None:
+            note["started_s"] = round(self.started_s, 1)
+        if self.seconds is not None:
+            note["seconds"] = round(self.seconds, 1)
+        return note
+
+
+@dataclass
+class DrawRun:
+    draws: list[DrawResult] = field(default_factory=list)
+    retried: bool = False
+    # The money limit that stopped the draws, if one did: "question cap",
+    # "plan", "daily cap" or "model rest".
+    limited: str | None = None
+
+    @property
+    def read(self) -> list[DrawResult]:
+        return sorted((draw for draw in self.draws if draw.outcome == "ok"), key=lambda draw: draw.number)
+
+    @property
+    def made(self) -> int:
+        return sum(1 for draw in self.draws if draw.outcome != "not started")
+
+    @property
+    def stands(self) -> bool:
+        """
+        Whether the draws read are the question's forecast: at least
+        MIN_DRAWS of them, or any at all when a money limit stopped the
+        draws (reading 3).
+        """
+        read = len(self.read)
+        return read >= MIN_DRAWS or (self.limited is not None and read >= 1)
+
+
+class Gate:
+    """
+    Whether one more call of this question may start: the per-question cap
+    and the plan's extra, both on worst cases (reading 2). `booked` gives
+    what the question has booked against the daily cap so far.
+    """
+
+    def __init__(self, plan: Plan, booked: Callable[[], Decimal]) -> None:
+        self.plan = plan
+        self.booked = booked
+        self.base = booked()
+
+    def refusal(self, job_worst: Decimal, in_flight_worst: Decimal = ZERO) -> str | None:
+        """None when the call may start, or the name of the limit in its way."""
+        booked = self.booked()
+        if booked + in_flight_worst + job_worst > self.plan.max_usd:
+            return "question cap"
+        if (booked - self.base) + in_flight_worst + job_worst > self.plan.extra_usd:
+            return "plan"
+        return None
+
+
+async def run_draws(
+    *,
+    plan: Plan,
+    gate: Gate,
+    make_draw: Callable[[int], Awaitable[Any]],
+    refusal_of: Callable[[BaseException], str | None],
+    timer: Callable[[], float],
+) -> DrawRun:
+    """
+    The plan's draws, in order, as many at once as the limits allow on worst
+    cases, then one more round of only the draws missing to reach MIN_DRAWS
+    (reading 1). A draw that raises is dropped. `refusal_of` names the limit
+    when the meter refused a draw (the daily cap, or its rest for a failing
+    model). A money limit ends the draws: nothing is retried after it, and
+    the run says which limit it was (DrawRun.limited).
+    """
+    run = DrawRun()
+    began = timer()
+
+    async def one(number: int) -> DrawResult:
+        started = timer()
+        try:
+            prediction = await make_draw(number)
+        except Exception as error:
+            logger.warning(f"Parity draw {number} dropped: {type(error).__name__}")
+            return DrawResult(
+                number, "failed", type(error).__name__, None, started - began, timer() - started,
+                stop=refusal_of(error),
+            )
+        return DrawResult(number, "ok", None, prediction, started - began, timer() - started)
+
+    async def a_round(numbers: list[int]) -> None:
+        pending = list(numbers)
+        running: dict[asyncio.Task, int] = {}
+        try:
+            while pending or running:
+                while pending and run.limited is None:
+                    refusal = gate.refusal(plan.draw_worst_usd, len(running) * plan.draw_worst_usd)
+                    if refusal is not None:
+                        # With draws still running, what they book may leave room: wait for one.
+                        if not running:
+                            run.limited = refusal
+                        break
+                    number = pending.pop(0)
+                    running[asyncio.ensure_future(one(number))] = number
+                if not running:
+                    break
+                done, _ = await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
+                for task in sorted(done, key=lambda task: running[task]):
+                    del running[task]
+                    result = task.result()
+                    run.draws.append(result)
+                    if result.stop is not None and run.limited is None:
+                        run.limited = result.stop
+        except BaseException:
+            for task in running:
+                task.cancel()
+            await asyncio.gather(*running, return_exceptions=True)
+            raise
+        run.draws.extend(DrawResult(number, "not started", run.limited) for number in pending)
+
+    await a_round(list(range(1, plan.draws + 1)))
+    missing = MIN_DRAWS - len(run.read)
+    if 0 < missing and run.limited is None and plan.draws > 0:
+        run.retried = True
+        await a_round(list(range(plan.draws + 1, plan.draws + 1 + missing)))
+    return run
+
+
+# ------------------------------------------------------------------ the sealed note
+
+
+def note(
+    *,
+    settings: ParitySettings,
+    plan: Plan,
+    run: DrawRun | None,
+    source: str,
+    old: dict[str, Any] | None,
+    cost_usd: Mapping[str, Decimal],
+    seconds: float | None,
+) -> dict[str, Any]:
+    """
+    The paired record of one question, sealed in its ledger line as the
+    "parity" field. It holds numbers and fixed words only: no question
+    text, no option names (a multiple choice forecast is a list in option
+    order), no model output.
+    """
+    read = len(run.read) if run is not None else 0
+    return {
+        "version": NOTE_VERSION,
+        "level": plan.level,
+        "why": plan.why,
+        "model": settings.model_label,
+        "effort": settings.effort,
+        "plan": plan.as_note(),
+        "draws": [draw.as_note() for draw in sorted(run.draws, key=lambda d: d.number)] if run is not None else [],
+        "draws_read": read,
+        "retried": bool(run.retried) if run is not None else False,
+        # The money limit that stopped the draws, if one did.
+        "stopped_by": run.limited if run is not None else None,
+        # The posted forecast: its values are added when it is aggregated.
+        "posted": {"source": source, "forecast": None},
+        # Today's single forecast, never posted: made, or why not.
+        "old": old,
+        "cost_usd": {name: money_text(amount) for name, amount in cost_usd.items()},
+        "seconds": round(seconds, 1) if seconds is not None else None,
+    }

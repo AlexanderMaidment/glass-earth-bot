@@ -40,6 +40,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+import support  # noqa: F401  First: it blocks the network and keeps litellm on its local price list.
+
 import forecasting_tools.ai_models.general_llm as general_llm
 
 from spend import current_question

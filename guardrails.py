@@ -20,6 +20,7 @@ A conditional question gets the guardrail of each of its parts.
 from __future__ import annotations
 
 import math
+from contextvars import ContextVar
 from typing import Any, Sequence
 
 import numpy as np
@@ -76,12 +77,20 @@ METACULUS_OPEN_BOUND_MIN = 0.001
 CDF_TOLERANCE = 1e-9
 
 
+# What guard_binary holds a probability between: BINARY_MIN and BINARY_MAX,
+# for every forecast but one. A parity draw (parity.py, GLASS_EARTH_PARITY,
+# off by default) sets the template's 1% and 99% in its own task, so the
+# median of the draws is taken from answers not yet held at 2% and 98%.
+binary_bounds: ContextVar[tuple[float, float]] = ContextVar("binary_bounds", default=(BINARY_MIN, BINARY_MAX))
+
+
 def guard_binary(probability: float) -> float:
-    """A yes/no probability, held between BINARY_MIN and BINARY_MAX."""
+    """A yes/no probability, held between BINARY_MIN and BINARY_MAX (see binary_bounds)."""
     if isinstance(probability, bool) or not 0 <= probability <= 1:
         # Also refuses NaN, which every comparison fails.
         raise ValueError(f"A probability must be between 0 and 1, not {probability!r}")
-    return min(BINARY_MAX, max(BINARY_MIN, float(probability)))
+    low, high = binary_bounds.get()
+    return min(high, max(low, float(probability)))
 
 
 def multiple_choice_floor(option_count: int) -> float:

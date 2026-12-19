@@ -245,6 +245,27 @@ MODEL_PRICES: dict[str, ModelPrice] = {
         cache_read=Decimal("0.00000025"),
         web_search=Decimal("0.01"),
     ),
+    # The two models below are for parity (parity.HIGHEST_EFFORT) and were
+    # read from the same public list on 2026-12-19T21:44:49Z, 479 models
+    # listed, later than PRICES_RETRIEVED_AT_UTC above, which still dates the
+    # rest. anthropic/claude-opus-5.5 listed 0.000004 and 0.00002 then too.
+    # US$8 per million input tokens, US$40 per million output tokens.
+    "anthropic/claude-fable-5.2": ModelPrice(
+        prompt=Decimal("0.000008"),
+        completion=Decimal("0.00004"),
+        cache_read=Decimal("0.0000002"),
+        web_search=Decimal("0.01"),
+    ),
+    # US$8 / US$40 per million, US$16 / US$60 from 272,000 prompt tokens.
+    "openai/gpt-6.3-astra": ModelPrice(
+        prompt=Decimal("0.000008"),
+        completion=Decimal("0.00004"),
+        cache_read=Decimal("0.0000004"),
+        web_search=Decimal("0.01"),
+        long_prompt_from_tokens=272000,
+        long_prompt=Decimal("0.000016"),
+        long_completion=Decimal("0.00006"),
+    ),
     # US$1 / US$5 per million, doubled from 272,000 prompt tokens.
     "openai/gpt-6.1-terra": ModelPrice(
         prompt=Decimal("0.000001"),
@@ -1238,6 +1259,19 @@ class SpendMeter:
             outcome=f"failed ({error_type})",
             usage=CallUsage(None, None, None, None),
         )
+
+    def settle_at_price(self, reservation: Reservation, cost: Decimal, *, outcome: str = "ok") -> None:
+        """
+        Books a call at a set price, not by tokens: an AskNews search
+        (asknews_source.py). Its outcome is "ok" or "no result (...)", never
+        "failed": a search that gives nothing is booked at its price and is no
+        failed model call, so it never rests the source for later questions.
+        """
+        if not isinstance(cost, Decimal) or not cost.is_finite() or cost < ZERO:
+            raise ValueError("A set price must be a Decimal amount, zero or more")
+        if outcome.startswith("failed"):
+            raise ValueError("A call booked at a set price is never booked as failed")
+        self._finish(reservation, cost, "fixed_price", outcome=outcome, usage=CallUsage(None, None, None, None))
 
     def _finish(
         self,

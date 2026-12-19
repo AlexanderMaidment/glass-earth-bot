@@ -278,4 +278,7 @@ def ledger_entry(
     # P2's note (p2_numeric.question_note), only for a question P2 was asked about.
     if context.get("p2") is not None:
         entry["p2"] = context["p2"]
+    # Parity's note (parity.note), only for a question parity planned.
+    if context.get("parity") is not None:
+        entry["parity"] = context["parity"]
     return entry
