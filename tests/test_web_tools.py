@@ -11,13 +11,19 @@ from support import OfflineTestCase  # isort: skip
 
 import asyncio
 import base64
+import encodings
+import encodings.aliases
 import gzip
 import ipaddress
+import pkgutil
 import re
 import time
+import tracemalloc
 import unicodedata
+import sys
 import unittest
 import urllib.parse
+import zlib
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -37,10 +43,12 @@ from spend import (
     MAX_CHAR_BYTES,
     QuestionTag,
     ShadowSpendMeter,
+    SpendCapReached,
     message_bound,
     prompt_bound,
     worst_case_cached_call_cost,
 )
+from virtual_time import run_virtual
 from test_shadow_meter import STAND_IN_SAMPLES
 from web_tools import (
     BLOCK_STATUSES,
@@ -95,9 +103,24 @@ def page_of(name: str) -> str:
     return (PAGES / name).read_text(encoding="utf-8")
 
 
+class Pieces(httpx.AsyncByteStream):
+    """A body that arrives from the fake network `size` bytes at a time, unread and still compressed, as from a socket."""
+
+    def __init__(self, data: bytes, size: int = 65_536) -> None:
+        self.data = data
+        self.size = size
+        self.sent = 0
+
+    async def __aiter__(self):
+        for start in range(0, len(self.data), self.size):
+            piece = self.data[start : start + self.size]
+            self.sent += len(piece)
+            yield piece
+
+
 def page(body: str | bytes, content_type: str = "text/html; charset=utf-8", status: int = 200, **headers: str):
     data = body.encode("utf-8") if isinstance(body, str) else body
-    return lambda request: httpx.Response(status, headers={"content-type": content_type, **headers}, content=data)
+    return lambda request: httpx.Response(status, headers={"content-type": content_type, **headers}, stream=Pieces(data))
 
 
 def redirect(location: str, status: int = 302):
@@ -193,7 +216,7 @@ class WebCase(OfflineTestCase):
                     boundary=BOUNDARY,
                     **extra,
                 )
-                return await box.run(call, deadline=1e9), box
+                return await box.run(call, deadline=1e9, keep=Decimal("0"), retry_by=1e9), box
 
         (result, box) = asyncio.run(go())
         return result, web, box
@@ -783,6 +806,186 @@ class MarkedData(WebCase):
         self.assertIn("there is no tool named 'run_python'", result.text)
 
 
+class Compression(WebCase):
+    """
+    L1: a compressed page is opened a piece at a time, each piece with a limit on what comes out of it, so no
+    page makes the fetcher hold more than about MAX_BYTES whatever its compression does (measured with
+    tracemalloc, never a clock). Every body is SYNTHETIC.
+    """
+
+    ADDRESS = "https://www.example.org/a"
+    # (c) What is kept, one more piece's output, and the copies made on the way: far under the 64 MiB below.
+    HELD = 5 * MAX_BYTES
+
+    def read(self, body: bytes, coding: str | None, *, size: int = 65_536):
+        """The result of one fetch, the most memory held meanwhile, and the bytes read off the network."""
+        stream = Pieces(body, size)
+        headers = {"content-type": "text/plain; charset=utf-8"}
+        if coding is not None:
+            headers["content-encoding"] = coding
+        routes = {"www.example.org/a": lambda request: httpx.Response(200, headers=headers, stream=stream)}
+        tracemalloc.start()
+        try:
+            result, _, _ = self.fetch(self.ADDRESS, routes)
+            return result, tracemalloc.get_traced_memory()[1], stream.sent
+        finally:
+            tracemalloc.stop()
+
+    @staticmethod
+    def raw_deflate(data: bytes) -> bytes:
+        packer = zlib.compressobj(9, zlib.DEFLATED, -zlib.MAX_WBITS)
+        return packer.compress(data) + packer.flush()
+
+    def test_one_compressed_piece_never_opens_past_the_cap(self):
+        zeros = b"\0" * (64 * 2**20)
+        for coding, body in (("gzip", gzip.compress(zeros, 9)), ("deflate", zlib.compress(zeros, 9)),
+                             ("deflate", self.raw_deflate(zeros))):
+            with self.subTest(coding, size=len(body)):
+                self.assertLess(len(body), 2 * 65_536)
+                result, held, _ = self.read(body, coding)
+                self.assertEqual((result.ok, result.kind), (False, "refused"), result.text)
+                self.assertIn("larger than", result.text)
+                self.assertLess(held, self.HELD)
+
+    def test_layers_of_compression_are_refused_before_the_body_is_read(self):
+        inner = gzip.compress(b"\0" * (64 * 2**20), 9)
+        layers = {
+            "gzip, gzip": gzip.compress(inner, 9),
+            "gzip,gzip,gzip": gzip.compress(gzip.compress(inner, 9), 9),
+            "deflate, GZIP": gzip.compress(zlib.compress(b"\0" * (64 * 2**20), 9), 9),
+            "gzip, identity, deflate": zlib.compress(inner, 9),
+        }
+        for coding, body in layers.items():
+            with self.subTest(coding, size=len(body)):
+                result, held, read = self.read(body, coding)
+                self.assertEqual((result.ok, result.kind), (False, "refused"), result.text)
+                self.assertIn("compressed more than once", result.text)
+                self.assertEqual(read, 0)
+                self.assertLess(held, self.HELD)
+
+    def test_a_body_that_opens_to_nothing_is_cut_at_the_cap_too(self):
+        # A run of empty stored blocks: 5 bytes each in, none out, so only a count of what came in ends it.
+        result, held, read = self.read(b"\x00\x00\x00\xff\xff" * 2_000_000, "deflate")
+        self.assertEqual((result.ok, result.kind), (False, "refused"), result.text)
+        self.assertIn("larger than", result.text)
+        self.assertLessEqual(read, MAX_BYTES + 65_536)
+
+    def test_an_honest_compressed_page_is_read_as_before(self):
+        text = "SYNTHETIC sentence about the harvest, 42 million tonnes. " * 100
+        data = text.encode("utf-8")
+        ways = {
+            "none": (None, data),
+            "identity": ("identity", data),
+            "gzip": ("gzip", gzip.compress(data)),
+            "upper case": ("GZIP", gzip.compress(data)),
+            "gzip with more after it": ("gzip", gzip.compress(data) + b"SYNTHETIC tail" * 50),
+            "gzip and identity": ("identity, gzip", gzip.compress(data)),
+            "deflate in a zlib wrapper": ("deflate", zlib.compress(data)),
+            "deflate with no wrapper": ("deflate", self.raw_deflate(data)),
+            "a name that is no compression": ("utf-8", data),
+        }
+        plain, _, _ = self.read(data, None)
+        self.assertTrue(plain.ok, plain.text)
+        self.assertIn("42 million tonnes", plain.text)
+        for name, (coding, body) in ways.items():
+            # Deflate with no wrapper shows at the first piece, so that piece holds 2 bytes or more, as with httpx.
+            for size in (2, 7, 65_536):
+                with self.subTest(name, size=size):
+                    result, _, _ = self.read(body, coding, size=size)
+                    self.assertEqual((result.ok, result.text), (True, plain.text))
+        # Exactly the cap is read; one byte more is not. White space, so only the size is under test.
+        result, held, _ = self.read(gzip.compress(b" " * MAX_BYTES), "gzip")
+        self.assertTrue(result.ok, result.text[:200])
+        result, _, _ = self.read(gzip.compress(b" " * (MAX_BYTES + 1)), "gzip")
+        self.assertIn("larger than", result.text)
+
+    def test_a_broken_compressed_body_is_a_failed_fetch(self):
+        for coding in ("gzip", "deflate"):
+            with self.subTest(coding):
+                result, _, _ = self.read(b"SYNTHETIC, not compressed at all", coding)
+                self.assertEqual((result.ok, result.kind), (False, "error"), result.text)
+                self.assertTrue(result.text.startswith("failed: "), result.text)
+
+
+class PageCodecs(WebCase):
+    """
+    L2: the page names the codec its body is read with, so only codecs on a list are used (web_tools.PAGE_CODECS).
+    A page that names any other is read as UTF-8, as one that names none is. Every body is SYNTHETIC.
+    """
+
+    def read(self, body: bytes, charset: str | None):
+        content_type = "text/plain" if charset is None else f"text/plain; charset={charset}"
+        result, _, _ = self.fetch("https://www.example.org/a", {"www.example.org/a": page(body, content_type)})
+        return result
+
+    def test_no_codec_off_the_list_is_used(self):
+        body = "SYNTHETIC-harvest +AGE- \\u0041 rose 3% to 42 million tonnes, caf\u00e9.".encode("utf-8")
+        plain = self.read(body, None)
+        self.assertTrue(plain.ok, plain.text)
+        self.assertIn("42 million tonnes, caf\u00e9.", plain.text)
+        # Every codec this Python has, under each of its names, and names that are no codec.
+        names = {module.name for module in pkgutil.iter_modules(encodings.__path__)} - {"aliases"}
+        names |= set(encodings.aliases.aliases) | set(encodings.aliases.aliases.values())
+        self.assertLessEqual({"punycode", "idna", "utf_7", "unicode_escape", "undefined", "zlib_codec"}, names)
+        off_the_list = sorted(
+            name for name in names if encodings.aliases.aliases.get(name, name) not in web_tools.PAGE_CODECS
+        )
+        off_the_list += ["PunyCode", "PUNYCODE", "puny.code", "SYNTHETIC-none", "x" * 5000, "..", "os"]
+        for name in off_the_list:
+            with self.subTest(name[:40]):
+                result = self.read(body, name)
+                self.assertEqual((result.ok, result.text), (True, plain.text))
+
+    def test_the_header_itself_is_read_with_no_codec(self):
+        """
+        Found by L2's checker: the long form of the parameter (charset*=codec'lang'text) names a codec for its own
+        text, and httpx read it with whichever one the page named. Here no codec is looked up for the header.
+        """
+        body = "SYNTHETIC caf\u00e9 42."
+        for parameter in ("charset*=punycode''999999a", "charset*=cp1026''abc", "charset*=idna''abc",
+                          "charset*0*=a%00b''utf-8", "charset*0=utf; charset*1=-16", "charset*=utf-8''windows-1252",
+                          "charset", "charset=", 'charset=""', "charset==", "notcharset=utf-16"):
+            with self.subTest(parameter):
+                before = set(sys.modules)
+                result, _, _ = self.fetch("https://www.example.org/a", {
+                    "www.example.org/a": page(body, f"text/plain; {parameter}")})
+                self.assertTrue(result.ok, result.text)
+                self.assertIn(body, result.text)
+                self.assertEqual(set(sys.modules) - before, set())
+        for parameter in ("charset=windows-1252", ' CharSet = "Windows-1252" ', "boundary=x; charset=windows-1252; a=b",
+                          "charset=windows.1252", "charset=windows-1252, text/plain; charset=windows-1252"):
+            with self.subTest(parameter):
+                result, _, _ = self.fetch("https://www.example.org/a", {
+                    "www.example.org/a": page(body.encode("cp1252"), f"text/plain;{parameter}")})
+                self.assertIn(body, result.text)
+
+        self.assertEqual(web_tools._page_codec("\u00ff\u6771"), "utf_8")
+
+    def test_a_page_in_a_codec_on_the_list_is_read_with_it(self):
+        words = {
+            "utf-8": "caf\u00e9 \u6771\u4eac", "UTF8": "caf\u00e9 \u6771\u4eac", "utf-16": "caf\u00e9 \u6771\u4eac",
+            "utf-16le": "caf\u00e9", "us-ascii": "cafe", "iso-8859-1": "caf\u00e9", "ISO-8859-15": "10 \u20ac",
+            "iso-8859-2": "\u0141\u00f3d\u017a", "windows-1252": "\u201c10 \u20ac\u201d", "windows-1251": "\u041c\u043e\u0441\u043a\u0432\u0430",
+            "koi8-r": "\u041c\u043e\u0441\u043a\u0432\u0430", "windows-1253": "\u0391\u03b8\u03ae\u03bd\u03b1",
+            "windows-1254": "\u0130zmir", "windows-1255": "\u05e9\u05dc\u05d5\u05dd", "windows-1256": "\u0633\u0644\u0627\u0645",
+            "tis-620": "\u0e44\u0e17\u0e22", "Shift_JIS": "\u6771\u4eac", "euc-jp": "\u6771\u4eac", "iso-2022-jp": "\u6771\u4eac",
+            "gb2312": "\u5317\u4eac", "gbk": "\u5317\u4eac", "gb18030": "\u5317\u4eac", "big5": "\u53f0\u5317",
+            "euc-kr": "\uc11c\uc6b8", "iso-2022-kr": "\uc11c\uc6b8", "johab": "\uc11c\uc6b8",
+            "hz-gb-2312": "\u5317\u4eac", "shift_jisx0213": "\u6771\u4eac", "cp437": "caf\u00e9", "cp850": "caf\u00e9",
+            "cp852": "\u0141\u00f3d\u017a",
+        }
+        for charset, word in words.items():
+            for name in (charset, f'"{charset}"'):
+                with self.subTest(name):
+                    result = self.read(f"SYNTHETIC {word} 42.".encode(charset), name)
+                    self.assertTrue(result.ok, result.text)
+                    self.assertIn(f"SYNTHETIC {word} 42.", result.text)
+        # Every codec on the list is one this Python has.
+        for name in sorted(web_tools.PAGE_CODECS):
+            with self.subTest(name):
+                self.assertEqual("SYNTHETIC 42.".encode(name).decode(name), "SYNTHETIC 42.")
+
+
 class LongRuns(WebCase):
     """
     N2-2: a result with a long run of bars, zeros or white space is read in linear time, so one hostile
@@ -815,6 +1018,15 @@ class LongRuns(WebCase):
                                   python_runner=runner)
         self.assertTrue(result.text.startswith(f'<data id="{BOUNDARY}" source="run_python">'), result.text[:300])
         return result
+
+    def test_a_header_that_names_a_slow_codec_for_itself_is_read_in_linear_time(self):
+        # More characters than a real header may hold (SYNTHETIC), so the old growth shows.
+        result = self.fetched("SYNTHETIC 42.", f"text/plain; charset*=punycode''{'9' * 400_000}a")
+        self.assertTrue(result.ok, result.text)
+
+    def test_a_long_page_that_names_a_slow_codec_is_read_in_linear_time(self):
+        # L2: punycode's decoder took 15 s for 1,000,000 bytes of "a" (m), outside the fetch's time limit.
+        self.fetched("a" * 1_000_000, "text/plain; charset=punycode")
 
     def test_a_long_run_of_bars_is_read_in_linear_time(self):
         # The run of other characters before a cell's role label stops at the next bar, so no bar
@@ -1280,7 +1492,7 @@ class Search(WebCase):
 
         async def go():
             with meter.shadow_question(TAG):
-                return await search.search("SYNTHETIC harvest 2026")
+                return await search.search("SYNTHETIC harvest 2026", deadline=1e9, keep=Decimal("0"))
 
         result = asyncio.run(go())
         self.assertTrue(result.ok, result.text)
@@ -1399,16 +1611,10 @@ class Search(WebCase):
         self.assertEqual(parse_hits(free_form), [])
 
     def test_search_failures_and_a_query_naming_metaculus(self):
-        stopped = FakeSearch(error=StatusError(429))
-        search = WebSearch(meter=self.meter(), call=stopped)
-        first = asyncio.run(search.search("SYNTHETIC"))
-        second = asyncio.run(search.search("SYNTHETIC again"))
-        self.assertEqual((first.kind, second.kind), ("off", "off"))
-        self.assertEqual(len(stopped.prompts), 1)
         failing = FakeSearch(error=RuntimeError("SYNTHETIC failure"))
         search = WebSearch(meter=self.meter(), call=failing)
-        self.assertEqual(asyncio.run(search.search("a")).kind, "error")
-        self.assertEqual(asyncio.run(search.search("b")).kind, "error")
+        self.assertEqual(asyncio.run(search.search("a", deadline=1e9, keep=Decimal("0"))).kind, "error")
+        self.assertEqual(asyncio.run(search.search("b", deadline=1e9, keep=Decimal("0"))).kind, "error")
         self.assertEqual(len(failing.prompts), 2)
         asked = FakeSearch(self.ANSWER)
         result, _, _ = self.toolbox_run(ToolCall("call_1", "search_web", {"query": "metaculus SYNTHETIC event"}, "{}"),
@@ -1427,6 +1633,308 @@ class Search(WebCase):
                 search_route_from_env({SEARCH_ROUTE_ENV: value})
         with self.assertRaises(SearchSettingError):
             WebSearch(meter=self.meter(), route="server_tool")
+
+
+class SearchRefusals(WebCase):
+    """
+    L8 (Alex's ruling of 14 Dec): a refused search never turns search off for another question, a 429 is sent
+    again within the question's time and money, and a question whose search went off says so (search_off).
+    """
+
+    class Provider:
+        """Stands in for web_search_call: a reservation for each request, and the next status or an answer."""
+
+        def __init__(self, *statuses, then=200, cost="0.0123"):
+            self.statuses = list(statuses)
+            self.then = then
+            self.cost = Decimal(cost)
+            self.sent = []
+
+        async def __call__(self, model, prompt, *, route, meter, purpose, max_tokens):
+            self.sent.append(asyncio.get_running_loop().time())
+            reservation = meter.reserve_call(Decimal("0.10"), model, purpose)
+            status = self.statuses.pop(0) if self.statuses else self.then
+            await asyncio.sleep(1)
+            if status != 200:
+                error = status if isinstance(status, BaseException) else StatusError(status)
+                meter.settle_failed(reservation, type(error).__name__)
+                raise error
+            meter.settle_fixed(reservation, self.cost)
+            return SearchAnswer(text=Search.ANSWER, hits=parse_hits(Search.ANSWER), cost_usd=self.cost)
+
+    def ask(self, provider, *turns, deadline=1000.0, keep="0.30", room=None):
+        """Each turn's searches at once, in one question, on a virtual clock: (their results, the search, the room)."""
+        meter = self.meter()
+        search = WebSearch(meter=meter, call=provider)
+
+        async def go():
+            with meter.shadow_question(TAG):
+                if room is not None:
+                    spent = meter.question_room() - Decimal(room)
+                    meter.settle_fixed(meter.reserve_call(spent, SEARCH_MODEL_ONLINE, "shadow_search"), spent)
+                found = []
+                for n in turns:
+                    found.append(await asyncio.gather(*(
+                        search.search(f"SYNTHETIC {i}", deadline=deadline, keep=Decimal(keep)) for i in range(n))))
+                return found, meter.question_room(), asyncio.get_running_loop().time()
+
+        found, left, ended = run_virtual(go())
+        return [[result.kind for result in turn] for turn in found], search, left, ended
+
+    def test_a_429_is_sent_again_and_search_stays_on(self):
+        provider = self.Provider(429, 429)
+        kinds, search, _, _ = self.ask(provider, 1, 1)
+        self.assertEqual(kinds, [["ok"], ["ok"]])
+        # (e) The waits: 10 s after the first 429 came back (1 s each request, SYNTHETIC), then 30 s.
+        self.assertEqual(provider.sent[:3], [0.0, 11.0, 42.0])
+        self.assertIsNone(search.off_status)
+
+    def test_a_429_that_does_not_end_fails_its_search_only(self):
+        provider = self.Provider(then=429)
+        kinds, search, left, _ = self.ask(provider, 1, 1, 1, keep="0")
+        self.assertEqual(kinds, [["rate_limited"]] * 3)
+        self.assertIsNone(search.off_status)
+        # Four requests for each of the first two searches; then the question's 6 retries are used up, so one.
+        self.assertEqual(len(provider.sent), 9)
+        self.assertEqual(left, Decimal("1.50") - 9 * Decimal("0.10"))
+        # A 429 that ends later: the same question's search works again.
+        provider = self.Provider(*[429] * 4)
+        kinds, _, _, _ = self.ask(provider, 1, 1)
+        self.assertEqual(kinds, [["rate_limited"], ["ok"]])
+
+    def test_retry_after_is_kept_to(self):
+        for text, at in (("25", 26.0), ("3", 11.0), ("nan", 11.0), ("-5", 11.0), ("1e400", 11.0),
+                         ("Mon, 14 Dec 2026 09:00:00 GMT", 11.0)):
+            with self.subTest(text):
+                error = StatusError(429)
+                error.litellm_response_headers = httpx.Headers({"retry-after": text})
+                provider = self.Provider(error)
+                kinds, _, _, _ = self.ask(provider, 1)
+                self.assertEqual((kinds, provider.sent), ([["ok"]], [0.0, at]))
+        # 120 s is the longest wait (e): a longer one is not waited for at all, and the next search is sent.
+        for seconds, sent in (("120", [0.0, 121.0]), ("121", [0.0]), ("3600", [0.0])):
+            with self.subTest(seconds):
+                error = StatusError(429)
+                error.litellm_response_headers = httpx.Headers({"retry-after": seconds})
+                provider = self.Provider(error)
+                kinds, _, _, ended = self.ask(provider, 1, 1)
+                self.assertEqual(provider.sent[:len(sent)], sent)
+                self.assertEqual((kinds, len(provider.sent)), ([["ok"], ["ok"]], 3) if len(sent) == 2
+                                 else ([["rate_limited"], ["ok"]], 2))
+
+    def test_a_search_that_does_not_wait_leaves_the_others_their_retry(self):
+        # The first is told to wait an hour and fails; the second, refused beside it, still tries again.
+        error = StatusError(429)
+        error.litellm_response_headers = httpx.Headers({"retry-after": "3600"})
+        provider = self.Provider(error, 429)
+        kinds, _, _, _ = self.ask(provider, 2)
+        self.assertEqual((kinds, provider.sent), ([["rate_limited", "ok"]], [0.0, 0.0, 11.0]))
+        # The same while a third, refused with them, is still waiting its turn.
+        provider = self.Provider(429, error, 429)
+        kinds, _, _, _ = self.ask(provider, 3)
+        self.assertEqual((kinds, provider.sent), ([["ok", "rate_limited", "ok"]], [0.0, 0.0, 0.0, 11.0, 12.0]))
+
+    def test_a_retry_keeps_to_the_loop_s_retry_by_and_not_to_the_research_s_end(self):
+        provider = self.Provider(429)
+        meter = self.meter()
+        call = ToolCall("call_1", "search_web", {"query": "SYNTHETIC"}, '{"query": "SYNTHETIC"}')
+
+        async def go(retry_by):
+            box = WebToolBox(search=WebSearch(meter=meter, call=provider), news=None,
+                             fetcher=Fetcher(resolve=FakeResolver(), client=httpx.AsyncClient(
+                                 transport=httpx.MockTransport(FakeWeb({}))), clock=lambda: 0.0),
+                             python_status=SandboxStatus(on=False, why="SYNTHETIC off"),
+                             python_gate=asyncio.Semaphore(1), secrets=(), boundary=BOUNDARY)
+            with meter.shadow_question(TAG):
+                result = await box.run(call, deadline=1000.0, keep=Decimal("0"), retry_by=retry_by)
+            return result.kind, box.rate_limited, box.search_off
+
+        self.assertEqual(run_virtual(go(70.0)), ("rate_limited", True, 429))
+        provider.statuses = [429]
+        self.assertEqual(run_virtual(go(71.0)), ("ok", True, None))
+
+    def test_searches_cancelled_while_they_wait_are_lost(self):
+        # One waits to retry and one waits its turn when the research ends.
+        meter = self.meter()
+        search = WebSearch(meter=meter, call=self.Provider(429, 429))
+
+        async def go():
+            with meter.shadow_question(TAG):
+                with self.assertRaises(TimeoutError):
+                    async with asyncio.timeout(5):
+                        await asyncio.gather(*(search.search("SYNTHETIC", deadline=1000.0, keep=Decimal("0"))
+                                               for _ in range(2)))
+
+        run_virtual(go())
+        self.assertEqual((search.lost_to_429, search.public_status), (2, 429))
+
+    def test_retry_after_is_read_from_the_error_beneath(self):
+        error = StatusError(429)
+        error.__cause__ = StatusError(429)
+        error.__cause__.litellm_response_headers = httpx.Headers({"retry-after": "25"})
+        self.assertEqual(web_tools.retry_after_s(error), 25.0)
+
+    def test_a_search_lost_to_429_is_counted_until_its_answer(self):
+        # (statuses, searches of each turn) -> (any 429 met, searches a 429 left with no answer)
+        for statuses, turns, met, lost in (((), (2,), False, 0), ((429,), (1,), True, 0), ((429, 429), (2, 1), True, 0),
+                                           ((429,) * 4, (1, 1), True, 1), ((403, 503), (1, 1), False, 0),
+                                           ((429, 503), (1,), True, 1)):
+            with self.subTest(statuses=statuses, turns=turns):
+                _, search, _, _ = self.ask(self.Provider(*statuses), *turns)
+                self.assertEqual((search.rate_limited, search.lost_to_429), (met, lost))
+                self.assertEqual(search.public_status, 429 if lost else None)
+        # One that was cancelled while it waited is lost too, and a status that turns search off comes first.
+        _, search, _, _ = self.ask(self.Provider(429, 429, 401), 2)
+        self.assertEqual((search.lost_to_429, search.public_status), (2, 401))
+
+    def test_the_first_status_that_turns_search_off_is_the_one_kept(self):
+        _, search, _, _ = self.ask(self.Provider(401, 402), 2)
+        self.assertEqual(search.off_status, 401)
+
+    def test_a_retry_checks_the_money_again_after_its_wait(self):
+        # Another call spends the room down to what must be kept while the search waits (SYNTHETIC).
+        provider = self.Provider(429)
+        meter = self.meter()
+        search = WebSearch(meter=meter, call=provider)
+
+        async def go():
+            with meter.shadow_question(TAG):
+                waiting = asyncio.ensure_future(search.search("SYNTHETIC", deadline=1000.0, keep=Decimal("0.30")))
+                await asyncio.sleep(5)
+                spare = meter.question_room() - Decimal("0.30")
+                meter.settle_fixed(meter.reserve_call(spare, SEARCH_MODEL_ONLINE, "shadow_search"), spare)
+                return await waiting
+
+        self.assertEqual((run_virtual(go()).kind, len(provider.sent)), ("rate_limited", 1))
+
+    def test_a_retry_the_meter_refuses_is_kept_for_the_forecast(self):
+        # The run's own budget has no room for another try: the loop answers KEPT_FOR_FORECAST for it.
+        provider = self.Provider(429)
+        meter = self.meter()
+        search = WebSearch(meter=meter, call=provider)
+
+        async def go():
+            with meter.shadow_question(TAG):
+                waiting = asyncio.ensure_future(search.search("SYNTHETIC", deadline=1000.0, keep=Decimal("0")))
+                await asyncio.sleep(5)
+                with mock.patch.object(meter, "reserve_call", side_effect=SpendCapReached("SYNTHETIC")):
+                    with self.assertRaises(SpendCapReached):
+                        await waiting
+
+        run_virtual(go())
+        self.assertEqual(search.public_status, 429)
+
+    def test_a_retry_keeps_to_the_question_s_time(self):
+        # A retry goes out only when its wait and the 60 s a request may take end by the deadline.
+        for deadline, sent in ((1 + 10 + 60, 2), (1 + 10 + 59, 1)):
+            with self.subTest(deadline=deadline):
+                provider = self.Provider(429)
+                kinds, _, _, ended = self.ask(provider, 1, deadline=deadline)
+                self.assertEqual(len(provider.sent), sent)
+                self.assertEqual(kinds, [["ok" if sent == 2 else "rate_limited"]])
+                self.assertLessEqual(ended, deadline)
+
+    def test_a_retry_leaves_the_forecast_its_money(self):
+        # One more search's worst case is US$0.10096775 (c). The first request takes US$0.10 of the room.
+        for room, sent in (("0.50096775", 2), ("0.50096774", 1)):
+            with self.subTest(room=room):
+                provider = self.Provider(then=429)
+                kinds, search, left, _ = self.ask(provider, 1, keep="0.30", room=room)
+                self.assertEqual((kinds, len(provider.sent)), ([["rate_limited"]], sent))
+                self.assertGreaterEqual(left, Decimal("0.30"))
+                self.assertIsNone(search.off_status)
+
+    def test_searches_of_one_turn_that_meet_a_429_do_not_all_retry(self):
+        # One tries again; when it gets through the rest follow at once, one by one.
+        provider = self.Provider(*[429] * 4)
+        kinds, _, _, _ = self.ask(provider, 4, keep="0.30")
+        self.assertEqual(kinds, [["ok"] * 4])
+        self.assertEqual(provider.sent, [0.0] * 4 + [11.0, 12.0, 13.0, 14.0])
+        # When it does not, the rest fail with it: 4 requests and its 3 retries.
+        provider = self.Provider(then=429)
+        kinds, search, left, _ = self.ask(provider, 4, keep="0.30")
+        self.assertEqual((kinds, len(provider.sent)), ([["rate_limited"] * 4], 7))
+        self.assertEqual(left, Decimal("0.80"))
+        self.assertIsNone(search.off_status)
+
+    def test_a_key_or_credit_refusal_turns_one_question_s_search_off(self):
+        for status in (401, 402):
+            with self.subTest(status):
+                provider = self.Provider(status)
+                kinds, search, _, _ = self.ask(provider, 1, 1)
+                self.assertEqual((kinds, len(provider.sent)), ([["off"], ["off"]], 1))
+                self.assertEqual(search.off_status, status)
+
+    def test_a_403_refuses_one_search_and_the_third_turns_the_question_s_search_off(self):
+        provider = self.Provider(403, 403)
+        kinds, search, _, _ = self.ask(provider, 1, 1, 1)
+        self.assertEqual((kinds, search.off_status), ([["error"], ["error"], ["ok"]], None))
+        provider = self.Provider(then=403)
+        kinds, search, _, _ = self.ask(provider, 1, 1, 1, 1)
+        self.assertEqual((kinds, len(provider.sent)), ([["error"], ["error"], ["off"], ["off"]], 3))
+        self.assertEqual(search.off_status, 403)
+        # An answer between them, or a 403 that a retry meets, counts the same.
+        provider = self.Provider(403, 200, 429, 403, 403)
+        kinds, search, _, _ = self.ask(provider, 1, 1, 1, 1)
+        self.assertEqual((kinds, search.off_status), ([["error"], ["ok"], ["error"], ["off"]], 403))
+
+    def test_a_search_waiting_to_retry_stops_when_the_question_s_search_goes_off(self):
+        # Two meet a 429; the first retry gets a 401, so the second sends nothing more.
+        provider = self.Provider(429, 429, 401)
+        kinds, search, _, _ = self.ask(provider, 2)
+        self.assertEqual((kinds, len(provider.sent), search.off_status), ([["off", "off"]], 3, 401))
+
+    def test_a_cancelled_retry_leaves_the_next_search_free(self):
+        provider = self.Provider(429, 429)
+        meter = self.meter()
+        search = WebSearch(meter=meter, call=provider)
+
+        async def go():
+            with meter.shadow_question(TAG):
+                with self.assertRaises(TimeoutError):
+                    async with asyncio.timeout(5):
+                        await search.search("SYNTHETIC", deadline=1000.0, keep=Decimal("0"))
+                return await search.search("SYNTHETIC", deadline=1000.0, keep=Decimal("0"))
+
+        self.assertEqual(run_virtual(go()).kind, "ok")
+        self.assertEqual(provider.sent, [0.0, 5.0, 16.0])
+        self.assertEqual(search.lost_to_429, 1)
+
+    def test_the_statuses_of_the_real_client_are_read(self):
+        """The same through the real litellm.acompletion (shadow_fakes.litellm_offline): its own errors."""
+        self.set_env(OPENROUTER_API_KEY="SYNTHETIC-openrouter-key-for-the-tests")
+        good = openrouter_body("openai/gpt-6-luna", Search.ANSWER)
+
+        def run(*statuses, headers=None):
+            left = list(statuses)
+            waits = []
+            meter = ShadowSpendMeter(run_budget=Decimal("12.00"), log_path=Path(f"out/real-{statuses}.jsonl"))
+
+            def body(request):
+                if not left:
+                    return good
+                status = left.pop(0)
+                return httpx.Response(status, json={"error": {"code": status, "message": "SYNTHETIC refusal"}},
+                                      headers=headers)
+
+            async def sleep(seconds):
+                waits.append(seconds)
+
+            search = WebSearch(meter=meter, clock=lambda: sum(waits, 0.0), sleep=sleep)
+
+            async def go():
+                with meter.shadow_question(TAG):
+                    return await search.search("SYNTHETIC", deadline=1000.0, keep=Decimal("0"))
+
+            with litellm_offline(body) as sent:
+                result = asyncio.run(go())
+            return result.kind, len(sent), waits, search.off_status
+
+        self.assertEqual(run(401), ("off", 1, [], 401))
+        self.assertEqual(run(402), ("off", 1, [], 402))
+        self.assertEqual(run(403), ("error", 1, [], None))
+        self.assertEqual(run(429), ("ok", 2, [10.0], None))
+        self.assertEqual(run(429, 429, headers={"Retry-After": "17"}), ("ok", 3, [17.0, 30.0], None))
 
 
 class News(WebCase):

@@ -52,6 +52,8 @@ import asyncio
 import base64
 import binascii
 import copy
+import encodings
+import encodings.aliases
 import html
 import ipaddress
 import json
@@ -61,6 +63,7 @@ import re
 import socket
 import unicodedata
 import urllib.parse
+import zlib
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -116,8 +119,19 @@ SEARCH_HITS = 5  # (e)
 SEARCH_RESULT_CHARS = 6000  # (e)
 SEARCH_ROUTES = ("online", "server_tool")
 SEARCH_ROUTE_ENV = "GLASS_EARTH_SHADOW_SEARCH_ROUTE"
-# Statuses that stop a search source for the rest of the run: key refused, out of credit, rate limited.
-SEARCH_STOP_STATUSES = frozenset({401, 402, 403, 429})
+# What a refused search does to its own question's search, and never to another question's (Alex's ruling of 14 Dec
+# on L8). A 401 (key refused) or a 402 (out of credit) turns it off. A 403 is a refusal of one request, not of the
+# key, so it fails that search, and the question's third turns it off. A 429 (rate limited) never turns it off: the
+# search is sent again after these waits in seconds, or Retry-After's when that is longer, while the question has the
+# time and the money. A Retry-After over SEARCH_LONGEST_WAIT_S is not waited for: that search fails.
+SEARCH_OFF_STATUSES = frozenset({401, 402})
+SEARCH_REFUSED_LIMIT = 3  # (e)
+SEARCH_RETRY_WAITS_S = (10.0, 30.0, 60.0)  # (e)
+SEARCH_LONGEST_WAIT_S = 120.0  # (e)
+# (e) A 429 is booked at its worst case, about US$0.10, as any failed call is, so one question's retries are capped.
+SEARCH_RETRIES_A_QUESTION = 6
+RATE_LIMITED = (f"error: the search failed: the search provider is limiting requests now. {FETCH_TOOL} and "
+                f"{DOCUMENT_TOOL} still work, and a later search may.")
 
 SEARCH_PROMPT = (
     "Search the web for: {query}\n\n"
@@ -162,7 +176,24 @@ RESULT_BYTES = LoopLimits().result_bytes
 # notes, the data block's wrapper and the marks on quoted lines: 8,000 characters of English, about 2,800 of
 # Chinese (c).
 FETCH_WINDOW_BYTES = 8400
-MAX_BYTES = 2_000_000  # (e) of the decompressed body
+MAX_BYTES = 2_000_000  # (e) of the body: as it arrives, and as it opens when it is compressed
+# The compressions a fetch asks for and opens (_Inflater), one to a page.
+COMPRESSIONS = ("gzip", "deflate")
+# The codecs a page may name for its body, as Python names them: the ones sites use, each a decoder in C whose time
+# grows in step with the body: 0.2 s at most for MAX_BYTES of 16 hostile bodies each (m). A page that names any other
+# is read as UTF-8 (_page_codec). punycode, say, is quadratic, and it ran after the fetch's time limit had ended (L2).
+PAGE_CODECS = frozenset(
+    """
+    ascii utf_8 utf_8_sig utf_16 utf_16_le utf_16_be utf_32 utf_32_le utf_32_be latin_1 iso8859_2 iso8859_3 iso8859_4
+    iso8859_5 iso8859_6 iso8859_7 iso8859_8 iso8859_9 iso8859_10 iso8859_11 iso8859_13 iso8859_14 iso8859_15 iso8859_16
+    cp1250 cp1251 cp1252 cp1253 cp1254 cp1255 cp1256 cp1257 cp1258 cp866 cp874 tis_620 koi8_r koi8_u mac_roman
+    mac_cyrillic big5 big5hkscs cp950 gb2312 gbk gb18030 hz euc_jp euc_jisx0213 shift_jis shift_jisx0213 cp932
+    iso2022_jp euc_kr cp949 johab iso2022_kr cp437 cp850 cp852 kz1048
+    """.split()
+)
+# The charset a Content-Type names. httpx's own reading (charset_encoding) also takes the long form, charset*=, and
+# decodes that with any codec the page names there, so it is not used.
+_CHARSET = re.compile(r""";\s*charset\s*=\s*"?([^\s";,]+)""", re.IGNORECASE)
 MAX_REDIRECTS = 5  # (e)
 FETCH_TIMEOUT_S = 20.0  # (e)
 MAX_URL_CHARS = 2048  # (e)
@@ -1278,8 +1309,31 @@ async def web_search_call(
 SearchCall = Callable[..., Awaitable[SearchAnswer]]
 
 
+def retry_after_s(error: BaseException) -> float:
+    """The seconds a failed call's Retry-After asks for, or 0.0: none, a date, or not a wait at all."""
+    item: BaseException | None = error
+    for _ in range(10):
+        if item is None:
+            break
+        for headers in (getattr(item, "litellm_response_headers", None),
+                        getattr(getattr(item, "response", None), "headers", None)):
+            value = headers.get("retry-after") if isinstance(headers, Mapping) else None
+            if value is not None:
+                try:
+                    seconds = float(value)
+                except (TypeError, ValueError):
+                    return 0.0
+                return seconds if math.isfinite(seconds) and seconds > 0 else 0.0
+        item = item.__cause__ or item.__context__
+    return 0.0
+
+
 class WebSearch:
-    """search_web: one web_search_call a query; its hits pass kept_hits before the model sees them."""
+    """
+    search_web for one question: one web_search_call a query, and more only after a 429; its hits pass
+    kept_hits before the model sees them. Each question has a WebSearch of its own, so a refusal on one
+    question never turns search off for another. `off_status` is the status that turned this one off.
+    """
 
     def __init__(
         self,
@@ -1288,6 +1342,8 @@ class WebSearch:
         route: str = "online",
         model: str = SEARCH_MODEL_ONLINE,
         call: SearchCall = web_search_call,
+        clock: Callable[[], float] | None = None,
+        sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
     ) -> None:
         if route != "online":
             raise SearchSettingError(f"The {route!r} search route is not built")
@@ -1295,7 +1351,18 @@ class WebSearch:
         self.route = route
         self.model = model
         self._call = call
-        self.off_reason: str | None = None
+        # The clock a call's deadline is on: the running loop's, unless given.
+        self._clock = clock or (lambda: asyncio.get_running_loop().time())
+        self._sleep = sleep
+        self.off_status: int | None = None
+        self._refused = 0
+        self._retries = 0
+        # True once any request met a 429; and the searches that met one and have no answer.
+        self.rate_limited = False
+        self.lost_to_429 = 0
+        # One search retries at a time, so searches of one turn do not all meet the same limit again.
+        self._retrying = asyncio.Lock()
+        self._gave_up = 0
 
     def worst_case_usd(self) -> Decimal:
         """
@@ -1309,12 +1376,18 @@ class WebSearch:
             self.model, SEARCH_PROMPT_BOUND + SEARCH_CONTEXT_TOKENS, SEARCH_MAX_TOKENS, SHADOW_SEARCH_MAX_SEARCHES
         )
 
-    async def search(self, query: str) -> ToolResult:
-        if self.off_reason is not None:
-            return ToolResult(f"error: {SEARCH_TOOL} is off for the rest of this run: {self.off_reason}", ok=False,
-                              kind="off")
+    @property
+    def public_status(self) -> int | None:
+        """What the question's public line says of its search: off_status, else 429 when a 429 cost it a search."""
+        return self.off_status if self.off_status is not None else 429 if self.lost_to_429 else None
+
+    def _off(self) -> ToolResult:
+        return ToolResult(f"error: {SEARCH_TOOL} is off for the rest of this question: the provider answered "
+                          f"{self.off_status}", ok=False, kind="off")
+
+    async def _once(self, query: str) -> SearchAnswer:
         try:
-            answer = await self._call(
+            return await self._call(
                 self.model,
                 SEARCH_PROMPT.format(query=query),
                 route=self.route,
@@ -1326,11 +1399,85 @@ class WebSearch:
             raise
         except Exception as error:
             status = status_of(error)
-            if status in SEARCH_STOP_STATUSES:
-                self.off_reason = f"the provider answered {status}"
-                logger.warning("search_web is off for the rest of this run: the provider answered %s.", status)
-                return ToolResult(f"error: the search failed, and {SEARCH_TOOL} is off for the rest of this run: "
-                                  f"{self.off_reason}", ok=False, kind="off")
+            if status == 429:
+                self.rate_limited = True
+            if status == 403:
+                self._refused += 1
+            if self.off_status is None and (
+                status in SEARCH_OFF_STATUSES or (status == 403 and self._refused >= SEARCH_REFUSED_LIMIT)
+            ):
+                self.off_status = status
+                logger.warning("search_web is off for the rest of one question: the provider answered %s.", status)
+            raise
+
+    def _may_retry(self, at: float, deadline: float, keep: Decimal) -> bool:
+        """
+        True while a request sent at `at` could take all its time and all its worst case, and leave the
+        research its deadline and the forecast its money (keep).
+        """
+        # SpendMeter has no question's room: only the shadow's meter does.
+        room = getattr(self.meter, "question_room", lambda: ZERO)()
+        return (
+            self.off_status is None
+            and self._retries < SEARCH_RETRIES_A_QUESTION
+            and at + SEARCH_TIMEOUT_S <= deadline
+            and room >= self.worst_case_usd() + keep
+        )
+
+    async def _answer(self, query: str, deadline: float, keep: Decimal) -> SearchAnswer:
+        """The answer, sent for again after each 429 as SEARCH_RETRY_WAITS_S says. Raises the last error."""
+        try:
+            return await self._once(query)
+        except Exception as error:
+            if isinstance(error, SpendCapReached) or status_of(error) != 429:
+                raise
+            refused, refused_at, gave_up = error, self._clock(), self._gave_up
+        # Lost, however this ends, until an answer comes.
+        self.lost_to_429 += 1
+        async with self._retrying:
+            # While this one waited its turn, another search's retries ran out: this one's would too.
+            if self._gave_up != gave_up:
+                raise refused
+            retried = False
+            for planned in SEARCH_RETRY_WAITS_S:
+                wait = max(planned, retry_after_s(refused))
+                due = max(refused_at + wait, self._clock())
+                if wait > SEARCH_LONGEST_WAIT_S or not self._may_retry(due, deadline, keep):
+                    break
+                if due > self._clock():
+                    await self._sleep(due - self._clock())
+                if not self._may_retry(self._clock(), deadline, keep):
+                    break
+                self._retries += 1
+                retried = True
+                try:
+                    answer = await self._once(query)
+                    self.lost_to_429 -= 1
+                    return answer
+                except Exception as error:
+                    if isinstance(error, SpendCapReached) or status_of(error) != 429:
+                        raise
+                    refused, refused_at = error, self._clock()
+            # One that never tried again says nothing of the others' chances.
+            self._gave_up += retried
+            raise refused
+
+    async def search(self, query: str, *, deadline: float, keep: Decimal) -> ToolResult:
+        """
+        One search's result, whatever the provider answers. A retry ends by `deadline`, on this search's
+        clock, and leaves `keep` (US$) of the question's room.
+        """
+        if self.off_status is not None:
+            return self._off()
+        try:
+            answer = await self._answer(query, deadline, keep)
+        except SpendCapReached:
+            raise
+        except Exception as error:
+            if self.off_status is not None:
+                return self._off()
+            if status_of(error) == 429:
+                return ToolResult(RATE_LIMITED, ok=False, kind="rate_limited")
             return ToolResult(f"error: the search failed ({type(error).__name__})", ok=False, kind="error")
         if answer.hits:
             hits, dropped = kept_hits(answer.hits)
@@ -1480,6 +1627,46 @@ class _Page:
     encoding: str | None
 
 
+class _Inflater:
+    """
+    Opens a gzip or deflate body piece by piece, as httpx does, but with a limit on what each piece may open
+    to. httpx has none: one 65 kB piece can open to 1,032 times its size (c), and a second layer multiplies
+    that, before its caller sees a byte (L1: 273 bytes held 148 MB, m).
+    """
+
+    def __init__(self, compression: str) -> None:
+        self._bare_allowed = compression == "deflate"
+        self._stream = zlib.decompressobj(zlib.MAX_WBITS | 16 if compression == "gzip" else zlib.MAX_WBITS)
+
+    def open(self, piece: bytes, limit: int) -> bytes:
+        """What the piece opens to, `limit` bytes at most. A caller that gets `limit` bytes stops there."""
+        if limit < 1:
+            raise ValueError("zlib reads a limit of 0 as no limit")
+        if self._stream.eof:
+            return b""  # what follows the compressed body is left out, and zlib does not collect it
+        bare_allowed, self._bare_allowed = self._bare_allowed, False
+        try:
+            return self._stream.decompress(piece, limit)
+        except zlib.error:
+            if not bare_allowed:
+                raise
+            # Some sites send deflate with no zlib wrapper, which shows at the first piece.
+            self._stream = zlib.decompressobj(-zlib.MAX_WBITS)
+            return self._stream.decompress(piece, limit)
+
+
+def _page_codec(charset: str | None) -> str:
+    """
+    The codec a body is read with: the one the page names when it is in PAGE_CODECS, else UTF-8. The name is
+    looked up in Python's table of aliases only: codecs.lookup would import a module by the page's name.
+    """
+    if charset is None:
+        return "utf_8"
+    name = encodings.normalize_encoding(charset).replace(".", "_").lower()
+    name = encodings.aliases.aliases.get(name, name)
+    return name if name in PAGE_CODECS else "utf_8"
+
+
 def _content_bytes(text: str) -> int:
     """
     What text takes as a message's content: the bytes of the largest form of its JSON string, the two quotes
@@ -1611,23 +1798,35 @@ class Fetcher:
             raise FetchRefused(PDF_REFUSED, "refused")
         if content_type not in READ_TYPES:
             raise FetchRefused(f"refused: {content_type or 'a page with no type'} is not read", "refused")
-        chunks: list[bytes] = []
-        total = 0
-        async for chunk in response.aiter_bytes():
-            total += len(chunk)
-            if total > MAX_BYTES:
-                raise FetchRefused(f"refused: the page is larger than {MAX_BYTES:,} bytes", "refused")
-            chunks.append(chunk)
-        body = b"".join(chunks)
+        # A coding with another name is passed over, as httpx does: that body is read as it came.
+        named = response.headers.get_list("content-encoding", split_commas=True)
+        compressions = [name for name in (value.strip().lower() for value in named) if name in COMPRESSIONS]
+        if len(compressions) > 1:
+            raise FetchRefused("refused: the page is compressed more than once", "refused")
+        inflater = _Inflater(compressions[0]) if compressions else None
+        too_large = f"refused: the page is larger than {MAX_BYTES:,} bytes"
+        opened = bytearray()
+        arrived = 0
+        async for piece in response.aiter_raw():
+            arrived += len(piece)
+            if arrived > MAX_BYTES:
+                raise FetchRefused(too_large, "refused")
+            if inflater is not None:
+                try:
+                    piece = inflater.open(piece, MAX_BYTES + 1 - len(opened))
+                except zlib.error:
+                    raise FetchRefused("failed: the page's compression could not be read", "error") from None
+            opened += piece
+            if len(opened) > MAX_BYTES:
+                raise FetchRefused(too_large, "refused")
+        body = bytes(opened)
         if body.lstrip()[:5] == b"%PDF-":
             raise FetchRefused(PDF_REFUSED, "refused")
-        return _Page(url=url, content_type=content_type, body=body, encoding=response.charset_encoding)
+        charset = _CHARSET.search(response.headers.get("content-type", ""))
+        return _Page(url=url, content_type=content_type, body=body, encoding=charset and charset[1])
 
     def _present(self, page: _Page, part: int) -> ToolResult:
-        try:
-            raw = page.body.decode(page.encoding or "utf-8", errors="replace")
-        except LookupError:
-            raw = page.body.decode("utf-8", errors="replace")
+        raw = page.body.decode(_page_codec(page.encoding), errors="replace")
         reason = page_refused(raw, page.url)
         if reason is not None:
             return ToolResult(reason, ok=False, kind="refused")
@@ -1758,8 +1957,17 @@ class WebToolBox:
             return self.news.price_usd
         return ZERO
 
-    async def run(self, call: ToolCall, *, deadline: float) -> ToolResult:
-        result, source = await self._dispatch(call, deadline)
+    @property
+    def search_off(self) -> int | None:
+        """The status that cost this toolbox's question its search_web, or a search of it, or None."""
+        return self.search.public_status
+
+    @property
+    def rate_limited(self) -> bool:
+        return self.search.rate_limited
+
+    async def run(self, call: ToolCall, *, deadline: float, keep: Decimal, retry_by: float) -> ToolResult:
+        result, source = await self._dispatch(call, deadline, keep, retry_by)
         # The characters as_data removes go first, so none can split a secret past the scrub.
         text, _ = comments.without_key_like_strings(_plain(result.text), self.secrets)
         return replace(result, text=self._fitted(source, text))
@@ -1788,7 +1996,9 @@ class WebToolBox:
                 high = middle - 1
         return self._wrapped(source, cut(low))
 
-    async def _dispatch(self, call: ToolCall, deadline: float) -> tuple[ToolResult, str]:
+    async def _dispatch(
+        self, call: ToolCall, deadline: float, keep: Decimal, retry_by: float
+    ) -> tuple[ToolResult, str]:
         arguments = call.arguments if isinstance(call.arguments, dict) else {}
         name = call.name
         if name == SEARCH_TOOL or (name == NEWS_TOOL and self.news is not None):
@@ -1804,9 +2014,10 @@ class WebToolBox:
                 reason = REFUSED_METACULUS
             if reason is not None:
                 return ToolResult(reason, ok=False, kind="refused"), name
-            engine = self.search if name == SEARCH_TOOL else self.news
-            assert engine is not None
-            return await engine.search(query), name
+            if name == SEARCH_TOOL:
+                return await self.search.search(query, deadline=retry_by, keep=keep), name
+            assert self.news is not None
+            return await self.news.search(query), name
         if name in (FETCH_TOOL, DOCUMENT_TOOL):
             url = arguments.get("url")
             if not isinstance(url, str) or not url.strip():

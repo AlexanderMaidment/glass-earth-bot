@@ -218,6 +218,9 @@ STATUS_FIELDS = (
     "cost_usd",
     "python_on",
     "search_route",
+    # 401, 402 or 403: the status that turned search_web off for the question. 429: its search stayed on, but at
+    # least one search met a 429 and never got its answer. Else null.
+    "search_off",
     "seal_sha256",
     "recorded_at_utc",
 )
@@ -1146,6 +1149,7 @@ class Outcome:
     python_on: bool = False
     python_why: str | None = None
     search_route: str = "online"
+    search_off: int | None = None
     error_kind: str | None = None
 
     @property
@@ -1220,12 +1224,15 @@ async def shadow_one(
     functions, by a deadline of min(start + 20 minutes, close - 2 minutes)
     on the loop's clock. Never raises: every end is an Outcome.
     """
+    # The question's own text goes into every request: half of a UTF-16 pair in it could have each one refused.
+    card = shadow_seal.without_surrogates(card)
     outcome = Outcome(card=card, question_ids=[], search_route=search_route, python_why=python_why)
     started = clock()
     started_utc = now_utc()
     outcome.started_at_utc = utc_text(started_utc)
     tag_question_id: int | None = None
     by_close: bool | None = None
+    toolbox: Any = None
     try:
         outcome.question_ids = card_ids(card)
         question = question_from_card(card)
@@ -1290,6 +1297,7 @@ async def shadow_one(
         finished_utc = now_utc()
         outcome.finished_at_utc = utc_text(finished_utc)
         outcome.seconds = round(max(0.0, clock() - started), 1)
+        outcome.search_off = getattr(toolbox, "search_off", None)
         if outcome.status == "running":
             outcome.status = "failed"
             outcome.reason = outcome.reason or "error"
@@ -1519,7 +1527,8 @@ def without_copied_text(text: str, card: Mapping[str, Any]) -> tuple[str, int]:
 
 
 def _scrubbed(text: str, card: Mapping[str, Any], limit: int) -> str:
-    cleaned, _ = without_copied_text(text or "", card)
+    # Mended first, so the card's own words are found even where a character came as two halves.
+    cleaned, _ = without_copied_text(shadow_seal.without_surrogates(text or ""), card)
     return cleaned[:limit]
 
 
@@ -1620,7 +1629,8 @@ def build_records(
             "reasoning": reasoning,
             "research_notes": notes if first else None,
         }
-        records.append(_fit(record))
+        # Before _fit, which measures the record in UTF-8; the seal does it again for whatever it is given.
+        records.append(_fit(shadow_seal.without_surrogates(record)))
     return records
 
 
@@ -1651,6 +1661,7 @@ def status_lines(
                 "cost_usd": money_text(outcome.cost_usd if first else ZERO),
                 "python_on": outcome.python_on,
                 "search_route": outcome.search_route,
+                "search_off": outcome.search_off,
                 "seal_sha256": seals.get(question_id),
                 "recorded_at_utc": recorded_at,
             }
@@ -1817,7 +1828,6 @@ def run_in_shadow(
         if toolbox_factory is not None:
             factory = toolbox_factory(meter)
         else:
-            search = web_tools.WebSearch(meter=meter, route=settings.search_route)
             news = _news_search(settings, environ, meter, now_utc)
             client = web_tools.make_fetch_client()
             fetcher = web_tools.Fetcher(resolve=web_tools.system_resolve, client=client, clock=loop.time)
@@ -1825,6 +1835,8 @@ def run_in_shadow(
             hidden = comments.known_secrets(environ)
 
             def factory() -> Any:
+                # A search of its own for each question: one question's refusal never turns off another's.
+                search = web_tools.WebSearch(meter=meter, route=settings.search_route)
                 return web_tools.WebToolBox(
                     search=search, news=news, fetcher=fetcher, python_status=status, python_gate=gate,
                     secrets=hidden, boundary=web_tools.new_boundary(),

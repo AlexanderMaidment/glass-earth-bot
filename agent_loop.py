@@ -70,6 +70,7 @@ import routing
 from ledger import payload_for
 from metered_llm import MeteredLlm, is_dropped_connection
 from sealed_ledger import options_as_indices
+from shadow_seal import without_surrogates
 from spend import (
     MESSAGE_FRAMING_TOKENS,
     SHADOW_QUESTION_CAP_USD,
@@ -275,8 +276,15 @@ class ToolBox(Protocol):
     def worst_case_usd(self, name: str) -> Decimal:
         """The most one call of this tool can cost; 0 for a free tool."""
 
-    async def run(self, call: ToolCall, *, deadline: float) -> ToolResult:
-        """Runs one call. Its result reaches the model as marked data (web_tools.as_data)."""
+    @property
+    def rate_limited(self) -> bool:
+        """True once a paid call of this question met a 429: it may be refused, and booked, again."""
+
+    async def run(self, call: ToolCall, *, deadline: float, keep: Decimal, retry_by: float) -> ToolResult:
+        """
+        Runs one call. Its result reaches the model as marked data (web_tools.as_data). A call that pays for a
+        second try leaves `keep` (US$) in the question's room, and ends that try by `retry_by`.
+        """
 
 
 def tool_schema(name: str, description: str, parameters: dict[str, Any]) -> dict[str, Any]:
@@ -658,6 +666,16 @@ def final_reserve_usd(bound: int, live_prompt_bound: int, n_finals: int, limits:
     return first + limits.parse_reserve_usd + (n_finals - 1) * (limits.extra_final_usd + limits.parse_reserve_usd)
 
 
+def two_try_reserve_usd(bound: int, live_prompt_bound: int, n_finals: int, limits: LoopLimits) -> Decimal:
+    """
+    (c) final_reserve_usd, and the first final turn's worst case and its parse once more: the live functions ask
+    again when a forecast fails. A 429 is booked at its worst case, so what is paid for refusals is held to this:
+    a search's retry, and all the research after a question's first 429 (L8).
+    """
+    again = worst_case_cached_call_cost(LOOP_MODEL, bound + live_prompt_bound, limits.final_max_tokens)
+    return final_reserve_usd(bound, live_prompt_bound, n_finals, limits) + again + limits.parse_reserve_usd
+
+
 def final_max_tokens_for(bound: int, room: Decimal, limits: LoopLimits) -> int:
     """
     The max_tokens a final turn is sent with, on its input bound and the
@@ -933,7 +951,10 @@ def replay_message(response: Any) -> dict[str, Any]:
     """
     The assistant message to append and send back, adapted from nostreambot's
     loop_state.replay_response_message: the content, the tool calls, and the
-    reasoning details or thinking blocks exactly as they came.
+    reasoning details or thinking blocks exactly as they came. The one change:
+    half of a UTF-16 pair becomes U+FFFD (without_surrogates), as a provider
+    may refuse the next request for it. All the loop keeps of a reply, its
+    notes, calls and final answer, comes from here.
     """
     choices = _field(response, "choices")
     if not isinstance(choices, list) or not choices:
@@ -954,7 +975,25 @@ def replay_message(response: Any) -> dict[str, Any]:
         value = raw.get(key) or fields.get(key)
         if value:
             replay[key] = value
+    replay = without_surrogates(replay)
+    for call in replay.get("tool_calls") or []:
+        function = call.get("function")
+        if isinstance(function, dict) and "arguments" in function:
+            function["arguments"] = _mended_arguments(function.get("arguments"))
     return replay
+
+
+def _mended_arguments(raw: Any) -> Any:
+    """A call's arguments, written again when an escape in their JSON stands for half of a UTF-16 pair; else as given."""
+    if not isinstance(raw, str) or "\\u" not in raw:
+        return raw
+    try:
+        value = json.loads(raw)
+        mended = without_surrogates(value)
+        return raw if mended == value else json.dumps(mended, ensure_ascii=False)
+    except (ValueError, RecursionError):
+        # Not JSON, or nested too deep to walk: no real call to a tool here is.
+        return raw
 
 
 def finish_reason_of(response: Any) -> str | None:
@@ -1015,19 +1054,24 @@ def _answer(conv: Conversation, call_id: str, text: str) -> None:
     conv.messages.append({"role": "tool", "tool_call_id": call_id, "content": text})
 
 
-async def _run_one(toolbox: ToolBox, call: ToolCall, deadline: float, clock: Callable[[], float]) -> ToolResult:
+async def _run_one(
+    toolbox: ToolBox, call: ToolCall, deadline: float, clock: Callable[[], float], keep: Decimal, retry_by: float
+) -> ToolResult:
     started = clock()
-    result = await toolbox.run(call, deadline=deadline)
+    result = await toolbox.run(call, deadline=deadline, keep=keep, retry_by=retry_by)
     if not result.seconds:
         result = replace(result, seconds=max(0.0, clock() - started))
     return result
 
 
 async def _run_calls(
-    calls: list[ToolCall], toolbox: ToolBox, deadline: float, clock: Callable[[], float]
+    calls: list[ToolCall], toolbox: ToolBox, deadline: float, clock: Callable[[], float], keep: Decimal, retry_by: float
 ) -> dict[str, ToolResult]:
-    """Runs the calls at once until the deadline. A call still running then is cancelled; one that failed says so."""
-    tasks = {call.id: asyncio.ensure_future(_run_one(toolbox, call, deadline, clock)) for call in calls}
+    """
+    Runs the calls at once until the deadline. A call still running then is cancelled; one that failed says so.
+    `keep` and `retry_by` are the money and the time a call's second try must leave (ToolBox.run).
+    """
+    tasks = {call.id: asyncio.ensure_future(_run_one(toolbox, call, deadline, clock, keep, retry_by)) for call in calls}
     try:
         if tasks:
             await asyncio.wait(list(tasks.values()), timeout=max(0.0, deadline - clock()))
@@ -1135,7 +1179,9 @@ async def run_research(
     one try: a failed try books its worst case, so its retry runs only while
     the forecast's reserve on B still fits beside it (metered_completion's
     retry_reserve). Each tool call is then admitted against the forecast's
-    reserve (_research_calls).
+    reserve (_research_calls). Once a search has met a 429, the turns and the
+    tools after it leave a second try of the first final as well, in money
+    (two_try_reserve_usd) and in time (retry_by).
     Whatever ends the research, a last turn whose tool calls are not all
     answered goes (drop_unanswered_turn: a stop from outside while its tools
     run), and the last turns are rolled back while the forecast would not fit
@@ -1144,6 +1190,8 @@ async def run_research(
     state = state if state is not None else LoopState(started=clock(), deadline=deadline)
     state.deadline = deadline
     research_deadline = deadline - limits.final_window_s * n_finals
+    # A conditional's four windows hold a second try of one of its finals already.
+    retry_by = deadline - limits.final_window_s * max(n_finals, 2)
     schemas = toolbox.schemas()
     offered = set(schema_names(schemas))
     try:
@@ -1151,10 +1199,12 @@ async def run_research(
             if state.tool_calls >= limits.tool_calls:
                 return _stop(state, "tool_limit")
             now = clock()
-            if now >= research_deadline:
+            ends = retry_by if toolbox.rate_limited else research_deadline
+            if now >= ends:
                 return _stop(state, "time")
             bound = conv.input_bound(schemas)
-            reserve = final_reserve_usd(bound, live_prompt_tokens, n_finals, limits)
+            reserve_for = two_try_reserve_usd if toolbox.rate_limited else final_reserve_usd
+            reserve = reserve_for(bound, live_prompt_tokens, n_finals, limits)
             need = worst_turn_usd(bound, limits.research_max_tokens) + reserve
             if meter.question_room() < need:
                 return _stop(state, "money")
@@ -1169,7 +1219,7 @@ async def run_research(
                     input_bound=bound,
                     limits=limits,
                     purpose=RESEARCH_PURPOSE,
-                    timeout_s=research_deadline - now,
+                    timeout_s=ends - now,
                     retry_reserve=reserve,
                 )
             except RunStop:
@@ -1226,7 +1276,8 @@ async def run_research(
                 schemas,
                 offered,
                 clock=clock,
-                research_deadline=research_deadline,
+                research_deadline=ends,
+                retry_by=retry_by,
                 live_prompt_tokens=live_prompt_tokens,
                 n_finals=n_finals,
                 upto=upto,
@@ -1250,6 +1301,7 @@ async def _research_calls(
     *,
     clock: Callable[[], float],
     research_deadline: float,
+    retry_by: float,
     live_prompt_tokens: int,
     n_finals: int,
     upto: int,
@@ -1298,6 +1350,7 @@ async def _research_calls(
         state.rolled_back += 1
         return False
     state.tool_calls += len(admitted)
+    reserve_for = two_try_reserve_usd if toolbox.rate_limited else final_reserve_usd
     paid = ZERO
     extra = 0
     runnable: list[ToolCall] = []
@@ -1306,13 +1359,15 @@ async def _research_calls(
         # quotes and the answer's 55 characters), whatever the id, as both messages hold it.
         grow = result_bound(call.id, limits) - answer_bound(call.id, KEPT_FOR_FORECAST)
         worst = toolbox.worst_case_usd(call.name)
-        if paid + worst + final_reserve_usd(floor + extra + grow, live_prompt_tokens, n_finals, limits) > room:
+        if paid + worst + reserve_for(floor + extra + grow, live_prompt_tokens, n_finals, limits) > room:
             results[call.id] = ToolResult(KEPT_FOR_FORECAST, ok=False, kind="money")
             continue
         paid += worst
         extra += grow
         runnable.append(call)
-    ran = await _run_calls(runnable, toolbox, research_deadline, clock)
+    # A retry is money the plan above does not count.
+    keep = two_try_reserve_usd(floor + extra, live_prompt_tokens, n_finals, limits)
+    ran = await _run_calls(runnable, toolbox, research_deadline, clock, keep, retry_by)
     for call_id, result in ran.items():
         results[call_id] = replace(result, text=clip_to_result_bytes(result.text, limits.result_bytes))
     for call in runnable:

@@ -42,6 +42,7 @@ import functools
 import ipaddress
 import json
 import logging
+import re
 import unittest
 from decimal import Decimal
 from pathlib import Path
@@ -238,8 +239,8 @@ class SizedPages(FakeToolBox):
         super().__init__(meter, names=("fetch_page",), prices={})
         self.size = size
 
-    async def run(self, call, *, deadline):
-        await super().run(call, deadline=deadline)
+    async def run(self, call, *, deadline, keep, retry_by):
+        await super().run(call, deadline=deadline, keep=keep, retry_by=retry_by)
         size = 9000 if "big" in call.arguments["url"] else self.size
         text = ("The SYNTHETIC ministry said wheat output rose 4.2% in the third quarter. " * 400)[:size]
         return ToolResult(text=text, ok=True, kind="fetch_page")
@@ -457,6 +458,45 @@ class RequestShape(LoopCase):
                           web_tools.SEARCH_MAX_TOKENS), (6000, 10000, 4000, 1000))
 
 
+class Replay(OfflineTestCase):
+    """L9: a reply is mended only where it holds half of a UTF-16 pair; every other goes back as it came."""
+
+    def replayed(self, **message):
+        return agent_loop.replay_message({"choices": [{"message": {"role": "assistant", **message}}]})
+
+    def test_a_reply_with_no_half_goes_back_byte_for_byte(self):
+        # The order of the keys, an escape, spaces in the JSON, and a letter in two forms (SYNTHETIC): the cached
+        # prefix and the signed reasoning hold only while not one byte of it changes.
+        arguments = ('{"query":  "caf\\u00e9 \\ud83d\\ude00 e\u0301", "b": 1, "a": 2}', "not JSON \\u00e9 {", "", '{"n": 1e400}')
+        calls = [{"type": "function", "id": f"call_{n}", "function": {"name": "search_web", "arguments": text}}
+                 for n, text in enumerate(arguments)]
+        calls.append({"id": "call_x", "function": {"name": "search_web"}})
+        blocks = [{"type": "thinking", "thinking": " e\u0301 \u00e9 ", "signature": "SYNTHETIC", "a": None}]
+        reply = self.replayed(content=" e\u0301 \u00e9 \U0001F600 ", tool_calls=calls, reasoning_details=blocks,
+                              thinking_blocks=blocks)
+        self.assertEqual(json.dumps(reply, ensure_ascii=False), json.dumps(
+            {"role": "assistant", "content": " e\u0301 \u00e9 \U0001F600 ", "tool_calls": calls, "reasoning_details": blocks,
+             "thinking_blocks": blocks}, ensure_ascii=False))
+
+    def test_a_half_is_mended_in_every_part_of_a_reply(self):
+        half, blocks = "x \ud83d", [{"type": "thinking", "thinking": "x \ud83d"}]
+        reply = self.replayed(content=half, reasoning_details=blocks, thinking_blocks=blocks, tool_calls=[
+            {"id": half, "function": {"name": half, "arguments": '{"q": "x \\ud83d", "n": 1}'}}])
+        self.assertEqual(reply["tool_calls"][0]["function"]["arguments"], '{"q": "x \ufffd", "n": 1}')
+        self.assertIsNone(re.search("[\ud800-\udfff]", json.dumps(reply, ensure_ascii=False)))
+
+    def test_arguments_nested_very_deep_go_back_as_they_came(self):
+        # Found by L9's checker: 600 lists in lists, with an escape in them, ended the question (RecursionError).
+        for depth in (100, 600, 900):
+            for escape in ("\\u00e9", "\\ud83d"):
+                with self.subTest(depth=depth, escape=escape):
+                    arguments = f'{{"query": "{escape}", "d": ' + "[" * depth + "]" * depth + "}"
+                    reply = self.replayed(content=None, tool_calls=[
+                        {"id": "call_1", "function": {"name": "search_web", "arguments": arguments}}])
+                    if depth > 100 or escape == "\\u00e9":
+                        self.assertEqual(reply["tool_calls"][0]["function"]["arguments"], arguments)
+
+
 class Limits(LoopCase):
     def test_six_calls_a_turn_and_fifty_in_all(self):
         model = ScriptedModel(then=lambda n: Reply(calls=[fetch(f"https://example.org/{n}/{i}") for i in range(7)]))
@@ -649,6 +689,91 @@ class Money(LoopCase):
         self.assertLessEqual(booked, Decimal("1.50"))
         self.assertEqual(self.spend_lines("call_refused"), [])
 
+    def test_a_tool_that_spends_all_but_what_it_must_keep_leaves_the_whole_forecast(self):
+        """
+        L8: a search that meets a 429 pays for another try only from what is above `keep`. Here one search takes
+        all of it (SYNTHETIC), beside five page reads at their longest; the final turn still goes out with its
+        full 10,000 tokens, its parse is still covered, and no result had to be rolled back to pay for it.
+        """
+        kept = []
+
+        class AllBut(FakeToolBox):
+            async def run(self, call, *, deadline, keep, retry_by):
+                if call.name != "search_web":
+                    return ToolResult(text="x" * 8998, ok=True, kind="fetch_page")
+                spare = self.meter.question_room() - keep
+                kept.append(keep)
+                self.meter.settle_fixed(self.meter.reserve_call(spare, "SYNTHETIC", "shadow_search"), spare)
+                return ToolResult(text="x" * 8998, ok=True, kind="ok")
+
+        model = ScriptedModel([Reply(calls=[search()] + [fetch(f"https://example.org/{n}") for n in range(5)])])
+        _, state, text, *_ = self.research_then_final(model, AllBut(self.meter))
+        self.assertEqual((len(kept), state.tool_calls, text), (1, 6, live_answer(LIVE_PROMPT)))
+        self.assertEqual(state.rolled_back, 0)
+        self.assertGreater(kept[0], Decimal("0.2"))
+        self.assertEqual([request["max_tokens"] for request in model.final_requests], [10_000])
+
+    def test_after_a_429_the_research_leaves_the_forecast_a_second_try(self):
+        """
+        L8, found by its checker: from the turn after a question's first 429 every turn and every tool leaves the
+        money of a second try of the forecast, whole and with its parse, and not only a search's own retry.
+        """
+        rooms = {}
+        for limited in (False, True):
+            for finals in (1, 4):
+                with self.subTest(limited=limited, finals=finals):
+                    self.meter = shadow_meter()
+                    box = FakeToolBox(self.meter, prices={"search_web": Decimal("0.001")},
+                                      spend={"search_web": Decimal("0")})
+                    box.rate_limited = limited
+                    model = ScriptedModel(then=lambda n: Reply(calls=[search()], cost="0.03"))
+                    _, state, _, room, bound, _ = self.research_then_final(
+                        model, box, limits=LoopLimits(tool_calls=500, wall_s=9000.0), finals=finals, final=False)
+                    self.assertEqual(state.stop_reason, "money")
+                    rooms[limited, finals] = room
+                    live = live_prompt_bound_for(binary_question(), build_brief(binary_question(), now=NOW))
+                    one = worst_case_cached_call_cost(LOOP_MODEL, bound + live, 10_000) + Decimal("0.02")
+                    rest = (finals - 1) * Decimal("0.17")
+                    self.assertGreaterEqual(room, one * (2 if limited else 1) + rest)
+        for finals in (1, 4):
+            self.assertGreater(rooms[True, finals], rooms[False, finals] + Decimal("0.1"))
+
+    def test_a_retry_s_money_and_time(self):
+        """
+        What a search may pay a retry from, and until when: both tries of the first final, the further finals of a
+        conditional, and their time. A conditional's four windows hold the second try's too.
+        """
+        for finals, windows in ((1, 2), (2, 2), (4, 4)):
+            with self.subTest(finals=finals):
+                seen = []
+
+                class Box(FakeToolBox):
+                    async def run(self, call, *, deadline, keep, retry_by):
+                        seen.append((keep, deadline - retry_by, retry_by - START))
+                        return ToolResult(text="x" * 8998, ok=True, kind="ok")
+
+                self.meter = shadow_meter()
+                model = ScriptedModel([Reply(calls=[search()])])
+                _, _, _, _, bound, _ = self.research_then_final(model, Box(self.meter), finals=finals, final=False)
+                [(keep, apart, by)] = seen
+                live = live_prompt_bound_for(binary_question(), build_brief(binary_question(), now=NOW))
+                # The bound the plan used holds this turn's result at its most, and not the reply after it.
+                low = worst_case_cached_call_cost(LOOP_MODEL, live + 10_000, 10_000)
+                self.assertGreater(keep, 2 * (low + Decimal("0.02")) + (finals - 1) * Decimal("0.17"))
+                self.assertLess(keep, 2 * (worst_case_cached_call_cost(LOOP_MODEL, bound + live, 10_000)
+                                           + Decimal("0.02")) + (finals - 1) * Decimal("0.17"))
+                self.assertEqual((apart, by), ((windows - finals) * 240.0, 1200.0 - windows * 240.0))
+
+    def test_after_a_429_the_research_leaves_the_time_of_a_second_try(self):
+        for limited, ends in ((False, 960.0), (True, 720.0)):
+            with self.subTest(limited=limited):
+                self.meter = shadow_meter()
+                box = FakeToolBox(self.meter, prices={}, spend={}, seconds={"search_web": 110.0})
+                box.rate_limited = limited
+                model = ScriptedModel(then=lambda n: Reply(calls=[search()], cost="0.0001", seconds=10))
+                _, state, _, _, _, seconds = self.research_then_final(model, box, final=False)
+                self.assertEqual((state.stop_reason, seconds), ("time", ends))
+
     def test_page_results_run_only_while_the_forecast_fits(self):
         """
         Six real page fetches in one turn, with the question cap set just over what the first turn needs: the
@@ -663,9 +788,12 @@ class Money(LoopCase):
         # Each page is 8,400 characters of full-width "user:" lines, which as_data marks line by line.
         body = (chr(0xFF55) + chr(0xFF53) + chr(0xFF45) + chr(0xFF52) + ":\n") * 1400
 
+        async def arriving():
+            # As from a socket: a body given whole is already read, and the fetcher reads it as it arrives.
+            yield body.encode("utf-8")
+
         def web(request):
-            return httpx.Response(200, headers={"content-type": "text/plain; charset=utf-8"},
-                                  content=body.encode("utf-8"))
+            return httpx.Response(200, headers={"content-type": "text/plain; charset=utf-8"}, content=arriving())
 
         async def resolve(host):
             return [ipaddress.ip_address("93.184.216.34")]
@@ -983,8 +1111,8 @@ class Money(LoopCase):
         class PageBox(FakeToolBox):
             """FakeToolBox whose fetch_page returns a long Chinese page, as no WebToolBox would (it cuts its own)."""
 
-            async def run(self, call, *, deadline):
-                result = await super().run(call, deadline=deadline)
+            async def run(self, call, *, deadline, keep, retry_by):
+                result = await super().run(call, deadline=deadline, keep=keep, retry_by=retry_by)
                 if call.name == "fetch_page":
                     result = ToolResult(text=chinese, ok=True, kind="fetch_page")
                 return result
@@ -1901,8 +2029,8 @@ class Bounds(LoopCase):
                 return super().response(reply, kwargs)
 
         class PageBox(FakeToolBox):
-            async def run(self, call, *, deadline):
-                await super().run(call, deadline=deadline)
+            async def run(self, call, *, deadline, keep, retry_by):
+                await super().run(call, deadline=deadline, keep=keep, retry_by=retry_by)
                 if call.name == "run_python":
                     return ToolResult(text="SYNTHETIC: 42 rows.", ok=True, kind="run_python")
                 return ToolResult(text=pages[call.arguments["url"]], ok=True, kind="fetch_page")

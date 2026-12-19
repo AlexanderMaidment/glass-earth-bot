@@ -51,6 +51,7 @@ from decimal import Decimal
 from pathlib import Path
 from unittest import mock
 
+import forecasting_tools.ai_models.general_llm as general_llm
 import requests
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from forecasting_tools import (
@@ -76,6 +77,7 @@ import sealed_ledger
 import shadow
 import shadow_seal
 import spend
+import web_tools
 from agent_loop import LoopLimits, NoPostClient, ShadowForecaster, ShadowMustNotPost, metered_completion
 from python_tool import SandboxStatus
 from season import season_from_env
@@ -221,6 +223,46 @@ class ResearchingModel(ScriptedModel):
         if any(message.get("role") == "tool" for message in self.requests[-1]["messages"]):
             return Reply(text="SYNTHETIC notes on what the pages said.", seconds=self.seconds)
         return Reply(calls=[search(), fetch()], seconds=self.seconds)
+
+
+class StrictModel(ScriptedModel):
+    """Answers 400, as a provider may, to a request with half of a UTF-16 pair in it, or in a tool call's arguments."""
+
+    async def __call__(self, **kwargs):
+        refuse_halves(kwargs)
+        return await super().__call__(**kwargs)
+
+
+def refuse_halves(request):
+    arguments = [call["function"]["arguments"] for message in request["messages"]
+                 for call in message.get("tool_calls") or []]
+    texts = [json.dumps(request, ensure_ascii=False, default=str), *arguments]
+    for text in arguments:
+        try:
+            texts.append(json.dumps(json.loads(text), ensure_ascii=False))
+        except json.JSONDecodeError:
+            pass
+    if any(re.search("[\ud800-\udfff]", text) for text in texts):
+        raise StatusError(400)
+
+
+class RealSearchBox(FakeToolBox):
+    """FakeToolBox whose search_web and fetch_page go through the real tools first, on fakes of their own."""
+
+    async def run(self, call, *, deadline, keep, retry_by):
+        async def no_search(model, prompt, *, route, meter, purpose, max_tokens):
+            return web_tools.SearchAnswer(text=f"SYNTHETIC answer \ud83d to {prompt[-80:]}", hits=[], cost_usd=Decimal("0"))
+
+        async def no_host(host):
+            raise OSError("SYNTHETIC: no host is looked up")
+
+        box = web_tools.WebToolBox(
+            search=web_tools.WebSearch(meter=self.meter, call=no_search), news=None,
+            fetcher=web_tools.Fetcher(resolve=no_host, client=None, clock=asyncio.get_running_loop().time),
+            python_status=SandboxStatus(on=False, why="SYNTHETIC off"), python_gate=asyncio.Semaphore(1), secrets=(),
+            boundary="0123456789ab",
+        )
+        return await box.run(call, deadline=deadline, keep=keep, retry_by=retry_by)
 
 
 class PromptCatcher(ShadowForecaster):
@@ -380,7 +422,8 @@ class ShadowCase(OfflineTestCase):
             out_dir=self.out,
             now_utc=now_utc,
             complete=functools.partial(metered_completion, acompletion=model),
-            toolbox_factory=factory,
+            # False: the toolbox the loop job makes itself.
+            toolbox_factory=None if toolbox is False else factory,
             credit_fetch=credit_fetch,
             python_status=SandboxStatus(on=False, why="SYNTHETIC: off in the tests"),
             runner_loop=lambda coroutine: run_virtual(coroutine, VirtualTimeLoop(start=START)),
@@ -1346,6 +1389,156 @@ class Money(ShadowCase):
         # (c) 12.99 - 1.50 (7042 may still bill all of its cap) - 1.50 (7043) = 9.99 < 10.00.
         self.assertEqual(by_id[7043], ("not_started", "credit_floor"))
 
+    def searching_run(self, *statuses, names=("binary", "numeric"), turns=2, at_once=1, final=None, cost="0.010"):
+        """
+        The loop job with the toolbox it makes itself, one question at a time. Each question asks for
+        `at_once` searches in each of `turns` turns; the search requests get `statuses` in turn, then answers
+        (SYNTHETIC). Returns the status lines and each question's search outcomes, both public.
+        """
+        left = list(statuses)
+        others = self.models.acompletion
+
+        async def acompletion(messages, **kwargs):
+            if kwargs["model"] != web_tools.SEARCH_MODEL_ONLINE:
+                return await others(messages, **kwargs)
+            await asyncio.sleep(1)
+            if left:
+                status = left.pop(0)
+                if isinstance(status, tuple):
+                    # (the seconds it takes, the status)
+                    await asyncio.sleep(status[0])
+                    status = status[1]
+                if isinstance(status, BaseException):
+                    raise status
+                if status != 200:
+                    raise StatusError(status)
+            text = "Title: SYNTHETIC news\nAddress: https://www.example.org/a\nDate: unknown\nSummary: SYNTHETIC."
+            return ScriptedModel().response(Reply(text=text, cost="0.0123"), {"model": kwargs["model"],
+                                                                              "messages": messages})
+
+        def research(n):
+            done = sum(1 for message in model.requests[-1]["messages"] if message.get("role") == "tool")
+            if done >= turns * at_once:
+                return Reply(text="SYNTHETIC notes.")
+            return Reply(calls=[search(f"SYNTHETIC query {done + i}") for i in range(at_once)], cost=cost)
+
+        model = ScriptedModel(then=research, final=final)
+        with mock.patch.object(general_llm, "acompletion", acompletion):
+            self.post(*lines_for(*names))
+            self.assertEqual(self.cards([load_post(name) for name in names])[0], 0)
+            self.assertEqual(self.loop(model, env=self.env(**{shadow.PARALLEL_ENV: "1"}), toolbox=False), 0)
+        lines = self.out_lines(shadow.STATUS_FILE)
+        outcomes = {line["question_id"]: [] for line in lines}
+        for line in self.out_lines(shadow.SPEND_FILE):
+            if line.get("purpose") == web_tools.SEARCH_PURPOSE:
+                outcomes.setdefault(line["question_id"], []).append(line["outcome"])
+        return lines, outcomes
+
+    def test_a_refused_search_leaves_the_other_questions_their_search(self):
+        """L8: the first question's search meets 401, 402, 403 or 429; the second question's search still works."""
+        failed = "failed (StatusError)"
+        for status, first, off in ((401, [failed], 401), (402, [failed], 402), (403, [failed, "ok"], None),
+                                   (429, [failed, "ok", "ok"], None)):
+            with self.subTest(status):
+                self.fresh()
+                lines, outcomes = self.searching_run(status)
+                self.assertEqual([line["status"] for line in lines], ["completed", "completed"])
+                self.assertEqual(outcomes, {6001: first, 6003: ["ok", "ok"]})
+                # The public line says whose search went off, and by which status.
+                self.assertEqual([line["search_off"] for line in lines], [off, None])
+                self.assertEqual(self.record(), 0)
+                self.assertEqual([(line["question_id"], line["search_off"]) for line in self.log(shadow.STATUS_FILE)],
+                                 [(6001, off), (6003, None)])
+
+    def test_searches_that_only_meet_429_leave_the_forecast_its_money(self):
+        """L8: every search of every turn is rate limited; the retries never take what the forecast needs."""
+        for name, ids in (("binary", 1), ("conditional", 4)):
+            with self.subTest(name):
+                self.fresh()
+                lines, outcomes = self.searching_run(*[429] * 100, names=(name,), turns=8, at_once=6)
+                self.assertEqual([line["status"] for line in lines], ["completed"] * ids)
+                self.assertEqual([line["search_off"] for line in lines], [429] * ids)
+                # A conditional's spend lines carry its own id, not a part's.
+                self.assertGreater(len(outcomes[6010 if ids == 4 else 6001]), 2)
+                self.assertLessEqual(Decimal(lines[0]["cost_usd"]), Decimal("1.50"))
+
+    def test_retries_leave_a_failed_forecast_its_second_try(self):
+        """
+        L8, found by its checker: the live code asks again when a final turn fails. With every search rate
+        limited and the first final turn answered 500, the second must still have its money, however many
+        turns of research follow the retries.
+        """
+        for turns, at_once, cost in ((2, 2, "0.010"), (3, 3, "0.010"), (2, 6, "0.010"), (5, 1, "0.010"),
+                                     (3, 1, "0.05"), (8, 1, "0.05"), (5, 2, "0.10")):
+            with self.subTest(turns=turns, at_once=at_once, cost=cost):
+                self.fresh()
+                lines, _ = self.searching_run(
+                    *[429] * 100, names=("binary",), turns=turns, at_once=at_once, cost=cost,
+                    final=lambda prompt, n: Reply(error=StatusError(500)) if n == 1 else Reply(text=live_answer(prompt)))
+                self.assertEqual([(line["status"], line["search_off"]) for line in lines], [("completed", 429)])
+
+    def test_retries_leave_a_slow_forecast_the_time_of_its_second_try(self):
+        """L8: refusals that take 59 s each and ask for 100 s more, then finals of 150 s (a 500) and 200 s."""
+        def slow():
+            error = StatusError(429)
+            error.litellm_response_headers = {"retry-after": "100"}
+            return 59, error
+
+        for turns, at_once in ((1, 1), (2, 1), (3, 3)):
+            with self.subTest(turns=turns, at_once=at_once):
+                self.fresh()
+                lines, _ = self.searching_run(
+                    *[slow() for _ in range(40)], names=("binary",), turns=turns, at_once=at_once,
+                    final=lambda prompt, n: (Reply(error=StatusError(500), seconds=150) if n == 1
+                                             else Reply(text=live_answer(prompt), seconds=200)))
+                self.assertEqual([line["status"] for line in lines], ["completed"])
+
+    def test_a_search_lost_to_429_shows_on_every_public_line(self):
+        """
+        L8, found by its checker: after one 429 told to wait too long, a conditional's other searches may have no
+        money left beside its forecasts. Nothing turned its search off, and the public line must say so anyway.
+        """
+        error = StatusError(429)
+        error.litellm_response_headers = {"retry-after": "121"}
+        lines, _ = self.searching_run(error, names=("conditional",), turns=8, cost="0.05")
+        self.assertEqual([(line["status"], line["search_off"]) for line in lines], [("completed", 429)] * 4)
+
+    def test_a_long_retry_after_does_not_hold_the_question(self):
+        """L8: a wait of 850 s would leave a slow forecast no time for its second try; the search fails at once."""
+        error = StatusError(429)
+        error.litellm_response_headers = {"retry-after": "850"}
+        lines, outcomes = self.searching_run(
+            error, names=("binary",),
+            final=lambda prompt, n: (Reply(error=StatusError(500), seconds=150) if n == 1
+                                     else Reply(text=live_answer(prompt), seconds=200)))
+        self.assertEqual([line["status"] for line in lines], ["completed"])
+        self.assertEqual(outcomes, {6001: ["failed (StatusError)", "ok"]})
+        self.assertLess(lines[0]["seconds"], 400)
+
+    def test_a_search_that_went_off_shows_however_the_question_ended(self):
+        """L8: on every id of a conditional, and on a question that ran out of time or could not be sealed."""
+        lines, _ = self.searching_run(401, names=("conditional",))
+        self.assertEqual([line["search_off"] for line in lines], [401] * 4)
+        self.fresh()
+        lines, _ = self.searching_run(402, names=("binary",), final=lambda prompt, n: Reply(text="", seconds=5000))
+        self.assertEqual([(line["status"], line["search_off"]) for line in lines], [("overrun", 402)])
+        self.fresh()
+        with mock.patch.object(shadow_seal, "seal_shadow_record", side_effect=ValueError("SYNTHETIC")):
+            lines, _ = self.searching_run(403, 403, 403, names=("binary",), turns=3)
+        self.assertEqual([(line["status"], line["stop_reason"], line["search_off"]) for line in lines],
+                         [("failed", "not_sealed", 403)])
+
+    def test_a_question_that_fails_still_says_its_search_went_off(self):
+        class Refused(FakeToolBox):
+            search_off = 402
+
+        model = ResearchingModel(final=lambda prompt, n: Reply(error=StatusError(500)))
+        _, [outcome], _ = self.run_cards([binary_card(1, NOW + timedelta(hours=3))], model,
+                                         factory=lambda meter: lambda: Refused(meter))
+        self.assertEqual(outcome.status, "failed")
+        for status_line in shadow.status_lines(outcome, run_id=RUN_ID, seals={}, recorded_at="2026-12-14T09:00:00Z"):
+            self.assertEqual(status_line["search_off"], 402)
+
     def test_402_stops_for_the_day_and_429_pauses_ten_minutes(self):
         # 429: the question fails, and no question starts for 10 minutes (e).
         cards = [binary_card(40 + n, NOW + timedelta(hours=3, minutes=n)) for n in range(3)]
@@ -1971,6 +2164,134 @@ class Records(ShadowCase):
         [line] = shadow.status_lines(outcome, run_id=RUN_ID, seals={}, recorded_at="2026-12-14T09:00:00Z")
         self.assertEqual((line["status"], line["stop_reason"], line["seal_sha256"], line["cost_usd"]),
                          ("not_started", "credit_floor", None, "0"))
+
+    def opened_records(self):
+        boxes = {line["seal_sha256"]: line["box"] for line in self.out_lines(shadow.BOXES_FILE)}
+        return {line["question_id"]: shadow_seal.open_shadow_box(line["seal_sha256"], boxes[line["seal_sha256"]],
+                                                                 SEAL_KEY)
+                for line in self.out_lines(shadow.SEALED_FILE)}
+
+    def test_a_lone_surrogate_never_stops_a_record_being_sealed(self):
+        """
+        L9: half of a UTF-16 pair has no UTF-8 form, and JSON may carry one as an escape. With one in each place
+        the model's words reach a record from (SYNTHETIC), the question still ends completed, with a seal for
+        every id, and the box opens: the half is U+FFFD there, and two halves that are a pair are the character.
+        Every model here, the parser too, refuses a request that holds half of a pair.
+        """
+        others = self.models.acompletion
+
+        async def strict(messages, **kwargs):
+            refuse_halves({"messages": messages})
+            return await others(messages, **kwargs)
+
+        patcher = mock.patch.object(general_llm, "acompletion", strict)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        half = "cut \ud83d here, \udc00 there, a pair \ud83d\ude00."
+        mended = "cut \ufffd here, \ufffd there, a pair \U0001F600."
+        thinking = [{"type": "reasoning.text", "text": half, "signature": half, "format": "anthropic-claude-v1",
+                     "index": 0}]
+        places = {
+            "notes": ([Reply(text=half)], None, ("research_notes",)),
+            "notes beside a call": ([Reply(text=half, calls=[search()]), Reply(text="SYNTHETIC.")], None,
+                                    ("research_notes",)),
+            "arguments as JSON escapes": ([Reply(calls=[search(half)]), Reply(text="SYNTHETIC.")], None, ("tool_log",)),
+            "arguments as they are": ([Reply(calls=[("search_web", json.dumps({"query": half}, ensure_ascii=False))]),
+                                       Reply(text="SYNTHETIC.")], None, ("tool_log",)),
+            "arguments that are not JSON": ([Reply(calls=[("search_web", half)]), Reply(text="SYNTHETIC.")], None,
+                                            ("tool_log",)),
+            "an address": ([Reply(calls=[fetch(f"https://www.example.org/{half}")]), Reply(text="SYNTHETIC.")], None,
+                           ()),
+            "a tool's name": ([Reply(calls=[(half, {"query": "x"})]), Reply(text="SYNTHETIC.")], None, ()),
+            "reasoning": ([Reply(calls=[search()], reasoning_details=thinking), Reply(text="SYNTHETIC.")], None, ()),
+            "the final answer": ([Reply(text="SYNTHETIC.")],
+                                 lambda prompt, n: Reply(text=f"{half}\n{live_answer(prompt)}"), ("reasoning",)),
+        }
+        for name in ("binary", "multiple_choice", "numeric", "conditional"):
+            for place, (research, final, fields) in places.items():
+                with self.subTest(question=name, place=place):
+                    self.fresh()
+                    self.full_run((name,), StrictModel(list(research), final=final), toolbox=RealSearchBox)
+                    lines = self.out_lines(shadow.STATUS_FILE)
+                    self.assertEqual([line["status"] for line in lines], ["completed"] * len(IDS[name]))
+                    records = self.opened_records()
+                    self.assertEqual(sorted(records), sorted(IDS[name]))
+                    first = records[lines[0]["question_id"]]
+                    for field in fields:
+                        text = json.dumps(first[field], ensure_ascii=False)
+                        self.assertIn(mended, text)
+                    self.assertEqual(shadow.record_gate(self.out, self.plan()), [])
+
+    def test_a_lone_surrogate_in_the_question_s_own_text(self):
+        """L9: the same in a post's title, text and options: every model request is clean, and the question ends sealed."""
+        others = self.models.acompletion
+
+        async def strict(messages, **kwargs):
+            refuse_halves({"messages": messages})
+            return await others(messages, **kwargs)
+
+        def halved(value, key=None):
+            if isinstance(value, dict):
+                return {name: halved(item, name) for name, item in value.items()}
+            if isinstance(value, list):
+                return [halved(item, key) for item in value]
+            if key in ("title", "description", "resolution_criteria", "fine_print", "options") and value:
+                return value + " \ud83d"
+            return value
+
+        for name in ("binary", "multiple_choice", "numeric", "conditional"):
+            with self.subTest(name), mock.patch.object(general_llm, "acompletion", strict):
+                self.fresh()
+                self.post(*lines_for(name))
+                self.assertEqual(self.cards([halved(load_post(name))])[0], 0)
+                model = StrictModel([Reply(text="SYNTHETIC notes.")])
+                self.assertEqual(self.loop(model), 0)
+                self.assertIn("\ufffd", json.dumps(model.requests[0]["messages"], ensure_ascii=False))
+                self.assertEqual({line["status"] for line in self.out_lines(shadow.STATUS_FILE)}, {"completed"})
+                self.assertEqual(sorted(self.opened_records()), sorted(IDS[name]))
+
+    def test_the_scrub_reads_the_mended_text(self):
+        """An option's label written as two halves of a pair is the label, so the record holds its index instead."""
+        card = card_of("multiple_choice")
+        card["options"] = ["\U0001F642 Yes", "No way", "Other"]
+        run = self.forecast(shadow.question_from_card(card), ResearchingModel())
+        split = "I pick \ud83d\ude42 Yes."
+        run.state.notes, run.answer.reasoning = [split], split
+        run.state.tool_log = [{"name": "search_web", "arguments": split}]
+        outcome = shadow.Outcome(card=card, question_ids=[6002], status="completed", run=run)
+        [record] = shadow.build_records(outcome, card, run_url="SYNTHETIC \ud83d", code_commit="SYNTHETIC \ud83d")
+        for text in (record["research_notes"], record["reasoning"], record["tool_log"][0]["arguments"]):
+            self.assertEqual(text, "I pick [option 0].")
+        self.assertEqual((record["run_url"], record["code_commit"]), ("SYNTHETIC \ufffd",) * 2)
+
+    def test_only_a_lone_surrogate_changes_a_sealed_record(self):
+        """Every other record seals to the bytes it did before: the hash of what was given, and its own salt."""
+        plain = {"question_id": 6001, "reasoning": " SYNTHETIC \u00e9 e\u0301 \U0001F600 \ufffd \x00 \ufeff ",
+                 "seconds": 1.23456789012,
+                 "tool_log": [{"name": "search_web", "ok": True}], "final_forecast": None, "n": [1, None, False]}
+        sealed = shadow_seal.seal_shadow_record(plain, SEAL_KEY.public_key(), now=NOW)
+        self.assertEqual((len(plain), "salt" in plain), (6, False))
+        given = {**plain, "ledger_version": "shadow-1", "recorded_at_utc": sealed.record["recorded_at_utc"],
+                 "salt": sealed.record["salt"]}
+        self.assertEqual(sealed.line["seal_sha256"], sealed_ledger.sha256_hex(sealed_ledger.canonical_json(given)))
+        # In a key, in a list in a list, and alone: wherever it is, the record still seals and opens.
+        broken = {"question_id": 6001, "a\ud800": {"b": [["\udfff"], ("\ud800", 1)]}, "c": "\ude00\ud83d",
+                  "\ud83d\ude00": " \ud800 "}
+        sealed = shadow_seal.seal_shadow_record(broken, SEAL_KEY.public_key(), now=NOW)
+        record = shadow_seal.open_shadow_box(sealed.line["seal_sha256"], sealed.box_line["box"], SEAL_KEY)
+        self.assertEqual((record["a\ufffd"], record["c"]), ({"b": [["\ufffd"], ["\ufffd", 1]]}, "\ufffd\ufffd"))
+        self.assertEqual(record["\U0001F600"], " \ufffd ")
+        self.assertEqual(broken["c"], "\ude00\ud83d")
+
+    def test_a_long_record_full_of_surrogates_is_cut_to_size(self):
+        run = self.forecast(shadow.question_from_card(card_of("binary")), ResearchingModel())
+        run.state.notes = ["\ud800" * 200_000]
+        run.answer.reasoning = "\U0001F600\ud83d" * 100_000
+        outcome = shadow.Outcome(card=card_of("binary"), question_ids=[6001], status="completed", run=run,
+                                 started_at_utc="2026-12-14T09:00:00Z", finished_at_utc="2026-12-14T09:05:00Z")
+        [record] = shadow.build_records(outcome, outcome.card, run_url=None, code_commit=None)
+        self.assertLessEqual(len(sealed_ledger.canonical_json(record)), shadow.RECORD_BYTES)
+        self.assertEqual(set(record["research_notes"]), {"\ufffd"})
 
     def test_a_forecast_that_is_not_sealed_is_not_a_completed_question(self):
         """
