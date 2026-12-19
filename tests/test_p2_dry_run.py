@@ -40,7 +40,7 @@ from p2_mix import (
 
 # SHA-256 of golden_off.json with LF line endings, as tests/record_p2_golden.py
 # printed it. A new recording must change this line, so it shows in review.
-GOLDEN_SHA256 = "08a844c089d1cbfe11e4cc77eff2c91ad3de6bead965a4213ad90b84505b8ccc"
+GOLDEN_SHA256 = "639a5d135c8840672ef87397bad9d84f73a5faa91d052cc8b4b8cec87a3891d0"
 QUESTIONS = 60
 # A hard limit on each test, in real seconds: a hang ends the run with a traceback.
 HARD_LIMIT_SECONDS = 600

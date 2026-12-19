@@ -1,6 +1,6 @@
 {
  "about": "The P2 dry run's switch-off golden: what today's path posted for the 60 SYNTHETIC questions of tests/fixtures/p2_mix/questions.json, answered from answers.json by the fake models. Recorded by tests/record_p2_golden.py, compared by tests/test_p2_dry_run.py.",
- "recorded_at_commit": "144b7c11cb1c79993b495b2e891ec1945c91143f",
+ "recorded_at_commit": "78e26fe2416d2ebee1902c8e2c099ae4ac048243",
  "recorded_with": "python tests/record_p2_golden.py",
  "run": {"GLASS_EARTH_P2_EVEN_FLOOR":"unset","GLASS_EARTH_P2_NUMERIC":"unset","cap_usd":"19.40","launch_utc":"2026-12-28T09:00:00Z","questions_at_once":1,"reserve_usd":"1.00","side_allowance_usd":"0.30"},
  "masked": ["record.recorded_at_utc","record.salt"],
