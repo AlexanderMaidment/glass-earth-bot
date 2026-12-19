@@ -2408,6 +2408,92 @@ class Records(ShadowCase):
 
 # ==================================================================== kept apart from the live path
 
+# P2 has a shadow of its own (GLASS_EARTH_P2_NUMERIC=shadow, in main.py and the
+# tournament workflow): the same word for another thing. So the check that live
+# code holds no hook to this shadow reads for this shadow's own names, not for
+# the word: its modules, its settings, its files, its log branch and its part
+# of spend.py.
+SHADOW_MODULES = ("shadow", "shadow_seal", "agent_loop", "web_tools", "python_tool", "pta_readout")
+# The first line of this shadow's part of spend.py, which runs to the end of the file.
+SPEND_SECTION = "# ---------------------------------------------------------------- the shadow (A1)"
+# A name stands alone: no letter, digit or underscore on either side.
+_NO_NAME_BEFORE, _NO_NAME_AFTER = r"(?<![A-Za-z0-9_])", r"(?![A-Za-z0-9_])"
+
+
+def imported_names(source: str) -> set[str]:
+    """
+    The modules a source imports, by their first name: import x, from x import
+    y, and a module asked for by its name as text, import_module("x") or
+    __import__("x").
+    """
+    found = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            found |= {alias.name.split(".")[0] for alias in node.names}
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            found.add(node.module.split(".")[0])
+        elif isinstance(node, ast.Call) and node.args:
+            called = getattr(node.func, "attr", None) or getattr(node.func, "id", None)
+            asked = node.args[0]
+            if called in ("import_module", "__import__") and isinstance(asked, ast.Constant):
+                if isinstance(asked.value, str):
+                    found.add(asked.value.split(".")[0])
+    return found
+
+
+def _top_level_names(tree: ast.Module, first_line: int = 1) -> dict[str, ast.AST]:
+    """Each name a module assigns or defines at its top level from first_line on, with what it is given."""
+    found: dict[str, ast.AST] = {}
+    for node in tree.body:
+        if node.lineno < first_line:
+            continue
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            found[node.name] = node
+        elif isinstance(node, ast.Assign):
+            found.update({target.id: node.value for target in node.targets if isinstance(target, ast.Name)})
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+            found[node.target.id] = node.value
+    return found
+
+
+def spend_section_names() -> dict[str, ast.AST]:
+    """What this shadow's part of spend.py defines: every top-level name from SPEND_SECTION's line on."""
+    source = (REPO / "spend.py").read_text(encoding="utf-8")
+    starts = [number for number, line in enumerate(source.splitlines(), start=1) if line.rstrip() == SPEND_SECTION]
+    if len(starts) != 1:
+        raise AssertionError(f"spend.py must hold the line {SPEND_SECTION!r} once, but holds it {len(starts)} times")
+    return _top_level_names(ast.parse(source), starts[0])
+
+
+def shadow_settings() -> set[str]:
+    """This shadow's settings: the text of each *_ENV name that its modules and its part of spend.py define."""
+    # Two modules may use one name (each has a SWITCH_ENV), so the pairs are kept, not a dict.
+    given = list(spend_section_names().items())
+    for module in SHADOW_MODULES:
+        given += _top_level_names(ast.parse((REPO / f"{module}.py").read_text(encoding="utf-8"))).items()
+    return {
+        value.value
+        for name, value in given
+        if name.endswith("_ENV") and isinstance(value, ast.Constant) and isinstance(value.value, str)
+    }
+
+
+def names_of_this_shadow(text: str) -> list[str]:
+    """
+    Each of this shadow's own names a text holds, sorted: a setting (or a longer
+    name that starts with one), one of its files, its log branch, one of its
+    modules, or a name its part of spend.py defines. An empty list: the text
+    names none. The module shadow is left to imported_names: its bare name is
+    the word P2 uses too.
+    """
+    files = {f"{name}.py" for name in SHADOW_MODULES} | {shadow.SHADOW_WORKFLOW}
+    files |= {path.name for path in (REPO / "scripts").glob("shadow*")}
+    whole = set(spend_section_names()) | (set(SHADOW_MODULES) - {"shadow"})
+    found = {name for name in shadow_settings() if re.search(_NO_NAME_BEFORE + re.escape(name), text)}
+    found |= {name for name in files | {shadow.LOG_BRANCH} if re.search(_NO_NAME_BEFORE + re.escape(name), text)}
+    found |= {name for name in whole if re.search(_NO_NAME_BEFORE + re.escape(name) + _NO_NAME_AFTER, text)}
+    return sorted(found)
+
 
 class Isolation(ShadowCase):
     def test_settings_default_off_and_bad_values_stop(self):
@@ -2490,16 +2576,10 @@ class Isolation(ShadowCase):
         self.assertTrue(self.shown[2].startswith("Shadow record: run 777 recorded; 12 due id(s), 0 skipped"), self.shown)
 
     def test_live_code_does_not_import_the_shadow(self):
-        shadow_modules = {"shadow", "shadow_seal", "agent_loop", "web_tools", "python_tool", "pta_readout"}
+        shadow_modules = set(SHADOW_MODULES)
 
         def imports_of(path):
-            found = set()
-            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-                if isinstance(node, ast.Import):
-                    found |= {alias.name.split(".")[0] for alias in node.names}
-                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                    found.add(node.module.split(".")[0])
-            return found
+            return imported_names(path.read_text(encoding="utf-8"))
 
         local = {path.stem for path in REPO.glob("*.py")}
         self.assertLessEqual(shadow_modules, local)
@@ -2519,15 +2599,66 @@ class Isolation(ShadowCase):
         reached = {path.stem for path in seen}
         self.assertIn("spend", reached)
         self.assertEqual(reached & shadow_modules, set())
-        # Nothing in main.py or the live workflows names the shadow: no hook to switch off.
-        self.assertNotIn("shadow", (REPO / "main.py").read_text(encoding="utf-8").lower())
+        # Nothing in main.py or the live workflows names this shadow: no hook to switch off. P2's own
+        # shadow is named there (the same word, another thing), so the check is names_of_this_shadow.
+        self.assertEqual(names_of_this_shadow((REPO / "main.py").read_text(encoding="utf-8")), [])
         workflows = REPO / ".github" / "workflows"
         for path in sorted(workflows.glob("*.yaml")):
             if path.name != shadow.SHADOW_WORKFLOW:
                 with self.subTest(workflow=path.name):
-                    self.assertNotIn("shadow", path.read_text(encoding="utf-8").lower())
+                    body = path.read_text(encoding="utf-8")
+                    self.assertEqual(names_of_this_shadow(body), [])
+                    # And in a live workflow a line says shadow only of P2's.
+                    stray = [n for n, line in enumerate(body.splitlines(), start=1)
+                             if "shadow" in line.lower() and "p2" not in line.lower()]
+                    self.assertEqual(stray, [], "lines that say shadow and not P2")
         # The shadow workflow is the only one that runs shadow.py.
         self.assertIn("shadow.py", (workflows / shadow.SHADOW_WORKFLOW).read_text(encoding="utf-8"))
+
+    def test_the_names_check_finds_this_shadow_and_not_p2s(self):
+        # Every setting of this shadow starts with its switch's name, but for pta_readout's gate.
+        gate = "GLASS_EARTH_PTA_GATE"
+        settings = shadow_settings()
+        self.assertLessEqual({shadow.SWITCH_ENV, shadow.PARALLEL_ENV, spend.SHADOW_DAILY_CAP_ENV}, settings)
+        self.assertEqual({name for name in settings if not name.startswith(shadow.SWITCH_ENV)}, {gate})
+        # The walk over the imports also follows a module asked for by its name as text.
+        self.assertEqual(imported_names('import importlib\nimportlib.import_module("shadow")'), {"importlib", "shadow"})
+        self.assertEqual(imported_names('keys = __import__("shadow_seal.keys")'), {"shadow_seal"})
+        self.assertEqual(imported_names('mode = "shadow"\nfrom spend import ShadowAllowance'), {"spend"})
+        # Its part of spend.py holds its meter and its caps, and nothing of P2's.
+        section = set(spend_section_names())
+        self.assertLessEqual({"ShadowSpendMeter", "ShadowCaps", "shadow_caps_from_env", "SHADOW_RUN_MODE"}, section)
+        self.assertEqual({name for name in section if not hasattr(spend, name)}, set())
+        # P2's shadow, as main.py and the tournament workflow name it: none of this shadow's names.
+        p2s = (
+            'if self.p2_numeric == "shadow":',
+            "from spend import SHADOW_ALLOWANCE_ENV, SHADOW_CALL_EVENT, ShadowAllowance, shadow_day_text",
+            "GLASS_EARTH_P2_SHADOW_ALLOWANCE_USD: ${{ vars.GLASS_EARTH_P2_SHADOW_ALLOWANCE_USD }}",
+            "forecasts/p2_shadow.jsonl forecasts/p2_shadow_boxes.jsonl",
+            "P2 shadow: no pass in this run",
+        )
+        for text in p2s:
+            with self.subTest(p2=text):
+                self.assertEqual(names_of_this_shadow(text), [])
+        p2_names = {"SHADOW_ALLOWANCE_ENV", "SHADOW_CALL_EVENT", "ShadowAllowance", "shadow_day_text"}
+        self.assertEqual(section & p2_names, set())
+        # A hook to this shadow, each way one could be written: found, by the name it uses.
+        parallel = f"{shadow.PARALLEL_ENV}: ${{{{ vars.{shadow.PARALLEL_ENV} }}}}"
+        hooks = {
+            f'os.getenv("{shadow.SWITCH_ENV}")': [shadow.SWITCH_ENV],
+            parallel: [shadow.PARALLEL_ENV, shadow.SWITCH_ENV],
+            f"if os.getenv('{gate}'):": [gate],
+            "run: python shadow.py cards": ["shadow.py"],
+            "run: bash scripts/shadow_log.sh": ["shadow_log.sh"],
+            "uses: ./.github/workflows/shadow_loop.yaml": [shadow.SHADOW_WORKFLOW],
+            f"ref: {shadow.LOG_BRANCH}": [shadow.LOG_BRANCH],
+            'importlib.import_module("agent_loop")': ["agent_loop"],
+            "from spend import ShadowSpendMeter": ["ShadowSpendMeter"],
+            "caps = spend.shadow_caps_from_env()": ["shadow_caps_from_env"],
+        }
+        for text, named in hooks.items():
+            with self.subTest(hook=text):
+                self.assertEqual(names_of_this_shadow(text), sorted(named))
 
     def test_meter_paths_never_touch_forecasts(self):
         self.post(*lines_for("binary", "conditional"))
