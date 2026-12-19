@@ -32,14 +32,20 @@ Everything here is SYNTHETIC; nothing reaches the network.
 import asyncio
 import itertools
 import json
+import os
+import subprocess
+import sys
+import tempfile
 import traceback
 import unittest
 from pathlib import Path
 
+# First: no .env, no network, the fakes installed (tests/support.py).
+from support import OfflineTestCase, load_fixture  # isort: skip
+
 from forecasting_tools import ForecastReport, MultipleChoiceQuestion
 
 from option_parsing import RawPredictedOptionList, agreed_reading, option_list_from_raw
-from support import OfflineTestCase, load_fixture
 
 import main  # noqa: E402  (after support, which clears the environment)
 
@@ -384,6 +390,65 @@ class InsideTheBot(OfflineTestCase):
         self.set_env(GLASS_EARTH_SECOND_LAB="true")
         self.assert_forecast(self.forecast("one_answer_in_two_notations"))
         self.assertEqual([call["model"] for call in self.parser_calls()], [main.HELPER_MODEL] * 2)
+
+
+# Imports this module in a new Python with every connection that is not to
+# this computer refused and noted, before anything else, and prints the
+# connections tried. Its arguments are the tests folder and the top folder.
+IMPORT_ON_ITS_OWN = """
+import json, socket, sys
+tried = []
+here = ("127.0.0.1", "::1", "localhost")
+real_getaddrinfo, real_connect, real_create = socket.getaddrinfo, socket.socket.connect, socket.create_connection
+
+def refuse(address):
+    tried.append(str(address))
+    raise ConnectionRefusedError("SYNTHETIC: no network for a test module")
+
+def getaddrinfo(host, *args, **kwargs):
+    if host is not None and host not in here:
+        refuse(host)
+    return real_getaddrinfo(host, *args, **kwargs)
+
+def connect(self, address):
+    if (address[0] if isinstance(address, tuple) else address) not in here:
+        refuse(address)
+    return real_connect(self, address)
+
+def create_connection(address, *args, **kwargs):
+    if address[0] not in here:
+        refuse(address)
+    return real_create(address, *args, **kwargs)
+
+socket.getaddrinfo, socket.socket.connect, socket.create_connection = getaddrinfo, connect, create_connection
+sys.path[:0] = sys.argv[1:3]
+import test_parse_fault_47348
+print(json.dumps(tried))
+"""
+
+
+class ImportedOnItsOwn(unittest.TestCase):
+    def test_this_module_imported_on_its_own_tries_no_connection(self):
+        # Run on its own (unittest discover -s tests -p test_parse_fault_47348.py),
+        # this module must import support before anything that imports
+        # litellm: litellm, imported first, fetches its price list from the
+        # network. The new Python gets the environment with litellm's local
+        # price list switch taken out, so only this module's imports set it.
+        environment = {name: value for name, value in os.environ.items() if name != "LITELLM_LOCAL_MODEL_COST_MAP"}
+        # Neither litellm nor main may read a .env, whatever the order.
+        environment.update(LITELLM_MODE="PRODUCTION", GLASS_EARTH_SKIP_DOTENV="1")
+        tests = Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as folder:
+            result = subprocess.run(
+                [sys.executable, "-I", "-c", IMPORT_ON_ITS_OWN, str(tests), str(tests.parent)],
+                capture_output=True,
+                text=True,
+                timeout=180,
+                cwd=folder,
+                env=environment,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        self.assertEqual(json.loads(result.stdout.splitlines()[-1]), [])
 
 
 if __name__ == "__main__":
