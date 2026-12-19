@@ -1,0 +1,139 @@
+{
+  "about": [
+    "SYNTHETIC. Made-up answers to a made-up multiple choice question, one for each shape of answer that fails a forecast the way Metaculus question 47348 (post 47097) failed on 14 December 2026.",
+    "Measured, from the public logs of GitHub Actions runs 49403277053 and 49405230168: each of the 3 tries failed with a plain ValueError, and the question made 11 model calls, which is 1 forecaster call and 2 parser calls a try after the research and its summary.",
+    "The logs show an exception's type and never an answer (run_log.py). So no shape here is a copy of the answer that failed, and which shape it had is not known. Every name and number is made up."
+  ],
+  "options": ["Shade A", "Shade B", "Shade C", "Shade D", "Shade E"],
+  "shapes": {
+    "one_answer_in_two_notations": {
+      "what": "The parser reads the final lines twice. One reading gives percentages, the other gives fractions. Both say the same thing.",
+      "forecaster_answer": [
+        "Reference class and base rate: SYNTHETIC.",
+        "Current evidence: SYNTHETIC.",
+        "Adjusted forecast:",
+        "Shade A: 46%",
+        "Shade B: 27.3%",
+        "Shade C: 14.5%",
+        "Shade D: 8.6%",
+        "Shade E: 3.6%"
+      ],
+      "parser_readings": [
+        {
+          "predicted_options": [
+            {"option_name": "Shade A", "probability": 46},
+            {"option_name": "Shade B", "probability": 27.3},
+            {"option_name": "Shade C", "probability": 14.5},
+            {"option_name": "Shade D", "probability": 8.6},
+            {"option_name": "Shade E", "probability": 3.6}
+          ]
+        },
+        {
+          "predicted_options": [
+            {"option_name": "Shade A", "probability": 0.46},
+            {"option_name": "Shade B", "probability": 0.273},
+            {"option_name": "Shade C", "probability": 0.145},
+            {"option_name": "Shade D", "probability": 0.086},
+            {"option_name": "Shade E", "probability": 0.036}
+          ]
+        }
+      ]
+    },
+    "two_readings_that_differ": {
+      "what": "The two readings give different numbers for two options. Neither can be trusted over the other.",
+      "forecaster_answer": [
+        "Reference class and base rate: SYNTHETIC.",
+        "Current evidence: SYNTHETIC. An early draft put Shade A at 41% and Shade B at 32.3%.",
+        "Adjusted forecast:",
+        "Shade A: 46%",
+        "Shade B: 27.3%",
+        "Shade C: 14.5%",
+        "Shade D: 8.6%",
+        "Shade E: 3.6%"
+      ],
+      "parser_readings": [
+        {
+          "predicted_options": [
+            {"option_name": "Shade A", "probability": 0.46},
+            {"option_name": "Shade B", "probability": 0.273},
+            {"option_name": "Shade C", "probability": 0.145},
+            {"option_name": "Shade D", "probability": 0.086},
+            {"option_name": "Shade E", "probability": 0.036}
+          ]
+        },
+        {
+          "predicted_options": [
+            {"option_name": "Shade A", "probability": 0.41},
+            {"option_name": "Shade B", "probability": 0.323},
+            {"option_name": "Shade C", "probability": 0.145},
+            {"option_name": "Shade D", "probability": 0.086},
+            {"option_name": "Shade E", "probability": 0.036}
+          ]
+        }
+      ]
+    },
+    "no_option_read": {
+      "what": "The answer treats the question as decided. The parser is told not to read a forecast from such a text, and returns an empty list both times.",
+      "forecaster_answer": [
+        "Reference class and base rate: SYNTHETIC.",
+        "The SYNTHETIC event already happened last month, so this question has already resolved.",
+        "Shade A: 99%",
+        "Shade B: 0.25%",
+        "Shade C: 0.25%",
+        "Shade D: 0.25%",
+        "Shade E: 0.25%"
+      ],
+      "parser_readings": [
+        {"predicted_options": []}
+      ]
+    },
+    "names_that_are_not_options": {
+      "what": "The final lines use the prompt's placeholder names. The parser copies them, and none is an option.",
+      "forecaster_answer": [
+        "Reference class and base rate: SYNTHETIC.",
+        "Current evidence: SYNTHETIC.",
+        "Adjusted forecast:",
+        "Option_A: 46%",
+        "Option_B: 27.3%",
+        "Option_C: 14.5%",
+        "Option_D: 8.6%",
+        "Option_E: 3.6%"
+      ],
+      "parser_readings": [
+        {
+          "predicted_options": [
+            {"option_name": "Option_A", "probability": 0.46},
+            {"option_name": "Option_B", "probability": 0.273},
+            {"option_name": "Option_C", "probability": 0.145},
+            {"option_name": "Option_D", "probability": 0.086},
+            {"option_name": "Option_E", "probability": 0.036}
+          ]
+        }
+      ]
+    },
+    "a_sum_far_from_1": {
+      "what": "The final lines sum to 60%. That is not a forecast the bot can rescale and trust.",
+      "forecaster_answer": [
+        "Reference class and base rate: SYNTHETIC.",
+        "Current evidence: SYNTHETIC.",
+        "Adjusted forecast:",
+        "Shade A: 27.6%",
+        "Shade B: 16.4%",
+        "Shade C: 8.7%",
+        "Shade D: 5.2%",
+        "Shade E: 2.1%"
+      ],
+      "parser_readings": [
+        {
+          "predicted_options": [
+            {"option_name": "Shade A", "probability": 0.276},
+            {"option_name": "Shade B", "probability": 0.164},
+            {"option_name": "Shade C", "probability": 0.087},
+            {"option_name": "Shade D", "probability": 0.052},
+            {"option_name": "Shade E", "probability": 0.021}
+          ]
+        }
+      ]
+    }
+  }
+}
