@@ -13,6 +13,15 @@ the fingerprint, then add a line at the top of the list:
 A model chosen by a repository variable is a setting, not code: log a change
 of one here by hand. Earlier changes are in the git history and LESSONS.md.
 
+- 2026-12-20 (fingerprint 6440f385f8c7): Multiple choice parsing. The
+  parser still reads each answer twice, from the same prompt, as a check.
+  The bot now compares the two readings by the forecast each gives, not as
+  written. So one answer read once in percentages and once in fractions, or
+  with an option name written two ways, gets its forecast instead of a
+  failed try. Readings that give different forecasts, or that hold a name
+  that is no option, still fail the try. Found while looking into question
+  47348, which got no forecast on 14 December. Prompt text and models
+  unchanged.
 - 2026-12-08 (fingerprint 51353f0de46f): Phase 0 guards. Every forecast
   prompt (binary, multiple choice, numeric, date) and the research prompt
   now hold the resolution criteria, the fine print and today's date in UTC;
