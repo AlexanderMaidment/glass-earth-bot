@@ -70,6 +70,8 @@ import agent_loop
 import comments
 import credit
 import main
+import numeric
+import p2_numeric
 import routing
 import run_budget
 import run_log
@@ -1902,6 +1904,45 @@ class Forecaster(ShadowCase):
         # It books only on the shadow's own meter.
         with self.assertRaises(TypeError):
             ShadowForecaster(meter=self.make_meter(), alerts=alerts, clock=lambda: NOW, parallel=1)
+
+    def test_constructor_turns_p2_off_whatever_the_environment(self):
+        # P2's three settings (p2_numeric.py), at values the live bot takes (SYNTHETIC allowance).
+        for value, mode in (("true", "on"), ("shadow", "shadow")):
+            with self.subTest(p2=value):
+                self.set_env(**{p2_numeric.P2_ENV: value, p2_numeric.P2_FLOOR_ENV: "1",
+                                p2_numeric.P2_SHADOW_ALLOWANCE_ENV: "3.00"})
+                live = main.GlassEarthBot(run_mode="offline-test", spend_meter=self.make_meter(),
+                                          publish_reports_to_metaculus=False)
+                self.assertEqual((live.p2_numeric, live._p2_even_floor), (mode, 0.01))
+                self.assertTrue(live._p2_llms)
+                # The shadow forecaster ignores them: P2 off, so no P2 models, no book and no allowance.
+                bot = ShadowForecaster(meter=shadow_meter(), alerts=shadow_alerts(), clock=lambda: NOW, parallel=1)
+                self.assertEqual((bot.p2_numeric, bot._p2_even_floor), ("off", numeric.EVEN_FLOOR_DEFAULT))
+                self.assertEqual(bot._p2_llms, {})
+                self.assertIsNone(bot.p2_book)
+                self.assertIsNone(bot.p2_shadow_allowance)
+        # A value P2 cannot take stops the live bot. The shadow forecaster never reads it.
+        self.set_env(**{p2_numeric.P2_ENV: "SYNTHETIC-junk", p2_numeric.P2_FLOOR_ENV: "SYNTHETIC-junk",
+                        p2_numeric.P2_SHADOW_ALLOWANCE_ENV: "SYNTHETIC-junk"})
+        with self.assertRaises(p2_numeric.P2SettingError):
+            main.GlassEarthBot(run_mode="offline-test", spend_meter=self.make_meter(),
+                               publish_reports_to_metaculus=False)
+        bot = ShadowForecaster(meter=shadow_meter(), alerts=shadow_alerts(), clock=lambda: NOW, parallel=1)
+        self.assertEqual((bot.p2_numeric, bot._p2_llms, bot.p2_book), ("off", {}, None))
+
+    def test_a_numeric_question_asks_p2_nothing_whatever_the_environment(self):
+        self.set_env(**{p2_numeric.P2_ENV: "true", p2_numeric.P2_FLOOR_ENV: "1",
+                        p2_numeric.P2_SHADOW_ALLOWANCE_ENV: "3.00"})
+        question = shadow.question_from_card(card_of("numeric"))
+        run = self.forecast(question, ResearchingModel())
+        self.assertEqual(run.state.stop_reason, "done")
+        self.assertEqual(sorted(run.answer.payloads), IDS["numeric"])
+        # No P2 member was asked: no call to the live forecaster's models, and nothing booked for P2 on the
+        # shadow's meter.
+        self.assertEqual(self.models.forecast_calls, [])
+        booked = [line for path in sorted(Path("out").glob("forecast-*.jsonl")) for line in self.read_jsonl(path)]
+        self.assertTrue(booked)
+        self.assertEqual([line for line in booked if line.get("purpose") == "p2_forecaster"], [])
 
     def test_final_tries_start_from_the_research_snapshot(self):
         question = shadow.question_from_card(card_of("binary"))
