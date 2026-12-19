@@ -1,0 +1,100 @@
+"""
+Parity's dry run (tests/parity_dry_day.py, scripts/parity_dry_run.py) on a
+made-up spend log: it reads the log as the bot does, runs the bot on fakes
+for a day of questions under a cap, and prints the table. No model call, no
+network, no real clock.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+import json
+import tempfile
+import unittest
+from decimal import Decimal
+from pathlib import Path
+
+import support  # noqa: F401  First: it blocks the network and keeps litellm on its local price list.
+
+import parity
+import parity_dry_day as dry
+
+ROOT = Path(__file__).resolve().parent.parent
+OPUS = "openrouter/anthropic/claude-opus-5.5"
+
+
+def made_up_log(path: Path) -> None:
+    """Forecast runs on three days: 40, 8 and 10 questions, each with today's five calls."""
+    calls = (
+        ("researcher", "openai/gpt-6.1-terra", "0.08", None),
+        ("summarizer", "openai/gpt-6-luna", "0.0003", None),
+        ("forecaster", "anthropic/claude-opus-5.5", "0.04", (3000, 1300)),
+        ("parser", "openai/gpt-6-luna", "0.0002", None),
+        ("parser", "openai/gpt-6-luna", "0.0002", None),
+    )
+    with path.open("w", encoding="utf-8") as out:
+        for day, questions in (("2026-12-14", 40), ("2026-12-18", 8), ("2026-12-19", 10)):
+            for n in range(questions):
+                for purpose, model, cost, tokens in calls:
+                    line = {
+                        "event": "model_call", "utc_day": day, "run_mode": "tournament", "dry_run": False,
+                        "question_id": 1000 + n, "purpose": purpose, "model": model, "outcome": "ok",
+                        "cost_usd": cost, "cap_basis_usd": cost,
+                        "prompt_tokens": tokens[0] if tokens else 100, "completion_tokens": tokens[1] if tokens else 10,
+                    }
+                    out.write(json.dumps(line) + "\n")
+
+
+class DryRunTests(unittest.TestCase):
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.spend = Path(folder.name) / "spend.jsonl"
+        made_up_log(self.spend)
+
+    def test_the_inputs_are_read_from_the_spend_log_as_the_bot_reads_it(self):
+        inputs = dry.measure(self.spend)
+        self.assertEqual((inputs.day, inputs.first_day, inputs.last_day), ("2026-12-20", "2026-12-13", "2026-12-19"))
+        self.assertEqual(inputs.cost["research"], Decimal("0.08"))
+        self.assertEqual(inputs.cost["parser"], Decimal("0.0002"))
+        self.assertEqual(inputs.forecast_tokens, (3000, 1300))
+        # 0.1207 a question is under the floor; the busiest day had 40.
+        self.assertEqual((inputs.history.single_call_price_usd, inputs.history.busiest_day), (Decimal("0.15"), 40))
+
+    def test_a_draw_costs_its_listed_price_at_todays_tokens_or_its_output_limit(self):
+        inputs = dry.measure(self.spend)
+        self.assertEqual(dry.call_cost(OPUS, 3000, 1300), Decimal("0.038"))
+        self.assertEqual(dry.draw_cost(inputs, OPUS, dry.SCENARIOS[0]), Decimal("0.038"))
+        self.assertEqual(dry.draw_cost(inputs, OPUS, dry.SCENARIOS[1]), Decimal("0.212"))
+
+    def test_a_day_with_room_gives_every_question_five_draws_and_a_day_without_gives_none(self):
+        inputs = dry.measure(self.spend)
+        roomy = dry.run_day(inputs, spend_path=self.spend, cap="50.00", questions=3)
+        self.assertEqual((roomy.five_draws, roomy.levels[parity.LEVEL_FULL], roomy.skipped, roomy.failed), (3, 3, 0, 0))
+        calls, cost = roomy.per_level[parity.LEVEL_FULL]
+        # Five draws with their parsing, and today's single forecast with its parsing, kept unposted.
+        self.assertEqual(
+            calls, {"researcher": 1, "summarizer": 1, parity.FORECASTER_PURPOSE: 15, parity.OLD_FORECAST_PURPOSE: 3}
+        )
+        self.assertEqual(cost, Decimal("0.0803") + 5 * Decimal("0.038") + Decimal("0.04") + 12 * Decimal("0.0002"))
+        # The reserve for the 40 of the busiest day, at US$0.15 each, leaves a US$6.00 cap no room.
+        tight = dry.run_day(inputs, spend_path=self.spend, cap="6.00", questions=3)
+        self.assertEqual((tight.five_draws, tight.levels[parity.LEVEL_SINGLE], tight.skipped), (0, 3, 0))
+
+    def test_the_script_prints_the_table(self):
+        spec = importlib.util.spec_from_file_location("parity_dry_run_script", ROOT / "scripts" / "parity_dry_run.py")
+        script = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(script)
+        with contextlib.redirect_stdout(io.StringIO()) as shown:
+            self.assertEqual(script.main(["--spend", str(self.spend), "--questions", "2", "--caps", "50.00", "--at-once", "1"]), 0)
+        text = shown.getvalue()
+        self.assertIn("the 7 complete UTC days before 2026-12-20", text)
+        self.assertIn("anthropic/claude-opus-5.5 max", text)
+        self.assertIn("A 2-question MiniBench day", text)
+        # Today's bot, then parity with draws at today's tokens, then at their output limit: at US$0.21 a
+        # draw the per-question cap of US$0.80 stops each question at three draws, which are aggregated.
+        self.assertRegex(text, r"parity off\s+0 of 2 ")
+        self.assertRegex(text, r"today's tokens\s+2 of 2 ")
+        self.assertRegex(text, r"output limit\s+0 of 2 ")
