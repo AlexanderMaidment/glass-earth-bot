@@ -39,6 +39,39 @@
         }
       ]
     },
+    "one_answer_with_names_written_two_ways": {
+      "what": "The parser reads the final lines twice. One reading copies a trailing period and drops the case of two names. Both name the same options with the same numbers.",
+      "forecaster_answer": [
+        "Reference class and base rate: SYNTHETIC.",
+        "Current evidence: SYNTHETIC.",
+        "Adjusted forecast:",
+        "Shade A: 46%",
+        "Shade B: 27.3%",
+        "Shade C.: 14.5%",
+        "shade d: 8.6%",
+        "Shade E: 3.6%"
+      ],
+      "parser_readings": [
+        {
+          "predicted_options": [
+            {"option_name": "Shade A", "probability": 0.46},
+            {"option_name": "Shade B", "probability": 0.273},
+            {"option_name": "Shade C", "probability": 0.145},
+            {"option_name": "Shade D", "probability": 0.086},
+            {"option_name": "Shade E", "probability": 0.036}
+          ]
+        },
+        {
+          "predicted_options": [
+            {"option_name": "Shade A", "probability": 0.46},
+            {"option_name": "Shade B", "probability": 0.273},
+            {"option_name": "Shade C.", "probability": 0.145},
+            {"option_name": "shade d", "probability": 0.086},
+            {"option_name": "Shade E", "probability": 0.036}
+          ]
+        }
+      ]
+    },
     "two_readings_that_differ": {
       "what": "The two readings give different numbers for two options. Neither can be trusted over the other.",
       "forecaster_answer": [

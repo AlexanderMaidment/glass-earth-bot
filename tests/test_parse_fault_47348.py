@@ -13,18 +13,18 @@ raised after them. Three places raise one then:
 - option_list_from_raw: no name read is one of the question's options;
 - option_list_from_raw: the probabilities read sum too far from 1.
 
-The logs show an exception's type and never an answer (run_log.py), so which
-of the three it was is not known. tests/fixtures/parse_fault_47348.json holds
-a made-up answer of each shape, and the tests here check that each shape
-shows in a log as question 47348 did.
+The logs show an exception's type, never its message, an answer or a
+traceback (run_log.py), so which of the three it was is not known.
+tests/fixtures/parse_fault_47348.json holds a made-up answer of each shape,
+and the tests here check that each shape shows in a log as question 47348 did.
 
-One shape is a fault: an answer read once in percentages and once in
-fractions. Both notations are valid in a RawPredictedOptionList, so the two
-readings were unequal lists and the try failed, though they say the same
-thing. A list in percentages is held in fractions, so the two readings are
-equal and the question gets a forecast. The other shapes are answers the bot
-cannot use, and they are refused as before. Everything here is SYNTHETIC;
-nothing reaches the network.
+One kind of shape is a fault: two readings of one answer that are written
+differently but give the same forecast, such as one in percentages and one in
+fractions, or an option name written two ways. structure_output compares the
+readings as written, so the try failed, though the bot reads both the same
+(option_list_from_raw). The parser fix of 9 November 2026 named this as a
+known limit. The other shapes are answers the bot cannot use, and they are
+refused as before. Everything here is SYNTHETIC; nothing reaches the network.
 """
 
 import asyncio
@@ -45,7 +45,8 @@ FAULT = load_fixture("parse_fault_47348.json")
 OPTIONS = FAULT["options"]
 SHAPES = FAULT["shapes"]
 IN_PERCENTAGES, IN_FRACTIONS = SHAPES["one_answer_in_two_notations"]["parser_readings"]
-# What both of those readings say, in the options' order.
+AS_NAMED, NAMED_ANOTHER_WAY = SHAPES["one_answer_with_names_written_two_ways"]["parser_readings"]
+# What those readings say, in the options' order.
 SHARES = [0.46, 0.273, 0.145, 0.086, 0.036]
 # The tries one forecast gets: its own model's, then the fallback forecaster's.
 # On 14 December that was 3, and 11 model calls for a question whose every
@@ -106,62 +107,53 @@ def raised_in(error):
     return traceback.extract_tb(error.__traceback__)[-1]
 
 
-class TwoNotations(unittest.TestCase):
-    def test_a_list_in_percentages_is_held_in_fractions(self):
-        # 3.6 / 100 is 0.036000000000000004 in floating point: the list is
-        # rounded, so it holds the same numbers as a reading in fractions.
-        self.assertEqual(values_of(read(IN_PERCENTAGES)), SHARES)
+class EachReadingOnItsOwn(unittest.TestCase):
+    """How the bot reads one reading. None of this is changed by the fix."""
 
-    def test_a_list_in_fractions_is_kept_as_read(self):
+    def test_a_reading_is_kept_as_written(self):
+        self.assertEqual(values_of(read(IN_PERCENTAGES)), [46, 27.3, 14.5, 8.6, 3.6])
         self.assertEqual(values_of(read(IN_FRACTIONS)), SHARES)
-
-    def test_one_answer_in_two_notations_is_one_reading(self):
-        in_percentages, in_fractions = read(IN_PERCENTAGES), read(IN_FRACTIONS)
-        # What structure_output asks of each reading against the first.
-        self.assertFalse(in_fractions != in_percentages)
-        self.assertFalse(in_percentages != in_fractions)
 
     def test_both_notations_give_the_same_forecast(self):
         first, second = (option_list_from_raw(OPTIONS, read(r)) for r in (IN_PERCENTAGES, IN_FRACTIONS))
-        self.assertEqual(first, second)
         self.assertEqual([option.option_name for option in first.predicted_options], OPTIONS)
-        for option, share in zip(first.predicted_options, SHARES):
+        for one, other, share in zip(first.predicted_options, second.predicted_options, SHARES):
+            self.assertAlmostEqual(one.probability, share, places=9)
+            self.assertAlmostEqual(other.probability, share, places=9)
+
+    def test_both_spellings_give_the_same_forecast(self):
+        first, second = (option_list_from_raw(OPTIONS, read(r)) for r in (AS_NAMED, NAMED_ANOTHER_WAY))
+        self.assertEqual(first, second)
+
+    def test_percentages_among_other_rows_are_still_divided_by_100(self):
+        # The parser also returned the base rates, under other names. The
+        # options' own values sum to about 100: option_list_from_raw divides them.
+        base_rates = [(f"Base rate of {name}", 20) for name in OPTIONS]
+        finals = [(name, share * 100) for name, share in zip(OPTIONS, SHARES)]
+        with self.assertLogs("option_parsing", level="WARNING"):
+            got = option_list_from_raw(OPTIONS, read(rows(base_rates + finals)))
+        for option, share in zip(got.predicted_options, SHARES):
             self.assertAlmostEqual(option.probability, share, places=9)
 
-    def test_a_sum_within_the_tolerance_of_100_is_percentages(self):
-        # 98.5 and 102, the sums of question 46579's case (tests/test_option_parsing.py).
-        for total in (98.5, 102):
-            with self.subTest(total=total):
-                in_percentages = read(rows(zip(OPTIONS, [share * total for share in SHARES])))
-                in_fractions = read(rows(zip(OPTIONS, [share * total / 100 for share in SHARES])))
-                for one, other in zip(values_of(in_percentages), values_of(in_fractions)):
-                    self.assertAlmostEqual(one, other, places=9)
+    def test_readings_written_differently_are_unequal_as_written(self):
+        # What structure_output compares: the readings as written.
+        self.assertTrue(read(IN_FRACTIONS) != read(IN_PERCENTAGES))
+        self.assertTrue(read(NAMED_ANOTHER_WAY) != read(AS_NAMED))
 
-    def test_a_list_that_does_not_sum_to_about_100_is_kept_as_read(self):
-        for factor in (0.6, 10, 60, 150):
-            with self.subTest(factor=factor):
-                values = [share * factor for share in SHARES]
-                self.assertEqual(values_of(read(rows(zip(OPTIONS, values)))), values)
 
-    def test_readings_that_differ_are_still_two_readings(self):
-        # Only the notation of the whole list is brought to one form. A name
-        # written another way in one reading still makes two readings.
-        pairs = list(zip(OPTIONS, SHARES))
-        different = {
-            "a number": [("Shade A", 0.41), ("Shade B", 0.323)] + pairs[2:],
-            "a name": [("Shade Z", 0.46)] + pairs[1:],
-            "a name written another way": [("shade a.", 0.46)] + pairs[1:],
-            "the order": pairs[::-1],
-            "a row left out": pairs[:-1],
-            "a row at 0 added": pairs + [("Shade F", 0)],
-            "ten times the numbers": [(name, share * 10) for name, share in pairs],
-            "percentages that sum to 60": [(name, share * 60) for name, share in pairs],
-        }
-        for what, other in different.items():
-            with self.subTest(what=what):
-                for reading in (IN_FRACTIONS, IN_PERCENTAGES):
-                    self.assertTrue(read(rows(other)) != read(reading))
-                    self.assertTrue(read(reading) != read(rows(other)))
+class WhatTheParserIsShown(unittest.TestCase):
+    def test_the_schema_the_parser_must_fill(self):
+        # The class docstring is prompt text: it is the description in the
+        # schema the parser is shown. The schema sets no upper limit, so
+        # percentages are valid as well as fractions.
+        schema = RawPredictedOptionList.model_json_schema()
+        self.assertEqual(
+            schema["description"], "The option probabilities as the parser read them, not yet checked."
+        )
+        self.assertEqual(
+            schema["$defs"]["RawPredictedOption"]["properties"]["probability"],
+            {"minimum": 0, "title": "Probability", "type": "number"},
+        )
 
 
 class InsideTheBot(OfflineTestCase):
@@ -191,18 +183,19 @@ class InsideTheBot(OfflineTestCase):
             f"{alerts}; {raised}"
         )
 
-    def assert_forecast(self, report):
+    def assert_forecast(self, report, alerts=None):
         if not isinstance(report, ForecastReport):
             self.fail(self.what_a_log_shows(report))
         got = {option.option_name: option.probability for option in report.prediction.predicted_options}
         self.assertEqual(list(got), OPTIONS)
         for option, share in zip(OPTIONS, SHARES):
             self.assertAlmostEqual(got[option], share, places=9)
-        # The first try gave the forecast: one forecaster call, one parser
-        # call for each reading, no alert.
+        # The first try gave the forecast: one forecaster call, and the
+        # parser read it twice, from the same prompt.
         self.assertEqual(len(self.models.forecast_calls), 1)
-        self.assertEqual(len(self.parser_calls()), 2)
-        self.assertEqual(self.bot.alerts.counts(), {})
+        self.assertEqual(len({call["prompt"] for call in self.parser_calls()}), 1)
+        self.assertIn("RawPredictedOptionList", self.parser_calls()[0]["prompt"])
+        self.assertEqual(self.bot.alerts.counts(), alerts or {})
 
     def assert_fails_as_question_47348_did(self, report, error, function):
         """No forecast, shown in a log as question 47348 was, for an error of this type from this function."""
@@ -230,10 +223,19 @@ class InsideTheBot(OfflineTestCase):
         self.assertEqual(raised_in(root).name, function)
 
     def test_one_answer_read_in_two_notations_gets_a_forecast(self):
-        self.assert_forecast(self.forecast("one_answer_in_two_notations"))
+        report = self.forecast("one_answer_in_two_notations")
+        self.assertEqual(len(self.parser_calls()), 2, self.what_a_log_shows(report))
+        self.assert_forecast(report)
 
     def test_the_two_notations_in_the_other_order_get_the_same_forecast(self):
-        self.assert_forecast(self.forecast("one_answer_in_two_notations", [IN_FRACTIONS, IN_PERCENTAGES]))
+        report = self.forecast("one_answer_in_two_notations", [IN_FRACTIONS, IN_PERCENTAGES])
+        self.assertEqual(len(self.parser_calls()), 2, self.what_a_log_shows(report))
+        self.assert_forecast(report)
+
+    def test_one_answer_with_names_written_two_ways_gets_a_forecast(self):
+        report = self.forecast("one_answer_with_names_written_two_ways")
+        self.assertEqual(len(self.parser_calls()), 2, self.what_a_log_shows(report))
+        self.assert_forecast(report)
 
     def test_two_readings_that_differ_get_no_forecast(self):
         with self.assertLogs("main", level="WARNING"):
@@ -255,3 +257,20 @@ class InsideTheBot(OfflineTestCase):
             report = self.forecast("a_sum_far_from_1")
         self.assert_fails_as_question_47348_did(report, "ValueError", "option_list_from_raw")
 
+    def test_with_the_second_lab_on_its_parser_reads_again_when_the_readings_differ(self):
+        # L4: the second lab's parser stands in when the parser's readings
+        # differ, and reads the answer twice itself. Here its readings agree.
+        self.set_env(GLASS_EARTH_SECOND_LAB="true")
+        differ = SHAPES["two_readings_that_differ"]["parser_readings"]
+        report = self.forecast("two_readings_that_differ", differ + [IN_FRACTIONS, IN_FRACTIONS])
+        self.assert_forecast(report, alerts={"second_lab": 1})
+        self.assertEqual(
+            [call["model"] for call in self.parser_calls()],
+            [main.HELPER_MODEL] * 2 + [main.SECOND_PARSER_MODEL] * 2,
+        )
+        [alert] = self.bot.alerts.alerts
+        self.assertEqual(alert.detail, f"parsing failed (ValueError); {main.SECOND_PARSER_MODEL} stands in")
+
+
+if __name__ == "__main__":
+    unittest.main()
