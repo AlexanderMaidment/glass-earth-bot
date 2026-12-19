@@ -243,6 +243,46 @@ class AgreedReading(unittest.TestCase):
                 self.assert_refused(in_percentages, other)
                 self.assert_refused(other, in_percentages)
 
+    def test_readings_a_little_apart_are_refused(self):
+        # The same forecast is the same to 1e-9, option by option
+        # (SAME_FORECAST_TOLERANCE). Here Shade B gains what Shade C loses,
+        # so the sum stays the same.
+        for apart in (1e-3, 1e-6, 1e-8):
+            values = [0.46, 0.273 + apart, 0.145 - apart, 0.086, 0.036]
+            other = rows(zip(OPTIONS, values))
+            with self.subTest(apart=apart):
+                for reading in (IN_FRACTIONS, IN_PERCENTAGES):
+                    self.assert_refused(reading, other)
+                    self.assert_refused(other, reading)
+
+    def test_readings_that_give_two_options_each_others_values_are_refused(self):
+        # The same numbers, but Shade B and Shade C swapped: the first option
+        # and the set of numbers agree, the forecast does not.
+        swapped = rows(zip(OPTIONS, [0.46, 0.145, 0.273, 0.086, 0.036]))
+        for reading in (IN_FRACTIONS, IN_PERCENTAGES):
+            self.assert_refused(reading, swapped)
+            self.assert_refused(swapped, reading)
+
+    def test_a_reading_that_differs_and_holds_no_option_is_refused_for_that(self):
+        empty = {"predicted_options": []}
+        for readings in ((IN_FRACTIONS, empty), (empty, IN_FRACTIONS)):
+            with self.subTest(first=values_of(read(readings[0]))):
+                with self.assertRaisesRegex(
+                    ValueError, "^The parser's readings differ, and one holds no option or a name that is no option"
+                ):
+                    self.agreed(*readings)
+
+    def test_a_reading_that_differs_and_cannot_be_read_is_refused_for_that(self):
+        sum_of_60 = rows([(name, share * 0.6) for name, share in zip(OPTIONS, SHARES)])
+        for readings in ((IN_FRACTIONS, sum_of_60), (sum_of_60, IN_FRACTIONS)):
+            with self.subTest(first=values_of(read(readings[0]))):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    r"^The parser's readings differ, and one cannot be read: The parsed probabilities sum to 0\.6000",
+                ) as refused:
+                    self.agreed(*readings)
+                self.assertIsInstance(refused.exception.__cause__, ValueError)
+
 
 class WhatTheParserIsShown(unittest.TestCase):
     def test_the_schema_the_parser_must_fill(self):
