@@ -189,6 +189,25 @@ class ShadowBookTests(ShadowBookCase):
         self.assertEqual(len(self.lines()), 1)
         self.assertEqual((small.in_flight, small.calls, small.refused), (Decimal("0"), 0, 1))
 
+    def test_a_call_that_fills_the_allowance_to_the_cent_is_held(self):
+        # SYNTHETIC: an earlier run booked US$0.60 today, and nothing is in flight.
+        self.write(shadow_line(DAY, "0.60"))
+        book = self.book("1.00")
+        self.assertEqual((book.spent_today, book.in_flight, book.refused), (Decimal("0.60"), Decimal("0"), 0))
+        # A worst case that brings the day to the allowance exactly is held.
+        self.assertEqual(book.ensure_affordable(Decimal("0.40"), OPUS, "p2_forecaster"), Decimal("0"))
+        self.assertEqual(book.refused, 0)
+        # A cent more is refused, and counted.
+        with self.assertRaises(spend.ShadowAllowanceReached):
+            book.ensure_affordable(Decimal("0.41"), OPUS, "p2_forecaster")
+        self.assertEqual(book.refused, 1)
+        # Reserved, the same call fills the day: then a hundredth of a cent more is refused.
+        book.reserve_call(Decimal("0.40"), OPUS, "p2_forecaster")
+        self.assertEqual((book.in_flight, book.remaining()), (Decimal("0.40"), Decimal("0")))
+        with self.assertRaises(spend.ShadowAllowanceReached):
+            book.reserve_call(Decimal("0.0001"), OPUS, "p2_forecaster")
+        self.assertEqual((book.in_flight, book.refused, book.calls), (Decimal("0.40"), 2, 0))
+
     def test_eight_calls_at_once_never_pass_the_allowance(self):
         book = self.book("1.50")
         llm = self.llm(book)

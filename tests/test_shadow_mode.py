@@ -2606,14 +2606,51 @@ class Isolation(ShadowCase):
         for path in sorted(workflows.glob("*.yaml")):
             if path.name != shadow.SHADOW_WORKFLOW:
                 with self.subTest(workflow=path.name):
-                    body = path.read_text(encoding="utf-8")
-                    self.assertEqual(names_of_this_shadow(body), [])
-                    # And in a live workflow a line says shadow only of P2's.
-                    stray = [n for n, line in enumerate(body.splitlines(), start=1)
-                             if "shadow" in line.lower() and "p2" not in line.lower()]
-                    self.assertEqual(stray, [], "lines that say shadow and not P2")
+                    self.assert_no_hook_in_live_workflow(path.read_text(encoding="utf-8"))
         # The shadow workflow is the only one that runs shadow.py.
         self.assertIn("shadow.py", (workflows / shadow.SHADOW_WORKFLOW).read_text(encoding="utf-8"))
+
+    def assert_no_hook_in_live_workflow(self, body):
+        """A live workflow's text names none of this shadow's names, and a line in it says shadow only of P2's."""
+        self.assertEqual(names_of_this_shadow(body), [])
+        # And in a live workflow a line says shadow only of P2's.
+        stray = [n for n, line in enumerate(body.splitlines(), start=1)
+                 if "shadow" in line.lower() and "p2" not in line.lower()]
+        self.assertEqual(stray, [], "lines that say shadow and not P2")
+
+    def test_the_workflow_check_fails_a_line_that_says_shadow_and_not_p2(self):
+        # SYNTHETIC lines of a live workflow that name P2's shadow only: they pass.
+        p2s = "\n".join((
+            "name: SYNTHETIC live workflow",
+            "      GLASS_EARTH_P2_SHADOW_ALLOWANCE_USD: ${{ vars.GLASS_EARTH_P2_SHADOW_ALLOWANCE_USD }}",
+            "      - run: echo P2 Shadow pass",
+        ))
+        self.assert_no_hook_in_live_workflow(p2s)
+        # Lines 4 and 5 say shadow, in any case, and name none of this shadow's names: only the stray-line rule
+        # finds them.
+        stray = p2s + "\n      - run: echo shadow\n      - run: echo SHADOW"
+        self.assertEqual(names_of_this_shadow(stray), [])
+        with self.assertRaises(AssertionError) as caught:
+            self.assert_no_hook_in_live_workflow(stray)
+        self.assertIn("lines that say shadow and not P2", str(caught.exception))
+        self.assertIn("[4, 5]", str(caught.exception))
+        # A line that names one of its modules without the word: the names rule finds it.
+        with self.assertRaises(AssertionError) as caught:
+            self.assert_no_hook_in_live_workflow(p2s + "\n      - run: python -m agent_loop")
+        self.assertIn("agent_loop", str(caught.exception))
+
+    def test_top_level_names_count_an_annotated_name(self):
+        # SYNTHETIC source: an annotated constant is a name the module defines, as a plain one is. A bare
+        # annotation gives no value, and names inside a function or a class are not at the top level.
+        source = (
+            'X_ENV: str = "SYNTHETIC_X"\nY_ENV = "SYNTHETIC_Y"\nZ: int\n\n\n'
+            "def f():\n    W: int = 3\n\n\nclass C:\n    V = 4\n"
+        )
+        names = _top_level_names(ast.parse(source))
+        self.assertEqual(sorted(names), ["C", "X_ENV", "Y_ENV", "f"])
+        self.assertEqual(names["X_ENV"].value, "SYNTHETIC_X")
+        # From a line on: only what starts there or later.
+        self.assertEqual(sorted(_top_level_names(ast.parse(source), first_line=2)), ["C", "Y_ENV", "f"])
 
     def test_the_names_check_finds_this_shadow_and_not_p2s(self):
         # Every setting of this shadow starts with its switch's name, but for pta_readout's gate.
