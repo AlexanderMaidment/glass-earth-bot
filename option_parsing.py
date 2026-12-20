@@ -121,7 +121,12 @@ def option_list_from_raw(
     percentage is that large. Such a list is in percentages with most of it on
     names that are no option, as [Shade A 1, Other 99], and read as fractions
     the options would get far more than the answer gave them (Alex's answer 2
-    of 20 December 2026).
+    of 20 December 2026). Or it names an option twice, first in percentages
+    and last in fractions, as [Shade A 30, Shade B 70, Shade A 0.4, Shade B
+    0.6], and does not show which notation holds the final answer: read by
+    its last values, it gives the base rates when they come last. That is
+    refused too (the FUP review of 20 December 2026: his answer 2 applied to a
+    form he was not asked about).
 
     Raises ValueError when no parsed name is one of the options, when the
     matched probabilities sum outside 1 +/- SUM_TOLERANCE, or when they are

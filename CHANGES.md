@@ -23,7 +23,9 @@ of one here by hand. Earlier changes are in the git history and LESSONS.md.
   an option twice. New: a list read as fractions with a value above 1.1
   fails the try. Only a percentage is that large: such a list was in
   percentages with most of it on a name that is no option, and it gave an
-  option far more than the answer did. Found while looking into question
+  option far more than the answer did; or it named an option twice, in
+  percentages and then in fractions, and did not show which was the final
+  answer. Found while looking into question
   47348, which got no forecast on 14 December. Prompt text and models
   unchanged.
 - 2026-12-08 (fingerprint 51353f0de46f): Phase 0 guards. Every forecast
