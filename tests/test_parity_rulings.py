@@ -259,6 +259,18 @@ class Ruling33OwnRestTests(ParityTestCase):
         meter.settle_failed(draw, "SyntheticOutage")
         self.assertIsNone(meter.rest_state(OPUS, "forecaster"))
 
+    def test_ruling_33_is_failing_goes_by_the_draws_own_last_call(self):
+        # Kills mutant M40: is_failing reading rest_key(model) whatever the purpose.
+        meter = self.meter("4.00")
+        self.book_failed(meter, OPUS, parity.FORECASTER_PURPOSE)
+        self.assertTrue(meter.is_failing(OPUS, parity.FORECASTER_PURPOSE))
+        self.assertFalse(meter.is_failing(OPUS))
+        self.assertFalse(meter.is_failing(OPUS, "forecaster"))
+        # And the other way: a failed single call leaves the draws' last call as it was.
+        self.book_failed(meter, LUNA, "forecaster", "0.01")
+        self.assertTrue(meter.is_failing(LUNA))
+        self.assertFalse(meter.is_failing(LUNA, parity.FORECASTER_PURPOSE))
+
     def test_ruling_33_the_next_run_reads_the_draws_rest_apart_from_the_spend_log(self):
         meter = self.meter("4.00")
         for _ in range(4):
