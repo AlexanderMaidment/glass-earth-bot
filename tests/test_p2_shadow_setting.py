@@ -183,11 +183,14 @@ class DocsTests(unittest.TestCase):
         ):
             self.assertIn(words, text)
         self.assertIn("allowance", p2_numeric.REASONS)
-        # The change log's newest line says the same, in a line of its own.
+        # The change log says the same, in a dated line of its own. It was the
+        # newest line when it was written; newer lines stand above it now.
         changes = self.words("CHANGES.md")
         dated = re.compile(r"- \d{4}-\d{2}-\d{2} \(fingerprint [0-9a-f]{12}\): ")
-        starts = [match.start() for match in dated.finditer(changes)]
-        newest = changes[starts[0] : starts[1]]
+        starts = [match.start() for match in dated.finditer(changes)] + [len(changes)]
+        lines = [changes[start:end] for start, end in zip(starts, starts[1:])]
+        own = [line for line in lines if "Money guard for P2's shadow." in line]
+        self.assertEqual(len(own), 1, "CHANGES.md has one dated line for the P2 shadow's money guard")
         for words in (
             "Money guard for P2's shadow.",
             f"paid from an allowance of its own, {NAME}, in US dollars a UTC day (unset: 0, so it asks nothing).",
@@ -196,7 +199,7 @@ class DocsTests(unittest.TestCase):
             "With the switch at shadow, a UTC day may spend up to what the daily cap allows plus that allowance.",
             "Off and true are unchanged.",
         ):
-            self.assertIn(words, newest)
+            self.assertIn(words, own[0])
 
 
 if __name__ == "__main__":
