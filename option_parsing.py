@@ -175,7 +175,10 @@ def agreed_reading(
     when every name in each of them is one of the options and each gives the
     same forecast. A name that is no option is not trusted to agree: it can
     hold most of a list in percentages, and option_list_from_raw then reads the
-    options' small share as fractions. Raises ValueError when the readings do
+    options' small share as fractions. Nor is a reading that names an option
+    more than once: it can hold the final answer and the base rates under the
+    same names, and its last values, the ones read, are the final answer only
+    when the parser listed them last. Raises ValueError when the readings do
     not agree, so the try fails as before. Readings equal as written are not
     read here: the caller reads the first, and refuses it as before when it
     cannot be read.
@@ -190,6 +193,14 @@ def agreed_reading(
             raise ValueError(
                 "The parser's readings differ, and one holds no option or a name "
                 f"that is no option: {[r.model_dump() for r in readings]}"
+            )
+        if len(values) < len(reading.predicted_options):
+            # Every name is an option here, so fewer options than names means
+            # one option named twice (Alex's answer 2 of 20 December 2026,
+            # applied to a case he was not asked about).
+            raise ValueError(
+                "The parser's readings differ, and one names an option more than once: "
+                f"{[r.model_dump() for r in readings]}"
             )
         try:
             forecasts.append(option_list_from_raw(options, reading))
