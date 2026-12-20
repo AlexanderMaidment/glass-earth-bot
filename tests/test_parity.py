@@ -97,9 +97,12 @@ class SettingsTests(OfflineTestCase):
         self.assertEqual(parity.reasoning_request("max"), {"extra_body": MAX_EFFORT})
 
     def test_parity_needs_an_ensemble_of_one(self):
+        # Ruling 17 (tests/test_parity_rulings.py): with another size, parity is off and an alert says why.
         self.set_env(GLASS_EARTH_PARITY="true", GLASS_EARTH_ENSEMBLE_SIZE="3")
-        with self.assertRaises(parity.ParitySettingError):
-            self.make_bot(publish=False)
+        bot = self.make_bot(publish=False)
+        self.assertFalse(bot.parity.on)
+        self.assertIsNone(bot._parity_llm)
+        self.assertEqual([alert.kind for alert in bot.alerts.alerts], ["setting_ignored"])
 
     def test_unusable_parity_settings_stop_the_run_before_anything_is_fetched_or_spent(self):
         import main

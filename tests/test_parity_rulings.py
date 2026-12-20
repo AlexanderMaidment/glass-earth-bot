@@ -11,6 +11,7 @@ Fakes only: no network, no real clock, no money.
 
 from __future__ import annotations
 
+from collections import Counter
 from decimal import Decimal
 from pathlib import Path
 from unittest import mock
@@ -27,6 +28,36 @@ DAY_BEFORE = "2026-12-20"
 
 def history() -> parity.History:
     return parity.read_history([Path("forecasts/spend.jsonl")], TODAY)
+
+
+def binary_post(n: int) -> dict:
+    """A SYNTHETIC open binary post of the test area, shaped like one from /api/posts/ (IDs 7000 + n, 70000 + n)."""
+    title = f"SYNTHETIC: Will made-up event number {n} happen?"
+    return {
+        "id": 7000 + n,
+        "title": title,
+        "nr_forecasters": 3,
+        "forecasts_count": 5,
+        "published_at": "2026-10-07T20:00:00Z",
+        "projects": {
+            "tournament": [{"id": 77003, "slug": "bot-testing-area", "name": "SYNTHETIC tournament"}],
+            "default_project": {"id": 77003, "visibility": "normal"},
+        },
+        "question": {
+            "id": 70000 + n,
+            "title": title,
+            "type": "binary",
+            "status": "open",
+            "description": "SYNTHETIC background.",
+            "resolution_criteria": "SYNTHETIC: resolves Yes if the made-up event happens.",
+            "fine_print": "SYNTHETIC fine print.",
+            "open_time": "2026-10-07T20:00:00Z",
+            "scheduled_close_time": "2099-01-01T10:00:00Z",
+            "scheduled_resolve_time": "2099-01-01T20:00:00Z",
+            "question_weight": 1.0,
+            "my_forecasts": {"history": [], "latest": None},
+        },
+    }
 
 
 class Ruling11AllowanceTests(ParityTestCase):
@@ -250,6 +281,75 @@ class Ruling33OwnRestTests(ParityTestCase):
         kinds = [alert.kind for alert in bot.alerts.alerts]
         self.assertNotIn("fallback_forecaster", kinds)
         self.assertNotIn("retry_used", kinds)
+
+
+CLASH = (
+    "GLASS_EARTH_PARITY is on, but GLASS_EARTH_ENSEMBLE_SIZE is 3, not 1: parity is off in this run, "
+    "and every question takes today's path"
+)
+
+
+class Ruling17EnsembleTests(ParityTestCase):
+    def test_ruling_17_parity_with_an_ensemble_above_one_falls_back_to_todays_path_and_alerts(self):
+        self.set_env(GLASS_EARTH_ENSEMBLE_SIZE="3")
+        self.fakes.single_answer = yes(64)
+        bot = self.parity_bot()
+        self.assertFalse(bot.parity.on)
+        [report] = self.forecast(bot, [binary(1)])
+        self.assertEqual(report.prediction, 0.64)
+        # Today's path: three forecasts of the ensemble, no draw, no paired record.
+        self.assertEqual(self.calls_by_purpose()["forecaster"], 3)
+        self.assertEqual(self.calls_by_purpose()[parity.FORECASTER_PURPOSE], 0)
+        self.assertEqual(self.notes(), {})
+        self.assertEqual([(alert.kind, alert.level, alert.detail) for alert in bot.alerts.alerts], [("setting_ignored", "warning", CLASH)])
+        self.assertEqual(
+            [(line["kind"], line["detail"]) for line in self.read_jsonl("forecasts/dry_run/alerts.jsonl")],
+            [("setting_ignored", CLASH)],
+        )
+
+    def test_ruling_17_an_ensemble_of_one_or_parity_off_raises_nothing(self):
+        for size, on in (("1", True), ("3", False)):
+            with self.subTest(size=size, on=on):
+                self.set_env(GLASS_EARTH_ENSEMBLE_SIZE=size)
+                bot = self.parity_bot(on=on)
+                self.assertEqual((bot.parity.on, bot.alerts.alerts), (on, []))
+
+    def test_ruling_17_a_run_goes_on_with_todays_path_says_why_and_alerts_once(self):
+        import contextlib
+        import io
+
+        import main
+
+        self.metaculus.posts_page = {"next": None, "previous": None, "results": [binary_post(1)]}
+        self.set_env(
+            GLASS_EARTH_PARITY="true",
+            GLASS_EARTH_ENSEMBLE_SIZE="3",
+            OPENROUTER_API_KEY="sk-or-synthetic-key",
+            GLASS_EARTH_SIDE_ALLOWANCE_USD="4.00",
+        )
+        self.fakes.single_answer = yes(64)
+        with contextlib.redirect_stdout(io.StringIO()) as console:
+            [report] = main.run(["--mode", "test_questions", "--dry-run", "--daily-cap-usd", "9.00"])
+        self.assertEqual(report.prediction, 0.64)
+        self.assertIn(f"Parity: {CLASH}.", console.getvalue())
+        self.assertNotIn("Parity: on (GLASS_EARTH_PARITY)", console.getvalue())
+        # Once: the run raises it, and the bot it builds has parity off already.
+        self.assertEqual(
+            [(line["kind"], line["level"], line["detail"]) for line in self.read_jsonl("forecasts/dry_run/alerts.jsonl")],
+            [("setting_ignored", "warning", CLASH)],
+        )
+        # A run off GitHub Actions books in the ignored log (spend.spend_log_paths).
+        made = Counter(line["purpose"] for line in self.read_jsonl("forecasts/dry_run/spend.jsonl") if line["event"] == "model_call")
+        self.assertEqual((made["forecaster"], made[parity.FORECASTER_PURPOSE], made[parity.OLD_FORECAST_PURPOSE]), (3, 0, 0))
+        self.assertTrue(all("parity" not in line for line in self.read_jsonl("forecasts/dry_run/ledger.jsonl")))
+
+    def test_ruling_17_on_github_actions_the_alert_is_a_warning_line(self):
+        from alerts import AlertBook
+
+        said = []
+        book = AlertBook(run_mode="tournament", github_actions=True, out=said.append, clock=self.now)
+        book.add("setting_ignored", detail=parity.fit_to_ensemble(parity.ParitySettings(on=True), 3, "GLASS_EARTH_ENSEMBLE_SIZE")[1])
+        self.assertEqual(said, [f"::warning title=A setting could not be used::Run: a setting could not be used: {CLASH}"])
 
 
 class Ruling14BothReservesTests(ParityTestCase):

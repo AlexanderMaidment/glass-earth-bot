@@ -106,6 +106,9 @@ has tests named for it in tests/test_parity_rulings.py):
     run and every tournament in the spend log (read_history).
 14. A low-value question holds back both reserves, their sum
     (room_after_reserves).
+17. Parity on beside an ensemble above one no longer stops the run: parity
+    is off for it, every question takes today's path, and a setting_ignored
+    alert says why (fit_to_ensemble).
 33. The draws are rested apart (spend.RESTED_APART): a failed draw never
     pauses today's single call to the same model, nor a failed single call
     the draws.
@@ -123,7 +126,7 @@ import json
 import logging
 import os
 import statistics
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -274,13 +277,23 @@ def settings_from_env(environ: Mapping[str, str] | None = None) -> ParitySetting
     )
 
 
-def check_ensemble(settings: ParitySettings, ensemble_size: int, ensemble_env: str) -> None:
-    """Parity is five draws beside today's single forecast, so it needs an ensemble of one."""
-    if settings.on and ensemble_size != 1:
-        raise ParitySettingError(
-            f"{PARITY_ENV} is on, and parity is five draws beside today's single forecast: "
-            f"{ensemble_env} must be 1 (or unset), not {ensemble_size}."
-        )
+def fit_to_ensemble(
+    settings: ParitySettings, ensemble_size: int, ensemble_env: str
+) -> tuple[ParitySettings, str | None]:
+    """
+    Parity is five draws beside today's single forecast, so it needs an
+    ensemble of one. With parity on and another ensemble size, parity is
+    off for the run and every question takes today's path; the second value
+    says so, for the run's alert (setting_ignored). (rule) Alex's ruling 17
+    of 20 Dec 2026: fall back to today's path and raise an alert. Otherwise
+    the settings come back as given, with None.
+    """
+    if not settings.on or ensemble_size == 1:
+        return settings, None
+    return replace(settings, on=False), (
+        f"{PARITY_ENV} is on, but {ensemble_env} is {ensemble_size}, not 1: parity is off in this run, "
+        "and every question takes today's path"
+    )
 
 
 def reasoning_request(effort: str) -> dict[str, Any]:

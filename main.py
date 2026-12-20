@@ -1153,12 +1153,20 @@ class GlassEarthBot(ForecastBot):
         # Parity (parity.py) and the AskNews source (asknews_source.py): both
         # off unless given or set in the environment, and then nothing below
         # is built and no question takes another path.
-        self.parity = parity_settings if parity_settings is not None else parity.settings_from_env()
+        # With an ensemble above one, parity is off and every question takes
+        # today's path, with an alert (ruling 17). run() has done this before
+        # it builds the bot, and said it.
+        self.parity, ensemble_clash = parity.fit_to_ensemble(
+            parity_settings if parity_settings is not None else parity.settings_from_env(),
+            self.ensemble_size,
+            ENSEMBLE_SIZE_ENV,
+        )
+        if ensemble_clash is not None:
+            self.alerts.add("setting_ignored", detail=ensemble_clash)
         self._parity_llm: MeteredLlm | None = None
         self._parity_notes: dict[int, dict[str, Any]] = {}
         self._parity_history: parity.History | None = None
         self._parity_done: set[int] = set()
-        parity.check_ensemble(self.parity, self.ensemble_size, ENSEMBLE_SIZE_ENV)
         if self.parity.on:
             # One try a draw: a draw that fails is dropped, not made again,
             # also after a dropped connection (no retry_waits, whatever
@@ -4549,9 +4557,13 @@ def run(
         p2_floor = p2.p2_even_floor_from_env() if p2_mode != "off" else None
         # P2's shadow allowance: read only while the switch is at shadow.
         p2_allowance = p2.p2_shadow_allowance_from_env() if p2_mode == "shadow" else None
-        # Parity and the AskNews source (parity.py, asknews_source.py): off unless set.
-        parity_settings = parity.settings_from_env()
-        parity.check_ensemble(parity_settings, ensemble_size, ENSEMBLE_SIZE_ENV)
+        # Parity and the AskNews source (parity.py, asknews_source.py): off
+        # unless set. Parity on beside an ensemble above one does not stop the
+        # run: parity is off for it, said below and raised as an alert once
+        # the alert book exists (ruling 17).
+        parity_settings, ensemble_clash = parity.fit_to_ensemble(
+            parity.settings_from_env(), ensemble_size, ENSEMBLE_SIZE_ENV
+        )
         asknews_settings = asknews_source.settings_from_env()
     except ValueError as error:
         raise SystemExit(f"Stopped before forecasting: {error}") from error
@@ -4573,6 +4585,8 @@ def run(
     # Said only when on, so a run with both off shows what it always did.
     if parity_settings.on:
         show(parity_settings.describe())
+    if ensemble_clash is not None:
+        show(f"Parity: {ensemble_clash}.")
     if asknews_settings.on:
         show(asknews_settings.describe())
     show(describe_season(season, pulse_on))
@@ -4621,6 +4635,8 @@ def run(
         # The bot's clock, so that a once-a-day alert keeps the bot's day.
         clock=_utc_now,
     )
+    if ensemble_clash is not None:
+        alert_book.add("setting_ignored", detail=ensemble_clash)
     # A spend-log line that cannot be read no longer stops the run (spend.py):
     # it is skipped, counted against today's cap if it could be today's, and
     # said here so that it gets fixed.
