@@ -1,18 +1,30 @@
 """
-Parity measurement for ruling 33: Alex's yes of 20 Dec 2026 is "one paid
-measurement for 33, at most 20 Opus 5.5 draws at max effort and 5 USD in
-total, on saved fixtures, nothing posted, booked in spend.jsonl" (rule). It
-measures how parity's draws fail, what they cost and how long they take,
-before parity goes on. It keeps no forecast value.
+Parity measurement 2. (rule) Alex's ruling 7 of 21 Dec 2026: "Yes: a second
+paid measurement once 4 to 6 are built, at most 20 draws and 5 USD, the same
+fixtures, nothing posted. Report the cost per draw, how many hit the limit,
+and the cost of a 60-question day at 3 draws and at 5." It measures what
+parity's draws cost, how many end at their token limit and how long they
+take, as his rulings 4 to 6 of that day built them. It keeps no forecast
+value. scripts/parity_measure_report.py reads its result and prints what he
+asked for.
+
+The first measurement (ruling 33, 20 Dec 2026) booked under the label
+parity_measure (FIRST_LABEL): 20 draws and US$2.9721 (m), which is every
+draw it was allowed. This one has limits of its own, so it books under a
+label of its own (LABEL), and the first one's lines count toward neither.
 
 Each draw is parity's own draw (GlassEarthBot._parity_draw), as a live draw
-makes it: the parity model at its highest reasoning setting, the bot's
-max_tokens for a draw, a 300 s timeout, one try, in its own task, with its
-parsing, and the draws' own rest (spend.RESTED_APART). Every call goes
-through MeteredLlm into a spend log, as the bot books, with run_mode
-parity_measure (LABEL), purpose parity_forecaster and dry_run true.
+makes it, and nothing of its request is set in this script: the parity
+model, its reasoning effort (parity.DRAW_EFFORT), its token limit
+(main.PARITY_DRAW_MAX_TOKENS), the 300 s timeout, the one try, the parsing
+and the drop of a reply that ends at its limit or holds no answer text
+(ruling 5) are the bot's own, in the bot this script builds. Each draw runs
+in its own task. Every call goes through MeteredLlm into a spend log, as the
+bot books, with run_mode LABEL, purpose parity_forecaster and dry_run true.
 parity.read_history leaves dry-run lines out, so these never count as a
-forecast day.
+forecast day. The draws are made one at a time and not through
+parity.run_draws, so neither a question's cap nor the failed draws' quarter
+(ruling 8) ends a measurement: its own limits do.
 
 The questions are saved fixtures of this repository, none under forecasts/:
 binary 990001 (tests/fixtures/shadow/smoke_cards.json), binary 6001 (post
@@ -27,19 +39,22 @@ about half are each type however early the run stops (20 draws: 10 binary,
 Hard limits, in code (rule):
 - at most MAX_DRAWS draws to the parity model and MAX_USD booked, counted
   over every run booked under LABEL in the spend log. A paid run books in
-  one log only, forecasts/dry_run/spend.jsonl, where a local bot run books,
-  in the main checkout of this clone, whichever of its worktrees the run
-  starts from (paid_spend_log). A paid run given any other --spend-log is
-  refused before any call;
-- before each draw, what is booked under LABEL plus that draw's worst case
-  (the bot's own worst case for a forecast and its parsing) must stay within
-  the limit, or the run stops;
+  one log only, forecasts/dry_run/spend.jsonl, where a local bot run books
+  and which git ignores, in the main checkout of this clone, whichever of
+  its worktrees the run starts from (paid_spend_log). A paid run given any
+  other --spend-log is refused before any call;
+- no draw starts unless what is booked under LABEL, the worst cases of the
+  calls in flight and that draw's own worst case (the bot's own worst case
+  for a forecast and its parsing) stay within the limit: the run stops
+  there (stop_before);
 - the meter refuses any call that could take what is booked under LABEL,
   with what is in flight, past the limit (MeasureMeter). Its daily cap is the
-  limit too, and it counts every line of the UTC day in that log. With that
-  cap the draws are rested when their last call failed and failed draws have
-  booked 25% of it, as the bot rests its draws (spend.FAILED_CALL_SHARE,
-  spend.rest_group); a rest stops the run.
+  limit too, and it counts every line of the UTC day in that log. The
+  measurement's stop for a model that is down: the draws are rested when
+  their last call failed and failed calls have booked 25% of that cap
+  (spend.FAILED_CALL_SHARE, SpendMeter.rest_state_by_share), and a rest
+  stops the run. A reply dropped at its limit is an answered call and never
+  counts there.
 
 Without --paid every model is a fake (tests/support.py: no network, no
 money) and the spend log goes beside --out. With --paid the calls are real:
@@ -57,14 +72,23 @@ From the top folder of this checkout, on fakes:
 Paid, with Alex's yes only:
 
     <bot venv python> scripts\\parity_measure.py --paid --env-file <bot checkout>\\.env
-        --out <folder>\\parity_measure.json
+        --out <folder>\\parity_measure_2.json
 
-The JSON in --out is written again after every draw. Per draw: question ID,
-type, ok, failed or refused, the failure kind (timeout, length, unparsed,
-api_error, other), tokens in, out and for reasoning when reported, what was
-booked, and seconds. Then totals and the failure rate. Exit code 0: every
-planned draw was made. 1: a limit, a refusal, an error or an interruption
-stopped the run early. 2: refused to start; nothing was called.
+Then, for either:
+
+    <bot venv python> scripts\\parity_measure_report.py <that JSON>
+
+The JSON in --out is written again after every draw. Per draw: the
+fixture's question ID (fixture_id), its type, ok, failed or refused, the
+failure kind (timeout, length, unparsed, api_error, other), why the reply
+ended (finish_reason), whether it ended at its token limit (at_limit) and
+whether the bot dropped it for that (dropped), tokens in, out and for
+reasoning when reported, what was booked in US$, and seconds. Never a
+forecast value. Then totals and the failure rate. With each fixture: the
+worst cases the bot's gate would use for one of its draws and for today's
+single forecast, which the report needs. Exit code 0: every planned draw
+was made. 1: a limit, a refusal, an error or an interruption stopped the
+run early. 2: refused to start; nothing was called.
 """
 
 from __future__ import annotations
@@ -114,7 +138,7 @@ from forecasting_tools.ai_models import general_llm  # noqa: E402
 import parity  # noqa: E402
 import spend  # noqa: E402
 from alerts import AlertBook  # noqa: E402
-from metered_llm import CutOffAtLimit, NoAnswerText, is_empty_answer  # noqa: E402
+from metered_llm import CutOffAtLimit, NoAnswerText, ended_at_limit, is_empty_answer  # noqa: E402
 from spend import (  # noqa: E402
     ZERO,
     ModelRested,
@@ -127,9 +151,13 @@ from spend import (  # noqa: E402
     to_decimal,
 )
 
-# The label on every spend line of the measurement (its run_mode).
-LABEL = "parity_measure"
-# (rule) "at most 20 Opus 5.5 draws at max effort and 5 USD in total".
+# The label on every spend line of this measurement (its run_mode), and what
+# its limits are counted over.
+LABEL = "parity_measure_2"
+# The first measurement's label (20 Dec 2026). Its lines stay where they are
+# and count toward neither limit of this one.
+FIRST_LABEL = "parity_measure"
+# (rule) "at most 20 draws and 5 USD" (ruling 7 of 21 Dec 2026).
 MAX_DRAWS = 20
 MAX_USD = Decimal("5.00")
 KEY_NAME = "OPENROUTER_API_KEY"
@@ -392,6 +420,33 @@ def draw_worst_case(bot: bot_main.GlassEarthBot, question: MetaculusQuestion) ->
     return bot._forecast_worst(question, bot.parity.model, bot_main.PARITY_DRAW_MAX_TOKENS)
 
 
+def single_worst_case(bot: bot_main.GlassEarthBot, question: MetaculusQuestion) -> Decimal:
+    """
+    Today's single forecast with its parsing at its worst case, as the bot
+    counts it when it plans a question (GlassEarthBot._parity_plan_for): the
+    default forecaster at today's token limit. No such call is made here;
+    the report needs the figure for the room the gate keeps (ruling 6).
+    """
+    return bot._forecast_worst(question, bot_main.DEFAULT_FORECASTER, bot_main.FORECASTER_MAX_TOKENS)
+
+
+def stop_before(totals: LabelTotals, in_flight: Decimal, worst: Decimal, limit: Decimal) -> str | None:
+    """
+    Why the next draw may not start, or None when it may. (rule) "at most 20
+    draws and 5 USD": no draw starts once MAX_DRAWS are booked under LABEL,
+    nor when what is booked under LABEL, the worst cases of the calls in
+    flight and this draw's own worst case would pass the limit. A spend log
+    with a line that cannot be read stops the run too: its count is unknown.
+    """
+    if totals.unreadable:
+        return "unreadable spend log"
+    if totals.draws >= MAX_DRAWS:
+        return "draw limit"
+    if totals.booked + in_flight + worst > limit:
+        return "money limit"
+    return None
+
+
 # ------------------------------------------------------------------ watching the calls
 
 # The calls of the draw running now: set in its task, so its parsing is seen too.
@@ -402,15 +457,22 @@ def _count(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
-def response_facts(response: Any) -> dict[str, Any]:
-    """What the measurement keeps of a reply: why it ended and its tokens. Never its text."""
+def response_facts(response: Any, max_tokens: Any = None) -> dict[str, Any]:
+    """
+    What the measurement keeps of a reply: why it ended, whether that was at
+    the request's token limit as the bot tells it (metered_llm.ended_at_limit),
+    and its tokens. Never its text.
+    """
     facts: dict[str, Any] = {
         "finish_reason": None,
+        "at_limit": None,
         "input_tokens": None,
         "output_tokens": None,
         "reasoning_tokens": None,
         "empty_answer": None,
     }
+    if isinstance(max_tokens, int) and not isinstance(max_tokens, bool):
+        facts["at_limit"] = ended_at_limit(response, max_tokens)
     try:
         reason = response.choices[0].finish_reason
         facts["finish_reason"] = reason if isinstance(reason, str) else None
@@ -440,6 +502,7 @@ def observe(inner: Callable[..., Any], draw_model: str) -> Callable[..., Any]:
             "error_type": None,
             "timeout": False,
             "finish_reason": None,
+            "at_limit": None,
             "input_tokens": None,
             "output_tokens": None,
             "reasoning_tokens": None,
@@ -453,7 +516,7 @@ def observe(inner: Callable[..., Any], draw_model: str) -> Callable[..., Any]:
             record["timeout"] = bot_main._caused_by(error, TIMEOUTS)
             raise
         else:
-            record.update(response_facts(response))
+            record.update(response_facts(response, kwargs.get("max_tokens")))
             return response
         finally:
             record["seconds"] = loop.time() - started
@@ -477,7 +540,8 @@ def judge(error: BaseException | None, calls: list[dict[str, Any]]) -> dict[str,
     call ended at its token limit: the bot drops such a draw whatever it
     wrote, ruling 5 of 21 Dec 2026), unparsed (an answer came back that
     could not be read, or a reply with no answer text), other (an error
-    before any model call).
+    before any model call). at_limit is what the reply itself shows, dropped
+    is what the bot did with it (CutOffAtLimit): since ruling 5 the two agree.
     """
     draw_calls = [call for call in calls if call["role"] == "draw"]
     call = draw_calls[0] if draw_calls else None
@@ -489,6 +553,8 @@ def judge(error: BaseException | None, calls: list[dict[str, Any]]) -> dict[str,
         "refused_by": None,
         "draw_call_made": call is not None,
         "finish_reason": call["finish_reason"] if call else None,
+        "at_limit": call["at_limit"] if call else None,
+        "dropped": error is not None and bot_main._caused_by(error, CutOffAtLimit),
         "empty_answer": call["empty_answer"] if call else None,
         "input_tokens": call["input_tokens"] if call else None,
         "output_tokens": call["output_tokens"] if call else None,
@@ -642,7 +708,7 @@ class Settings:
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Parity measurement for ruling 33: parity's draws on saved fixtures, nothing posted."
+        description="Parity measurement 2 (ruling 7 of 21 Dec 2026): parity's draws on saved fixtures, nothing posted."
     )
     parser.add_argument("--paid", action="store_true", help="real model calls; only with Alex's named yes")
     parser.add_argument("--env-file", type=Path, default=None, help=f"with --paid: the bot's .env; only {KEY_NAME} is read")
@@ -784,6 +850,9 @@ def summarize(draws: list[dict[str, Any]], *, planned: int, booked_before: Decim
         "refused": sum(1 for row in draws if row["outcome"] == "refused"),
         "failure_rate": round(len(failed) / judged, 4) if judged else None,
         "failures": {kind: sum(1 for row in failed if row["failure"] == kind) for kind in FAILURE_KINDS},
+        # Replies that ended at their token limit, and those the bot dropped for it (ruling 5).
+        "ended_at_limit": sum(1 for row in draws if row["at_limit"]),
+        "dropped_at_limit": sum(1 for row in draws if row["dropped"]),
         "ok_that_hit_max_tokens": sum(1 for row in ok if row["finish_reason"] == "length"),
         "booked_usd": money_text(booked),
         "booked_under_label_usd": money_text(booked_after),
@@ -853,20 +922,21 @@ async def measure(
         for index, question_id in enumerate(plan, start=1):
             item = inputs[question_id]
             totals = label_totals(settings.spend_log, draw_key)
-            if totals.unreadable:
-                stopped_by = "unreadable spend log"
-                say(f"Stopped before draw {index}: the spend log has a line that cannot be read.")
-                break
-            if totals.draws >= MAX_DRAWS:
-                stopped_by = "draw limit"
-                say(f"Stopped before draw {index}: {totals.draws} draws are booked under {LABEL}, the limit is {MAX_DRAWS}.")
-                break
             worst = draw_worst_case(bot, item.question)
-            if totals.booked + worst > settings.limit:
-                stopped_by = "money limit"
+            in_flight = bot.meter.in_flight
+            stopped_by = stop_before(totals, in_flight, worst, settings.limit)
+            if stopped_by is not None:
                 say(
-                    f"Stopped before draw {index}: US${money_display(totals.booked)} booked under {LABEL} plus this "
-                    f"draw's worst case US${money_display(worst)} would pass US${money_display(settings.limit)}."
+                    f"Stopped before draw {index}: "
+                    + {
+                        "unreadable spend log": "the spend log has a line that cannot be read.",
+                        "draw limit": f"{totals.draws} draws are booked under {LABEL}, the limit is {MAX_DRAWS}.",
+                        "money limit": (
+                            f"US${money_display(totals.booked)} booked under {LABEL}, US${money_display(in_flight)} "
+                            f"in flight and this draw's worst case US${money_display(worst)} would pass "
+                            f"US${money_display(settings.limit)}."
+                        ),
+                    }[stopped_by]
                 )
                 break
             numbers[question_id] = numbers.get(question_id, 0) + 1
@@ -879,6 +949,8 @@ async def measure(
             draw_line = next((line for line in booked_lines if line.get("model") == draw_key), None)
             row: dict[str, Any] = {
                 "draw": index,
+                # The saved fixture the draw was made on, by its question ID.
+                "fixture_id": question_id,
                 "question_id": question_id,
                 "post_id": item.question.id_of_post,
                 "type": item.kind,
@@ -982,9 +1054,13 @@ def main(
         inputs = load_inputs()
         plan = schedule(settings.draws)
         record: dict[str, Any] = {
-            "what": "Parity measurement for ruling 33: parity's draws on saved fixtures, nothing posted.",
+            "what": (
+                "Parity measurement 2 (ruling 7 of 21 Dec 2026): parity's draws on saved fixtures, "
+                "nothing posted, no forecast value kept."
+            ),
             "paid": settings.paid,
             "label": LABEL,
+            "first_measurement_label": FIRST_LABEL,
             "code_commit": code_commit(),
             "model": bot.parity.model,
             "effort": bot.parity.effort,
@@ -997,6 +1073,12 @@ def main(
             },
             "booked_as": {"run_mode": LABEL, "purpose": parity.FORECASTER_PURPOSE, "dry_run": True},
             "rested_as": spend.rest_key(bot.parity.model, parity.FORECASTER_PURPOSE),
+            # What the bot's gate works with for a live question (parity.Gate), for the report.
+            "gate": {
+                "question_cap_usd": money_text(bot.parity.max_usd),
+                "draws_a_question": parity.DRAWS,
+                "draws_needed": parity.MIN_DRAWS,
+            },
             "limits": {
                 "draws": MAX_DRAWS,
                 "usd": money_text(settings.limit),
@@ -1011,6 +1093,7 @@ def main(
                     "fixture": item.fixture.relative_to(ROOT).as_posix(),
                     "draws_planned": plan.count(question_id),
                     "worst_case_usd": money_text(draw_worst_case(bot, item.question)),
+                    "single_forecast_worst_case_usd": money_text(single_worst_case(bot, item.question)),
                 }
                 for question_id, item in inputs.items()
             ],

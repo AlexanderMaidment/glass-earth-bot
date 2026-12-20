@@ -1,16 +1,20 @@
 """
-The parity measurement for ruling 33 (scripts/parity_measure.py), on fakes
-only: no network, no real clock, no money, no key. Pinned here: each draw is
-a live parity draw; the limits of the rule (20 draws, US$5.00) and the money
-stop before each draw; the booking lines; the failure kinds; the key read
-from an env file alone and never shown; nothing posted; no forecast value
-kept; the guards that keep litellm from reading a .env file at import.
+Parity measurement 2 (scripts/parity_measure.py; Alex's ruling 7 of 21 Dec
+2026), on fakes only: no network, no real clock, no money, no key. Pinned
+here: each draw is a live parity draw, its settings the bot's own and not
+copied; the limits of the rule (20 draws, US$5.00), counted under the second
+measurement's own label, and the money stop before each draw, on worst
+cases and with what is in flight; the booking lines; the failure kinds and
+the replies that end at the limit; the key read from an env file alone and
+never shown; nothing posted; no forecast value kept; the guards that keep
+litellm from reading a .env file at import.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import importlib.util
 import io
 import json
@@ -35,6 +39,7 @@ from forecasting_tools.ai_models import general_llm
 from litellm import ModelResponse
 from litellm.types.utils import Choices, CompletionTokensDetailsWrapper, Message, Usage
 
+import main as bot_main
 import parity
 import spend
 from spend import ModelRested, SpendCapReached
@@ -55,14 +60,16 @@ NOW = datetime(2026, 12, 20, 6, 0, tzinfo=timezone.utc)
 DRAW_MODEL = "openrouter/anthropic/claude-opus-5.5"
 DRAW_KEY = "anthropic/claude-opus-5.5"
 PARSER_KEY = "openai/gpt-6-luna"
-LABEL = "parity_measure"
+LABEL = "parity_measure_2"
+# The first measurement's label (20 Dec 2026): its lines count toward neither limit of the second.
+FIRST_LABEL = "parity_measure"
 # Not shaped like a real key (tests/test_safety.py).
 FAKE_KEY = "SYNTHETIC-openrouter-key-for-tests-only"
 ROW_KEYS = {
-    "draw", "question_id", "post_id", "type", "outcome", "failure", "stage", "error_type", "refused_by",
-    "draw_call_made", "finish_reason", "empty_answer", "input_tokens", "output_tokens", "reasoning_tokens",
-    "parser_calls", "draw_call_seconds", "worst_case_usd", "booked_under_label_before_usd", "booked_usd",
-    "draw_call_booked_usd", "draw_call_cost_source", "seconds",
+    "draw", "fixture_id", "question_id", "post_id", "type", "outcome", "failure", "stage", "error_type",
+    "refused_by", "draw_call_made", "finish_reason", "at_limit", "dropped", "empty_answer", "input_tokens",
+    "output_tokens", "reasoning_tokens", "parser_calls", "draw_call_seconds", "worst_case_usd",
+    "booked_under_label_before_usd", "booked_usd", "draw_call_booked_usd", "draw_call_cost_source", "seconds",
 }
 
 
@@ -341,6 +348,33 @@ class TheDrawsTest(MeasureTestCase):
             "extra_body": {"reasoning": {"effort": "high"}},
         })
 
+    def test_the_draws_settings_are_the_bots_own_and_not_copied(self):
+        # Rulings 4 and 5 of 21 Dec 2026 live in the bot. The script holds no token limit and no
+        # effort of its own, so a change there reaches the measurement with no edit here.
+        source = SCRIPT.read_text(encoding="utf-8")
+        for copied in ("16000", "16_000", '"high"', "'high'", "reasoning_request", "DRAW_EFFORT["):
+            self.assertNotIn(copied, source)
+        self.assertEqual(self.run_measure("--draws", "1"), 0)
+        result = self.result()
+        self.assertEqual(result["request"]["max_tokens"], bot_main.PARITY_DRAW_MAX_TOKENS)
+        self.assertEqual(result["effort"], parity.DRAW_EFFORT[parity.DEFAULT_MODEL])
+        self.assertEqual(result["request"]["extra_body"], parity.reasoning_request(result["effort"])["extra_body"])
+
+        # With another limit and another effort in the bot, the measurement's request follows.
+        @dataclasses.dataclass(frozen=True)
+        class OtherSettings(parity.ParitySettings):
+            effort: str = "medium"
+
+        with mock.patch.object(bot_main, "PARITY_DRAW_MAX_TOKENS", 12345), mock.patch.object(
+            parity, "ParitySettings", OtherSettings
+        ):
+            self.assertEqual(self.run_measure("--draws", "1", out="run/other.json", spend_log="run/other.jsonl"), 0)
+        other = self.result("run/other.json")
+        self.assertEqual((other["request"]["max_tokens"], other["effort"]), (12345, "medium"))
+        self.assertEqual(other["request"]["extra_body"], {"reasoning": {"effort": "medium"}})
+        sent = self.fake.of("draw")[-1]["kwargs"]
+        self.assertEqual((sent["max_tokens"], sent["extra_body"]), (12345, {"reasoning": {"effort": "medium"}}))
+
     def test_the_booking_lines(self):
         self.assertEqual(self.run_measure("--draws", "3"), 0)
         lines = self.read_jsonl("run/spend.jsonl")
@@ -365,6 +399,25 @@ class TheDrawsTest(MeasureTestCase):
         self.assertEqual(Decimal(result["totals"]["booked_under_label_usd"]), total(lines, run_mode=LABEL))
         self.assertEqual(result["booked_as"], {"run_mode": LABEL, "purpose": "parity_forecaster", "dry_run": True})
 
+    def test_the_result_holds_the_gate_s_figures_for_the_report(self):
+        # What the bot's gate works with for a live question, by the bot's own count: the question's cap,
+        # and for each fixture the worst case of a draw (at the draws' token limit) and of today's single
+        # forecast (at today's), which is the room kept before draws 4 and 5 (ruling 6 of 21 Dec 2026).
+        self.assertEqual(self.run_measure("--draws", "1"), 0)
+        result = self.result()
+        self.assertEqual(result["gate"], {"question_cap_usd": "0.80", "draws_a_question": 5, "draws_needed": 3})
+        self.set_env(GLASS_EARTH_PARITY="true")
+        live = self.make_bot(publish=False)
+        inputs = measure.load_inputs()
+        self.assertEqual([item["question_id"] for item in result["inputs"]], [990001, 6001, 6002])
+        for item in result["inputs"]:
+            question = inputs[item["question_id"]].question
+            draw = live._forecast_worst(question, live.parity.model, bot_main.PARITY_DRAW_MAX_TOKENS)
+            single = live._forecast_worst(question, bot_main.DEFAULT_FORECASTER, bot_main.FORECASTER_MAX_TOKENS)
+            self.assertEqual((Decimal(item["worst_case_usd"]), Decimal(item["single_forecast_worst_case_usd"])), (draw, single))
+            self.assertGreater(draw, single)
+            self.assertGreater(single, Decimal("0.20"))
+
     def test_failure_kinds_tokens_and_seconds(self):
         self.fake.plan = {
             1: {"error": litellm.Timeout(message="SYNTHETIC timeout", model=DRAW_MODEL, llm_provider="openrouter"), "seconds": 300},
@@ -376,8 +429,10 @@ class TheDrawsTest(MeasureTestCase):
             5: {"answer": "Reference class and base rate: SYNTHETIC.\nNo final answer given."},
             6: {"answer": ""},
             7: {"reasoning_tokens": 1200, "seconds": 30},
+            # It says it stopped by itself, and its output tokens reached the limit: dropped as well.
+            8: {"reasoning_tokens": bot_main.PARITY_DRAW_MAX_TOKENS},
         }
-        self.assertEqual(self.run_measure("--draws", "7"), 0, self.stdout)
+        self.assertEqual(self.run_measure("--draws", "8"), 0, self.stdout)
         result = self.result()
         rows = result["draws"]
         self.assertEqual(
@@ -390,8 +445,17 @@ class TheDrawsTest(MeasureTestCase):
                 ("failed", "unparsed", "parser", rows[4]["error_type"]),
                 ("failed", "unparsed", "draw", "NoAnswerText"),
                 ("ok", None, None, None),
+                ("failed", "length", "draw", "CutOffAtLimit"),
             ],
         )
+        # What the reply shows (at_limit) and what the bot did with it (dropped): no reply, no answer.
+        self.assertEqual([row["at_limit"] for row in rows], [None, None, True, True, False, False, False, True])
+        self.assertEqual([row["dropped"] for row in rows], [False, False, True, True, False, False, False, True])
+        self.assertEqual([row["fixture_id"] for row in rows], [990001, 6002, 6001, 6002, 990001, 6002, 6001, 6002])
+        self.assertEqual([row["fixture_id"] for row in rows], [row["question_id"] for row in rows])
+        rows, last = rows[:7], rows[7]
+        self.assertEqual((last["finish_reason"], last["parser_calls"]), ("stop", 0))
+        self.assertGreaterEqual(last["output_tokens"], bot_main.PARITY_DRAW_MAX_TOKENS)
         self.assertEqual([row["type"] for row in rows], ["binary", "multiple_choice"] * 3 + ["binary"])
         self.assertEqual([row["finish_reason"] for row in rows], [None, None, "length", "length", "stop", "stop", "stop"])
         self.assertEqual([row["reasoning_tokens"] for row in rows], [None, None, 9000, 3210, None, None, 1200])
@@ -407,11 +471,14 @@ class TheDrawsTest(MeasureTestCase):
         self.assertEqual(rows[0]["booked_usd"], first["cap_basis_usd"])
         self.assertTrue(all(row["draw_call_made"] for row in rows))
         totals = result["totals"]
-        self.assertEqual(totals["failures"], {"timeout": 1, "length": 2, "unparsed": 2, "api_error": 1, "other": 0})
-        self.assertEqual((totals["ok"], totals["failed"], totals["failure_rate"]), (1, 6, 0.8571))
+        self.assertEqual(totals["failures"], {"timeout": 1, "length": 3, "unparsed": 2, "api_error": 1, "other": 0})
+        self.assertEqual((totals["ok"], totals["failed"], totals["failure_rate"]), (1, 7, 0.875))
         # No draw that hit the limit is read any more.
-        self.assertEqual(totals["ok_that_hit_max_tokens"], 0)
-        self.assertEqual((totals["reasoning_tokens"], totals["reasoning_tokens_reported_by_draws"]), (13410, 3))
+        self.assertEqual((totals["ended_at_limit"], totals["dropped_at_limit"], totals["ok_that_hit_max_tokens"]), (3, 3, 0))
+        self.assertEqual(
+            (totals["reasoning_tokens"], totals["reasoning_tokens_reported_by_draws"]),
+            (13410 + bot_main.PARITY_DRAW_MAX_TOKENS, 4),
+        )
         self.assertEqual(totals["by_type"]["binary"], {"made": 4, "ok": 1, "failed": 3})
         self.assertIn("failed (timeout at the draw, Timeout) in 300.0 s", self.stdout)
 
@@ -467,7 +534,28 @@ class TheLimitsTest(MeasureTestCase):
         self.assertEqual(len(self.fake.of("draw")), 2)
         lines = self.read_jsonl("run/spend.jsonl")
         self.assertEqual(sum(1 for line in lines if line["run_mode"] == LABEL and line["model"] == DRAW_KEY), 20)
-        self.assertIn("Stopped before draw 3: 20 draws are booked under parity_measure, the limit is 20.", self.stdout)
+        self.assertIn(f"Stopped before draw 3: 20 draws are booked under {LABEL}, the limit is 20.", self.stdout)
+
+    def test_the_first_measurement_s_lines_count_toward_neither_limit(self):
+        # (rule) Ruling 7 of 21 Dec 2026 gives the second measurement 20 draws and US$5.00 of its own.
+        # The first booked 20 draws and US$2.9721 (m) on 20 Dec under its own label, in the same log.
+        self.assertEqual((measure.LABEL, measure.FIRST_LABEL), ("parity_measure_2", "parity_measure"))
+        write_log(
+            [booked_line(day="2026-12-19", run_mode=FIRST_LABEL, cost="0.1482") for _ in range(20)]
+            + [booked_line(day="2026-12-19", run_mode=FIRST_LABEL, model=PARSER_KEY, cost="0.0002") for _ in range(40)]
+        )
+        totals = measure.label_totals(Path("run/spend.jsonl"), DRAW_KEY)
+        self.assertEqual((totals.draws, totals.booked, totals.unreadable), (0, Decimal("0"), 0))
+        self.assertEqual(self.run_measure(), 0, self.stdout)
+        result = self.result()
+        self.assertEqual((result["draws_under_label_before"], result["booked_under_label_before_usd"]), (0, "0"))
+        self.assertEqual((result["totals"]["draws_made"], result["stopped_by"]), (20, None))
+        self.assertEqual((result["label"], result["first_measurement_label"]), (LABEL, FIRST_LABEL))
+        lines = self.read_jsonl("run/spend.jsonl")
+        self.assertEqual(Counter(line["run_mode"] for line in lines), {FIRST_LABEL: 60, LABEL: 60})
+        # A second run of the second measurement counts the first run's twenty: it makes no call.
+        self.assertEqual(self.run_measure(out="run/again.json"), 1)
+        self.assertEqual((self.result("run/again.json")["stopped_by"], len(self.fake.of("draw"))), ("draw limit", 20))
 
     def test_the_money_stop_before_each_draw(self):
         # One earlier draw booked US$4.30 the day before: the limit counts every day.
@@ -489,6 +577,51 @@ class TheLimitsTest(MeasureTestCase):
         self.assertEqual(Decimal(result["totals"]["booked_under_label_usd"]), booked)
         self.assertIn("would pass US$5.0000", self.stdout)
         self.assertEqual(len(self.fake.of("draw")), 2)
+
+    def test_no_draw_starts_if_booked_in_flight_and_its_worst_case_would_pass_the_limit(self):
+        totals = measure.LabelTotals(draws=3, booked=Decimal("4.00"), unreadable=0)
+        limit = Decimal("5.00")
+        # Booked 4.00: a draw of worst case 0.40 may start with 0.60 in flight, and not with a cent more.
+        self.assertIsNone(measure.stop_before(totals, Decimal("0.60"), Decimal("0.40"), limit))
+        self.assertEqual(measure.stop_before(totals, Decimal("0.61"), Decimal("0.40"), limit), "money limit")
+        self.assertEqual(measure.stop_before(totals, Decimal("0"), Decimal("1.01"), limit), "money limit")
+        self.assertIsNone(measure.stop_before(totals, Decimal("0"), Decimal("1.00"), limit))
+        twenty = measure.LabelTotals(draws=20, booked=Decimal("1.00"), unreadable=0)
+        self.assertEqual(measure.stop_before(twenty, Decimal("0"), Decimal("0.40"), limit), "draw limit")
+        broken = measure.LabelTotals(draws=0, booked=Decimal("0"), unreadable=1)
+        self.assertEqual(measure.stop_before(broken, Decimal("0"), Decimal("0.40"), limit), "unreadable spend log")
+
+    def test_the_money_stop_counts_what_is_in_flight(self):
+        # During draw 1 a call of US$4.70 at its worst case starts and stays in flight. Almost nothing
+        # is booked, yet draw 2 does not start: 4.70 in flight and its own worst case would pass US$5.00.
+        meters: list[Any] = []
+        held: list[Any] = []
+        real = measure.MeasureMeter
+
+        def capture(**given: Any) -> Any:
+            meters.append(real(**given))
+            return meters[-1]
+
+        def during() -> None:
+            if not held and len(self.fake.of("parse")) == 2:
+                held.append(meters[0].reserve_call(Decimal("4.70"), DRAW_MODEL, "parity_forecaster"))
+
+        self.fake.during = during
+        with mock.patch.object(measure, "MeasureMeter", capture):
+            self.assertEqual(self.run_measure(), 1)
+        self.assertEqual(len(held), 1)
+        result = self.result()
+        self.assertEqual((result["stopped_by"], len(result["draws"]), result["draws"][0]["outcome"]), ("money limit", 1, "ok"))
+        self.assertEqual(len(self.fake.of("draw")), 1)
+        booked = total(self.read_jsonl("run/spend.jsonl"), run_mode=LABEL)
+        worst = Decimal(next(item["worst_case_usd"] for item in result["inputs"] if item["question_id"] == 6002))
+        self.assertLess(booked + worst, Decimal("5.00"))
+        self.assertGreater(booked + Decimal("4.70") + worst, Decimal("5.00"))
+        self.assertIn(f"Stopped before draw 2: US${booked:.4f} booked under {LABEL}, US$4.7000 in flight and this", self.stdout)
+        self.assertIn("would pass US$5.0000", self.stdout)
+        # No refusal was needed: the draw never reached the meter.
+        self.assertEqual([line["event"] for line in self.read_jsonl("run/spend.jsonl")], ["model_call"] * 3)
+        meters[0].settle_failed(held[0], "SyntheticError")
 
     def test_a_lower_limit_counts_what_earlier_runs_booked(self):
         write_log([booked_line(day="2026-12-19", cost="0.90")])
