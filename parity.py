@@ -12,7 +12,10 @@ tokens (ruling 4 of 21 Dec 2026, below):
 - Binary: the median of the draws that were read, held between 1% and 99%.
 - Multiple choice: the mean of the draws' option vectors, rescaled to sum to
   1, with no option under 1% (the multiple choice guardrail's floor).
-- A draw that fails or cannot be read is dropped. With at least 3 of the 5
+- A draw that fails or cannot be read is dropped. So is a draw whose reply
+  ends at its token limit, whatever it wrote, and one whose reply has no
+  answer text: reasoning text is never read as an answer (ruling 5 of 21
+  Dec 2026, below). With at least 3 of the 5
   read, those are aggregated. With fewer, one more round makes only the
   draws still missing to reach 3. With fewer than 3 after that round, the
   question gets today's single call. Parity never skips a question.
@@ -134,6 +137,16 @@ for it in tests/test_parity_rulings_dec21.py):
    (DRAW_EFFORT, main.PARITY_DRAW_MAX_TOKENS). Only the draws change:
    today's single call keeps its 10,000 tokens and asks for no reasoning
    effort. Every worst case of a draw follows from the 16,000.
+5. A draw whose reply ends at the limit (its finish reason is "length", or
+   its output tokens reached the limit) is dropped: no value from it is
+   used anywhere, and it is never sent to the parsing. A reply with no
+   answer text is a failed draw too: forecasting-tools would answer from
+   its reasoning text, and for the draws that is blocked
+   (metered_llm.MeteredLlm, whole_answers_only). The call's money stays
+   booked. A dropped draw counts as a failed draw for the 3 of 5 rule, and
+   the run's line names it by its error type only (CutOffAtLimit,
+   NoAnswerText). Today's single call, posted or kept unposted, is read as
+   it always was.
 """
 
 from __future__ import annotations
@@ -631,8 +644,9 @@ def choose_plan(
 @dataclass
 class DrawResult:
     number: int
-    # "ok": read. "failed": the call failed or its answer could not be read.
-    # "not started": a limit left no room for it.
+    # "ok": read. "failed": the call failed, its reply ended at the token
+    # limit or held no answer text (ruling 5 of 21 Dec 2026), or its answer
+    # could not be read. "not started": a limit left no room for it.
     outcome: str
     # A failure's exception type or the limit's name only: a message can hold model output.
     error: str | None = None

@@ -16,6 +16,16 @@ Two guards on every call (L4):
 - An empty answer is logged and counted for its model (AnswerWatch). Three in
   a row from one model (EMPTY_ANSWER_ALERT_AFTER) raise the bot's alert; an
   answer with text starts the count again.
+
+One more, for a model built with whole_answers_only (parity's draws, and no
+other model): a reply that ended at its output limit, or that holds no answer
+text, is an error (CutOffAtLimit, NoAnswerText), raised after the call is
+booked, so its money stays booked and nothing of the reply is read. (rule)
+Alex's ruling 5 of 21 Dec 2026: "Drop draws that end at the limit. Never read
+cut-off reasoning as an answer." Without it, forecasting-tools answers from a
+reply's reasoning text when its answer is empty: on 20 Dec 2026 four paid
+draws that ended at their limit were read that way (m,
+research/bot/PARITY_MEASURE_2026-12-20.md in the desk).
 """
 
 from __future__ import annotations
@@ -68,6 +78,38 @@ def is_dropped_connection(error: BaseException) -> bool:
     if any(isinstance(e, (TimeoutError, openai.APITimeoutError, httpx.TimeoutException)) for e in chain):
         return False
     return any(isinstance(e, (openai.APIConnectionError, httpx.TransportError, ConnectionError)) for e in chain)
+
+
+class CutOffAtLimit(RuntimeError):
+    """A reply ended at its output limit, so nothing of it is used (MeteredLlm, whole_answers_only)."""
+
+
+class NoAnswerText(RuntimeError):
+    """A reply holds no answer text, and its reasoning text is not read as one (MeteredLlm, whole_answers_only)."""
+
+
+def ended_at_limit(response: Any, max_tokens: int) -> bool:
+    """
+    Whether a reply ended at its output limit: its finish reason says so
+    ("length"), or its output tokens, the thinking included, reached
+    max_tokens.
+    """
+    try:
+        if response.choices[0].finish_reason == "length":
+            return True
+    except (AttributeError, IndexError, TypeError):
+        pass
+    written = getattr(getattr(response, "usage", None), "completion_tokens", None)
+    return isinstance(written, int) and not isinstance(written, bool) and written >= max_tokens
+
+
+def has_answer_text(response: Any) -> bool:
+    """Whether a reply's own answer holds text. Its reasoning text does not count."""
+    try:
+        content = response.choices[0].message.content
+    except (AttributeError, IndexError, TypeError):
+        return False
+    return isinstance(content, str) and bool(content.strip())
 
 
 def is_empty_answer(response: Any) -> bool:
@@ -131,6 +173,7 @@ class MeteredLlm(GeneralLlm):
         search_context_tokens: int = 0,
         watch: AnswerWatch | None = None,
         retry_waits: tuple[float, ...] = (),
+        whole_answers_only: bool = False,
         **kwargs: Any,
     ) -> None:
         if max_tokens <= 0:
@@ -145,6 +188,9 @@ class MeteredLlm(GeneralLlm):
         self.watch = watch
         # Waits before each new try after a dropped connection; none: no new try.
         self.retry_waits = tuple(retry_waits)
+        # True: a reply cut off at the output limit, or with no answer text,
+        # is an error once it is booked (ruling 5 of 21 Dec 2026, at the top).
+        self.whole_answers_only = whole_answers_only
 
     @property
     def purpose(self) -> str:
@@ -187,4 +233,16 @@ class MeteredLlm(GeneralLlm):
             self.meter.settle(reservation, usage_from_response(response))
             if self.watch is not None:
                 self.watch.note(self.model, self.purpose, is_empty_answer(response))
+            if self.whole_answers_only:
+                # Booked above at what it cost. The messages hold no model output.
+                if ended_at_limit(response, self.max_output_tokens):
+                    raise CutOffAtLimit(
+                        f"{self.model} ({self.purpose}): the reply ended at its limit of "
+                        f"{self.max_output_tokens} output tokens, so it is not used"
+                    )
+                if not has_answer_text(response):
+                    raise NoAnswerText(
+                        f"{self.model} ({self.purpose}): the reply holds no answer text, "
+                        "and its reasoning text is not read as one"
+                    )
             return response

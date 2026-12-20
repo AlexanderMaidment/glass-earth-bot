@@ -318,7 +318,7 @@ class TheDrawsTest(MeasureTestCase):
         mine = measure.build_bot(self.meter(), self.now, Path("run/alerts.jsonl"))
         self.assertEqual(mine.parity, live.parity)
         self.assertEqual(mine.parity, parity.ParitySettings(on=True))
-        for name in ("model", "litellm_kwargs", "allowed_tries", "retry_waits", "max_output_tokens", "purpose"):
+        for name in ("model", "litellm_kwargs", "allowed_tries", "retry_waits", "max_output_tokens", "purpose", "whole_answers_only"):
             self.assertEqual(getattr(mine._parity_llm, name), getattr(live._parity_llm, name), name)
         kwargs = live._parity_llm.litellm_kwargs
         self.assertEqual(
@@ -371,12 +371,13 @@ class TheDrawsTest(MeasureTestCase):
             2: {"error": litellm.APIError(status_code=502, message="SYNTHETIC bad gateway", llm_provider="openrouter", model=DRAW_MODEL)},
             # Cut at max_tokens before its final answer.
             3: {"answer": "Reference class and base rate: SYNTHETIC.\nCurrent evidence: SYNTH", "finish_reason": "length", "reasoning_tokens": 9000},
-            # At max_tokens with its final answer: read, so ok.
+            # At max_tokens with its final answer: dropped all the same (ruling 5 of 21 Dec 2026).
             4: {"finish_reason": "length", "reasoning_tokens": 3210, "seconds": 42},
             5: {"answer": "Reference class and base rate: SYNTHETIC.\nNo final answer given."},
             6: {"answer": ""},
+            7: {"reasoning_tokens": 1200, "seconds": 30},
         }
-        self.assertEqual(self.run_measure("--draws", "6"), 0, self.stdout)
+        self.assertEqual(self.run_measure("--draws", "7"), 0, self.stdout)
         result = self.result()
         rows = result["draws"]
         self.assertEqual(
@@ -384,18 +385,21 @@ class TheDrawsTest(MeasureTestCase):
             [
                 ("failed", "timeout", "draw", "Timeout"),
                 ("failed", "api_error", "draw", "APIError"),
-                ("failed", "length", "draw", rows[2]["error_type"]),
-                ("ok", None, None, None),
+                ("failed", "length", "draw", "CutOffAtLimit"),
+                ("failed", "length", "draw", "CutOffAtLimit"),
                 ("failed", "unparsed", "parser", rows[4]["error_type"]),
-                ("failed", "unparsed", "draw", "RuntimeError"),
+                ("failed", "unparsed", "draw", "NoAnswerText"),
+                ("ok", None, None, None),
             ],
         )
-        self.assertEqual([row["type"] for row in rows], ["binary", "multiple_choice"] * 3)
-        self.assertEqual([row["finish_reason"] for row in rows], [None, None, "length", "length", "stop", "stop"])
-        self.assertEqual([row["reasoning_tokens"] for row in rows], [None, None, 9000, 3210, None, None])
+        self.assertEqual([row["type"] for row in rows], ["binary", "multiple_choice"] * 3 + ["binary"])
+        self.assertEqual([row["finish_reason"] for row in rows], [None, None, "length", "length", "stop", "stop", "stop"])
+        self.assertEqual([row["reasoning_tokens"] for row in rows], [None, None, 9000, 3210, None, None, 1200])
+        # A dropped draw's reply is not sent to the parsing.
+        self.assertEqual([row["parser_calls"] for row in rows[2:4]], [0, 0])
         self.assertTrue(rows[5]["empty_answer"])
         self.assertEqual((rows[0]["seconds"], rows[0]["draw_call_seconds"]), (300.0, 300.0))
-        self.assertEqual(rows[3]["draw_call_seconds"], 42.0)
+        self.assertEqual((rows[3]["draw_call_seconds"], rows[6]["draw_call_seconds"]), (42.0, 30.0))
         # A failed draw call is booked at its worst case, as the bot books one, and is a draw made.
         lines = self.read_jsonl("run/spend.jsonl")
         first = [line for line in lines if line["model"] == DRAW_KEY][0]
@@ -403,11 +407,12 @@ class TheDrawsTest(MeasureTestCase):
         self.assertEqual(rows[0]["booked_usd"], first["cap_basis_usd"])
         self.assertTrue(all(row["draw_call_made"] for row in rows))
         totals = result["totals"]
-        self.assertEqual(totals["failures"], {"timeout": 1, "length": 1, "unparsed": 2, "api_error": 1, "other": 0})
-        self.assertEqual((totals["ok"], totals["failed"], totals["failure_rate"]), (1, 5, 0.8333))
-        self.assertEqual(totals["ok_that_hit_max_tokens"], 1)
-        self.assertEqual((totals["reasoning_tokens"], totals["reasoning_tokens_reported_by_draws"]), (12210, 2))
-        self.assertEqual(totals["by_type"]["binary"], {"made": 3, "ok": 0, "failed": 3})
+        self.assertEqual(totals["failures"], {"timeout": 1, "length": 2, "unparsed": 2, "api_error": 1, "other": 0})
+        self.assertEqual((totals["ok"], totals["failed"], totals["failure_rate"]), (1, 6, 0.8571))
+        # No draw that hit the limit is read any more.
+        self.assertEqual(totals["ok_that_hit_max_tokens"], 0)
+        self.assertEqual((totals["reasoning_tokens"], totals["reasoning_tokens_reported_by_draws"]), (13410, 3))
+        self.assertEqual(totals["by_type"]["binary"], {"made": 4, "ok": 1, "failed": 3})
         self.assertIn("failed (timeout at the draw, Timeout) in 300.0 s", self.stdout)
 
     def test_judge_names_refusals_and_errors_before_any_call(self):

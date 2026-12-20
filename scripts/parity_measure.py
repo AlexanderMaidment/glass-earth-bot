@@ -114,7 +114,7 @@ from forecasting_tools.ai_models import general_llm  # noqa: E402
 import parity  # noqa: E402
 import spend  # noqa: E402
 from alerts import AlertBook  # noqa: E402
-from metered_llm import is_empty_answer  # noqa: E402
+from metered_llm import CutOffAtLimit, NoAnswerText, is_empty_answer  # noqa: E402
 from spend import (  # noqa: E402
     ZERO,
     ModelRested,
@@ -462,9 +462,10 @@ def judge(error: BaseException | None, calls: list[dict[str, Any]]) -> dict[str,
     """
     A draw's outcome from what it raised and its calls. Failure kinds:
     timeout and api_error at the draw call or the parsing, length (the draw
-    call ended at max_tokens and no forecast was read), unparsed (an answer
-    came back that could not be read, an empty one included), other (an
-    error before any model call).
+    call ended at its token limit: the bot drops such a draw whatever it
+    wrote, ruling 5 of 21 Dec 2026), unparsed (an answer came back that
+    could not be read, or a reply with no answer text), other (an error
+    before any model call).
     """
     draw_calls = [call for call in calls if call["role"] == "draw"]
     call = draw_calls[0] if draw_calls else None
@@ -497,14 +498,15 @@ def judge(error: BaseException | None, calls: list[dict[str, Any]]) -> dict[str,
         row.update(
             failure="timeout" if call["timeout"] else "api_error", stage="draw", error_type=call["error_type"]
         )
-    elif call["finish_reason"] == "length":
+    elif call["finish_reason"] == "length" or bot_main._caused_by(error, CutOffAtLimit):
         row.update(failure="length", stage="draw")
     elif bot_main._caused_by(error, TIMEOUTS):
         row.update(failure="timeout", stage="parser")
     elif bot_main._caused_by(error, API_ERRORS):
         row.update(failure="api_error", stage="parser")
     else:
-        row.update(failure="unparsed", stage="draw" if call["empty_answer"] else "parser")
+        no_answer = call["empty_answer"] or bot_main._caused_by(error, NoAnswerText)
+        row.update(failure="unparsed", stage="draw" if no_answer else "parser")
     return row
 
 

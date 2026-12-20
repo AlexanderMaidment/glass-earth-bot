@@ -22,6 +22,7 @@ import support  # noqa: F401  First: it blocks the network and keeps litellm on 
 
 import forecasting_tools.ai_models.general_llm as general_llm
 from forecasting_tools import BinaryQuestion, MultipleChoiceQuestion
+from litellm.types.utils import Message
 
 import parity
 from support import OfflineTestCase, SyntheticModels, prompt_text
@@ -113,6 +114,13 @@ class ParityModels:
         # answer text, or an exception its call raises.
         self.draw_answers: dict[int, Any] = {}
         self.single_answer: str | None = None
+        # How a reply ends, by a draw's number, and for every call of today's
+        # forecast (ruling 5 of 21 Dec 2026). Keys, each optional:
+        # finish_reason ("stop" unless given), output_tokens (the tokens the
+        # reply says it wrote), reasoning (the reply then has no answer text
+        # at all, and this text as its reasoning).
+        self.draw_endings: dict[int, dict[str, Any]] = {}
+        self.single_ending: dict[str, Any] = {}
         # By kind (research, summary, parser, draw, forecast): the cost each
         # call reports in US dollars, and the seconds it takes.
         self.costs: dict[str, str] = {}
@@ -152,7 +160,21 @@ class ParityModels:
                 self.running -= 1
         if kind in self.costs:
             response._hidden_params = {"additional_headers": {COST_HEADER: float(self.costs[kind])}}
+        ending = self.draw_endings.get(number) if kind == "draw" else self.single_ending if kind == "forecast" else None
+        if ending:
+            self._end(response, ending)
         return response
+
+    @staticmethod
+    def _end(response: Any, ending: dict[str, Any]) -> None:
+        reply = response.choices[0]
+        if "finish_reason" in ending:
+            reply.finish_reason = ending["finish_reason"]
+        if "output_tokens" in ending:
+            response.usage.completion_tokens = ending["output_tokens"]
+            response.usage.total_tokens = response.usage.prompt_tokens + ending["output_tokens"]
+        if "reasoning" in ending:
+            reply.message = Message(content=None, role="assistant", reasoning_content=ending["reasoning"])
 
     def _forecast_answer(self, model: str, prompt: str, n: int) -> str:
         kind, number = _call.get()

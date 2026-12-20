@@ -1175,7 +1175,9 @@ class GlassEarthBot(ForecastBot):
             # One try a draw: a draw that fails is dropped, not made again,
             # also after a dropped connection (no retry_waits, whatever
             # GLASS_EARTH_CONNECTION_RETRY says): the gate counts one worst
-            # case a draw (parity.Gate).
+            # case a draw (parity.Gate). A draw that ends at its token limit,
+            # or gives no answer text, fails once it is booked
+            # (whole_answers_only: ruling 5 of 21 Dec 2026, metered_llm.py).
             self._parity_llm = MeteredLlm(
                 self.parity.model,
                 purpose=parity.FORECASTER_PURPOSE,
@@ -1185,6 +1187,7 @@ class GlassEarthBot(ForecastBot):
                 allowed_tries=1,
                 watch=self.answer_watch,
                 retry_waits=(),
+                whole_answers_only=True,
                 **parity.reasoning_request(self.parity.effort),
             )
         self._asknews: asknews_source.AskNewsSource | None = (
