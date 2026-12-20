@@ -76,6 +76,7 @@ from spend import (  # noqa: E402
     current_question,
     daily_cap_from_env,
     money_display,
+    shadow_day_text,
     side_allowance_from_env,
     spend_log_paths,
 )
@@ -1348,6 +1349,9 @@ def review_worst_misses(
     if withheld:
         notes.append(f"{withheld} of the causes were withheld because they repeated the question's own words.")
     print(meter.summary_line())
+    if meter.shadow_lines_today > 0:
+        # P2's shadow, on its own allowance: never in the line above.
+        print(shadow_day_text(meter.shadow_booked_today))
     return len(items)
 
 

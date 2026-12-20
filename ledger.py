@@ -45,6 +45,11 @@ logger = logging.getLogger(__name__)
 LEDGER_PATH = Path(LEDGER_FILE)
 SEALED_BOXES_PATH = Path(BOXES_FILE)
 DRY_RUN_LEDGER_PATH = Path("forecasts/dry_run/ledger.jsonl")
+# P2's shadow (main.py, GLASS_EARTH_P2_NUMERIC=shadow): each question's record with P2's note, apart from the
+# ledger. A live run seals it as the ledger is sealed, box first; a dry run writes it unsealed, where git ignores it.
+SHADOW_LEDGER_PATH = Path("forecasts/p2_shadow.jsonl")
+SHADOW_BOXES_PATH = Path("forecasts/p2_shadow_boxes.jsonl")
+DRY_RUN_SHADOW_PATH = Path("forecasts/dry_run/p2_shadow.jsonl")
 # Version 3 adds scheduled_close_time_utc. From version 3 the public ledger
 # holds sealed lines and their reveals, never full lines.
 LEDGER_VERSION = 3
@@ -229,7 +234,9 @@ def ledger_entry(
     forecasts; `final_forecast` is exactly what Metaculus was sent. A dry run
     writes this line as it is; a live run seals it (sealed_ledger.seal_entry),
     and every field here must be listed in sealed_ledger.RECORD_FIELDS or
-    sealed_ledger.WITHHELD_FIELDS.
+    sealed_ledger.WITHHELD_FIELDS. An optional field
+    (sealed_ledger.OPTIONAL_RECORD_FIELDS) is written only when the context
+    has it, so a line without it is exactly as before.
     """
     server = os.getenv("GITHUB_SERVER_URL")
     repository = os.getenv("GITHUB_REPOSITORY")
@@ -239,7 +246,7 @@ def ledger_entry(
         if server and repository and run_id
         else None
     )
-    return {
+    entry = {
         "ledger_version": LEDGER_VERSION,
         "recorded_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "question_id": question_id,
@@ -268,3 +275,7 @@ def ledger_entry(
         "code_commit": os.getenv("GITHUB_SHA"),
         "run_url": run_url,
     }
+    # P2's note (p2_numeric.question_note), only for a question P2 was asked about.
+    if context.get("p2") is not None:
+        entry["p2"] = context["p2"]
+    return entry

@@ -1,0 +1,230 @@
+{
+ "95001": {
+  "live": "SYNTHETIC reasoning for question 95001.\nProbability: 3%"
+ },
+ "95002": {
+  "live": "SYNTHETIC reasoning for question 95002.\nProbability: 8%"
+ },
+ "95003": {
+  "live": "SYNTHETIC reasoning for question 95003.\nProbability: 12%"
+ },
+ "95004": {
+  "live": "SYNTHETIC reasoning for question 95004.\nProbability: 17%"
+ },
+ "95005": {
+  "live": "SYNTHETIC reasoning for question 95005.\nProbability: 21%"
+ },
+ "95006": {
+  "live": "SYNTHETIC reasoning for question 95006.\nProbability: 25%"
+ },
+ "95007": {
+  "live": "SYNTHETIC reasoning for question 95007.\nProbability: 30%"
+ },
+ "95008": {
+  "live": "SYNTHETIC reasoning for question 95008.\nProbability: 34%"
+ },
+ "95009": {
+  "live": "SYNTHETIC reasoning for question 95009.\nProbability: 38%"
+ },
+ "95010": {
+  "live": "SYNTHETIC reasoning for question 95010.\nProbability: 42%"
+ },
+ "95011": {
+  "live": "SYNTHETIC reasoning for question 95011.\nProbability: 47%"
+ },
+ "95012": {
+  "live": "SYNTHETIC reasoning for question 95012.\nProbability: 50%"
+ },
+ "95013": {
+  "live": "SYNTHETIC reasoning for question 95013.\nProbability: 53%"
+ },
+ "95014": {
+  "live": "SYNTHETIC reasoning for question 95014.\nProbability: 57%"
+ },
+ "95015": {
+  "live": "SYNTHETIC reasoning for question 95015.\nProbability: 61%"
+ },
+ "95016": {
+  "live": "SYNTHETIC reasoning for question 95016.\nProbability: 65%"
+ },
+ "95017": {
+  "live": "SYNTHETIC reasoning for question 95017.\nProbability: 70%"
+ },
+ "95018": {
+  "live": "SYNTHETIC reasoning for question 95018.\nProbability: 74%"
+ },
+ "95019": {
+  "live": "SYNTHETIC reasoning for question 95019.\nProbability: 78%"
+ },
+ "95020": {
+  "live": "SYNTHETIC reasoning for question 95020.\nProbability: 83%"
+ },
+ "95021": {
+  "live": "SYNTHETIC reasoning for question 95021.\nProbability: 88%"
+ },
+ "95022": {
+  "live": "SYNTHETIC reasoning for question 95022.\nProbability: 91%"
+ },
+ "95023": {
+  "live": "SYNTHETIC reasoning for question 95023.\nProbability: 95%"
+ },
+ "95024": {
+  "live": "SYNTHETIC reasoning for question 95024.\nProbability: 97%"
+ },
+ "95025": {
+  "live": "SYNTHETIC reasoning for question 95025.\nAmber: 50%\nBasalt: 30%\nCobalt: 20%"
+ },
+ "95026": {
+  "live": "SYNTHETIC reasoning for question 95026.\nNorth: 40%\nSouth: 30%\nEast: 20%\nWest: 10%"
+ },
+ "95027": {
+  "live": "SYNTHETIC reasoning for question 95027.\n0 or 1: 30%\n2: 25%\n3: 20%\n4: 15%\n5 or more: 10%"
+ },
+ "95028": {
+  "live": "SYNTHETIC reasoning for question 95028.\nAlpha: 25%\nBravo: 20%\nCharlie: 18%\nDelta: 15%\nEcho: 12%\nFoxtrot: 10%"
+ },
+ "95029": {
+  "live": "SYNTHETIC reasoning for question 95029.\nYes, before June: 15%\nYes, in June or later: 35%\nNo: 50%"
+ },
+ "95030": {
+  "live": "SYNTHETIC reasoning for question 95030.\nLark: 10%\nHeron: 45%\nSwift: 30%\nWren: 15%"
+ },
+ "95031": {
+  "live": "SYNTHETIC reasoning for question 95031.\nUnder 10: 5%\n10 to 19: 20%\n20 to 29: 40%\n30 to 39: 25%\n40 or more: 10%"
+ },
+ "95032": {
+  "live": "SYNTHETIC reasoning for question 95032.\nRed: 12%\nOrange: 8%\nYellow: 30%\nGreen: 25%\nBlue: 15%\nViolet: 10%"
+ },
+ "95033": {
+  "live": "SYNTHETIC reasoning for question 95033.\nPercentile 10: 30\nPercentile 20: 38\nPercentile 40: 46\nPercentile 60: 53\nPercentile 80: 61\nPercentile 90: 70",
+  "p2_first": "SYNTHETIC reasoning for question 95033.\nUnit: points\nPercentile 1: 12\nPercentile 5: 20\nPercentile 10: 26\nPercentile 20: 34\nPercentile 35: 42\nPercentile 50: 49\nPercentile 65: 56\nPercentile 80: 64\nPercentile 90: 71\nPercentile 95: 77\nPercentile 99: 88\nProbability below 0: 0.5%\nProbability above 100: 0.5%",
+  "p2_again": null
+ },
+ "95034": {
+  "live": "SYNTHETIC reasoning for question 95034.\nPercentile 10: 150\nPercentile 20: 240\nPercentile 40: 360\nPercentile 60: 470\nPercentile 80: 600\nPercentile 90: 700",
+  "p2_first": "SYNTHETIC reasoning for question 95034.\nUnit: km\nPercentile 1: 80\nPercentile 5: 150\nPercentile 10: 200\nPercentile 20: 280\nPercentile 35: 360\nPercentile 50: 420\nPercentile 65: 480\nPercentile 80: 560\nPercentile 90: 630\nPercentile 95: 690\nPercentile 99: 800\nProbability below 0: 5%\nProbability above 1000: 0.5%",
+  "p2_again": "SYNTHETIC reasoning for question 95034.\nUnit: km\nPercentile 1: 80\nPercentile 5: 150\nPercentile 10: 200\nPercentile 20: 280\nPercentile 35: 360\nPercentile 50: 420\nPercentile 65: 480\nPercentile 80: 560\nPercentile 90: 630\nPercentile 95: 690\nPercentile 99: 800\nProbability below 0: 0.5%\nProbability above 1000: 0.5%"
+ },
+ "95035": {
+  "live": "SYNTHETIC reasoning for question 95035.\nPercentile 10: -20\nPercentile 20: -12\nPercentile 40: -4\nPercentile 60: 3\nPercentile 80: 11\nPercentile 90: 19",
+  "p2_first": "SYNTHETIC reasoning for question 95035.\nUnit: million USD\nPercentile 1: -48\nPercentile 5: -35\nPercentile 10: -27\nPercentile 20: -17\nPercentile 35: -8\nPercentile 50: -1\nPercentile 65: 6\nPercentile 80: 15\nPercentile 90: 24\nPercentile 95: 31\nPercentile 99: 44\nProbability below -50: 0.5%\nProbability above 50: 0.5%",
+  "p2_again": null
+ },
+ "95036": {
+  "live": "SYNTHETIC reasoning for question 95036.\nPercentile 10: 120\nPercentile 20: 180\nPercentile 40: 250\nPercentile 60: 310\nPercentile 80: 380\nPercentile 90: 430",
+  "p2_first": "SYNTHETIC reasoning for question 95036.\nUnit: thousand tonnes\nPercentile 1: 60000\nPercentile 5: 120000\nPercentile 10: 180000\nPercentile 20: 280000\nPercentile 35: 400000\nPercentile 50: 500000\nPercentile 65: 590000\nPercentile 80: 700000\nPercentile 90: 800000\nPercentile 95: 860000\nPercentile 99: 950000\nProbability below 0: 0.1%\nProbability above 500: 99.5%",
+  "p2_again": "SYNTHETIC reasoning for question 95036.\nUnit: thousand tonnes\nPercentile 1: 40\nPercentile 5: 90\nPercentile 10: 130\nPercentile 20: 190\nPercentile 35: 250\nPercentile 50: 300\nPercentile 65: 345\nPercentile 80: 400\nPercentile 90: 440\nPercentile 95: 465\nPercentile 99: 495\nProbability below 0: 0.5%\nProbability above 500: 0.5%"
+ },
+ "95037": {
+  "live": "SYNTHETIC reasoning for question 95037.\nPercentile 10: 40\nPercentile 20: 60\nPercentile 40: 85\nPercentile 60: 105\nPercentile 80: 130\nPercentile 90: 150",
+  "p2_first": "SYNTHETIC reasoning for question 95037.\nUnit: people\nPercentile 1: 5\nPercentile 5: 15\nPercentile 10: 25\nPercentile 20: 45\nPercentile 35: 70\nPercentile 50: 90\nPercentile 65: 110\nPercentile 80: 135\nPercentile 90: 155\nPercentile 95: 170\nPercentile 99: 205\nProbability above 200: 2%",
+  "p2_again": null
+ },
+ "95038": {
+  "live": "SYNTHETIC reasoning for question 95038.\nPercentile 10: 1800\nPercentile 20: 2200\nPercentile 40: 2700\nPercentile 60: 3100\nPercentile 80: 3600\nPercentile 90: 4100",
+  "p2_first": "SYNTHETIC reasoning for question 95038.\nUnit: USD\nPercentile 1: 1100\nPercentile 5: 1400\nPercentile 10: 1600\nPercentile 20: 1950\nPercentile 35: 2350\nPercentile 50: 2700\nPercentile 65: 3050\nPercentile 80: 3500\nPercentile 90: 3900\nPercentile 95: 4250\nPercentile 99: 4800\nProbability above 5000: 0.5%",
+  "p2_again": null
+ },
+ "95039": {
+  "live": "SYNTHETIC reasoning for question 95039.\nPercentile 10: 60\nPercentile 20: 90\nPercentile 40: 120\nPercentile 60: 150\nPercentile 80: 175\nPercentile 90: 190",
+  "p2_first": "SYNTHETIC reasoning for question 95039.\nUnit: days\nPercentile 1: 20\nPercentile 5: 50\nPercentile 10: 80\nPercentile 20: 120\nPercentile 35: 190\nPercentile 50: 230\nPercentile 65: 260\nPercentile 80: 300\nPercentile 90: 340\nPercentile 95: 380\nPercentile 99: 450\nProbability above 200: 60%",
+  "p2_again": "SYNTHETIC reasoning for question 95039.\nUnit: days\nPercentile 1: 20\nPercentile 5: 50\nPercentile 10: 80\nPercentile 20: 120\nPercentile 35: 190\nPercentile 65: 260\nPercentile 80: 300\nPercentile 90: 340\nPercentile 95: 380\nPercentile 99: 450\nProbability above 200: 60%"
+ },
+ "95040": {
+  "live": "SYNTHETIC reasoning for question 95040.\nPercentile 10: 0.5\nPercentile 20: 1\nPercentile 40: 3\nPercentile 60: 6\nPercentile 80: 12\nPercentile 90: 20",
+  "p2_first": "SYNTHETIC reasoning for question 95040.\nUnit: incidents\nPercentile 1: 0\nPercentile 5: 0\nPercentile 10: 0\nPercentile 20: 0\nPercentile 35: 0.75\nPercentile 50: 4\nPercentile 65: 8\nPercentile 80: 15\nPercentile 90: 22\nPercentile 95: 30\nPercentile 99: 45",
+  "p2_again": null
+ },
+ "95041": {
+  "live": "SYNTHETIC reasoning for question 95041.\nPercentile 10: 22\nPercentile 20: 30\nPercentile 40: 41\nPercentile 60: 50\nPercentile 80: 61\nPercentile 90: 70",
+  "p2_first": "SYNTHETIC reasoning for question 95041.\nUnit: %\nPercentile 1: 5\nPercentile 5: 12\nPercentile 10: 17\nPercentile 20: 26\nPercentile 35: 36\nPercentile 50: 44\nPercentile 65: 52\nPercentile 80: 62\nPercentile 90: 70\nPercentile 95: 76\nPercentile 99: 87",
+  "p2_again": null
+ },
+ "95042": {
+  "live": "SYNTHETIC reasoning for question 95042.\nPercentile 10: 2000\nPercentile 20: 6000\nPercentile 40: 20000\nPercentile 60: 50000\nPercentile 80: 150000\nPercentile 90: 400000",
+  "p2_first": "SYNTHETIC reasoning for question 95042.\nUnit: downloads\nPercentile 1: 50\nPercentile 5: 300\nPercentile 10: 900\nPercentile 20: 3000\nPercentile 35: 10000\nPercentile 50: 25000\nPercentile 65: 60000\nPercentile 80: 150000\nPercentile 90: 350000\nPercentile 95: 600000\nPercentile 99: 1500000\nProbability below 1: 0.1%\nProbability above 1000000: 2%",
+  "p2_again": null
+ },
+ "95043": {
+  "live": "SYNTHETIC reasoning for question 95043.\nPercentile 10: 100\nPercentile 20: 300\nPercentile 40: 1000\nPercentile 60: 3000\nPercentile 80: 10000\nPercentile 90: 30000",
+  "p2_first": "SYNTHETIC reasoning for question 95043.\nUnit: thousand USD\nPercentile 1: 2000000\nPercentile 5: 5000000\nPercentile 10: 8000000\nPercentile 20: 15000000\nPercentile 35: 40000000\nPercentile 50: 200000000\nPercentile 65: 260000000\nPercentile 80: 330000000\nPercentile 90: 420000000\nPercentile 95: 550000000\nPercentile 99: 900000000\nProbability below 10: 0.1%\nProbability above 100000: 99.5%",
+  "p2_again": "SYNTHETIC reasoning for question 95043.\nUnit: thousand USD\nPercentile 1: 2000000\nPercentile 5: 5000000\nPercentile 10: 8000000\nPercentile 20: 15000000\nPercentile 35: 40000000\nPercentile 50: 200000000\nPercentile 65: 260000000\nPercentile 80: 330000000\nPercentile 90: 420000000\nPercentile 95: 550000000\nPercentile 99: 900000000\nProbability below 10: 0.1%\nProbability above 100000: 99.5%"
+ },
+ "95044": {
+  "live": "SYNTHETIC reasoning for question 95044.\nPercentile 10: 50\nPercentile 20: 200\nPercentile 40: 800\nPercentile 60: 2500\nPercentile 80: 9000\nPercentile 90: 40000",
+  "p2_first": "SYNTHETIC reasoning for question 95044.\nUnit: subscribers\nPercentile 1: 2500\nPercentile 5: 2500\nPercentile 10: 2500\nPercentile 20: 2500\nPercentile 35: 2500\nPercentile 50: 2500\nPercentile 65: 2500\nPercentile 80: 2500\nPercentile 90: 2500\nPercentile 95: 2500\nPercentile 99: 2500\nProbability above 1000000: 0%",
+  "p2_again": "SYNTHETIC reasoning for question 95044.\nUnit: subscribers\nPercentile 1: 2500\nPercentile 5: 2500\nPercentile 10: 2500\nPercentile 20: 2500\nPercentile 35: 2500\nPercentile 50: 2500\nPercentile 65: 2500\nPercentile 80: 2500\nPercentile 90: 2500\nPercentile 95: 2500\nPercentile 99: 2500\nProbability above 1000000: 0%"
+ },
+ "95045": {
+  "live": "SYNTHETIC reasoning for question 95045.\nPercentile 10: 10\nPercentile 20: 14\nPercentile 40: 19\nPercentile 60: 23\nPercentile 80: 28\nPercentile 90: 33",
+  "p2_first": "SYNTHETIC reasoning for question 95045.\nUnit: launches\nPercentile 1: 2\nPercentile 5: 5\nPercentile 10: 8\nPercentile 20: 12\nPercentile 35: 16\nPercentile 50: 20\nPercentile 65: 24\nPercentile 80: 29\nPercentile 90: 34\nPercentile 95: 38\nPercentile 99: 46\nProbability above 50: 0.5%",
+  "p2_again": null
+ },
+ "95046": {
+  "live": "SYNTHETIC reasoning for question 95046.\nPercentile 10: 12\nPercentile 20: 16\nPercentile 40: 21\nPercentile 60: 26\nPercentile 80: 31\nPercentile 90: 36",
+  "p2_first": "SYNTHETIC reasoning for question 95046.\nUnit: launches\nPercentile 1: 3\nPercentile 5: 6\nPercentile 10: 9\nPercentile 20: 14\nPercentile 35: 18\nPercentile 50: 22\nPercentile 65: 26\nPercentile 80: 31\nPercentile 90: 36\nPercentile 95: 41\nPercentile 99: 52\nProbability above 50: 1.5%",
+  "p2_again": null
+ },
+ "95047": {
+  "live": "SYNTHETIC reasoning for question 95047.\nPercentile 10: 1\nPercentile 20: 2\nPercentile 40: 3\nPercentile 60: 4\nPercentile 80: 5\nPercentile 90: 7",
+  "p2_first": "SYNTHETIC reasoning for question 95047.\n0: 5%\n1: 10%\n2: 15%\n3: 17%\n4: 15%\n5: 12%\n6: 9%\n7: 7%\n8: 5%\n9: 3%\n10: 2%",
+  "p2_again": null
+ },
+ "95048": {
+  "live": "SYNTHETIC reasoning for question 95048.\nPercentile 10: 22\nPercentile 20: 23\nPercentile 40: 24\nPercentile 60: 26\nPercentile 80: 27\nPercentile 90: 28",
+  "p2_first": "SYNTHETIC reasoning for question 95048.\n20: 2%\n21: 4%\n22: 7%\n23: 11%\n24: 15%\n25: 18%\n26: 15%\n27: 12%\n28: 8%\n29: 5%\n30: 3%",
+  "p2_again": null
+ },
+ "95049": {
+  "live": "SYNTHETIC reasoning for question 95049.\nPercentile 10: 0\nPercentile 20: 1\nPercentile 40: 2\nPercentile 60: 3\nPercentile 80: 5\nPercentile 90: 7",
+  "p2_first": "SYNTHETIC reasoning for question 95049.\n0: 20%\n1: 25%\n2: 18%\n3: 12%\n4: 9%\n5: 6%\n6: 4%\n7: 3%\n9: 2%\n10: 1%",
+  "p2_again": null
+ },
+ "95050": {
+  "live": "SYNTHETIC reasoning for question 95050.\nPercentile 10: 0\nPercentile 20: 1\nPercentile 40: 2\nPercentile 60: 4\nPercentile 80: 5\nPercentile 90: 7",
+  "p2_first": "SYNTHETIC reasoning for question 95050.\nBelow 0: 3%\n0: 10%\n1: 14%\n2: 16%\n3: 15%\n4: 12%\n5: 10%\n6: 8%\n7: 6%\n8: 3%\n9: 2%\n10: 1%",
+  "p2_again": null
+ },
+ "95051": {
+  "live": "SYNTHETIC reasoning for question 95051.\nPercentile 10: 6\nPercentile 20: 9\nPercentile 40: 13\nPercentile 60: 17\nPercentile 80: 22\nPercentile 90: 27",
+  "p2_first": "SYNTHETIC reasoning for question 95051.\n0: 1.5%\n1: 1.8%\n2: 2%\n3: 2.3%\n4: 2.6%\n5: 2.8%\n6: 3.1%\n7: 3.3%\n8: 3.6%\n9: 3.8%\n10: 4.1%\n11: 4.3%\n12: 4.6%\n13: 4.9%\n14: 5.1%\n15: 4.9%\n16: 4.6%\n17: 4.3%\n18: 4.1%\n19: 3.8%\n20: 3.6%\n21: 3.3%\n22: 3.1%\n23: 2.8%\n24: 2.6%\n25: 2.3%\n26: 2%\n27: 1.8%\n28: 1.5%\n29: 1.3%\n30: 1%\n31: 0.8%\n32: 0.5%\n33: 0.3%\n34: 0.3%\n35: 0.3%\n36: 0.3%\n37: 0.3%\n38: 0.2%\n39: 0.2%",
+  "p2_again": null
+ },
+ "95052": {
+  "live": "SYNTHETIC reasoning for question 95052.\nPercentile 10: 6\nPercentile 20: 9\nPercentile 40: 13\nPercentile 60: 18\nPercentile 80: 24\nPercentile 90: 28",
+  "p2_first": "SYNTHETIC reasoning for question 95052.\nUnit: medals\nPercentile 1: 1\nPercentile 5: 4\nPercentile 10: 6\nPercentile 20: 9\nPercentile 35: 13\nPercentile 50: 16\nPercentile 65: 19\nPercentile 80: 24\nPercentile 90: 28\nPercentile 95: 31\nPercentile 99: 37",
+  "p2_again": null
+ },
+ "95053": {
+  "live": "SYNTHETIC reasoning for question 95053.\nPercentile 10: 6\nPercentile 20: 11\nPercentile 40: 18\nPercentile 60: 25\nPercentile 80: 33\nPercentile 90: 40",
+  "p2_first": "SYNTHETIC reasoning for question 95053.\nUnit: units\nPercentile 1: -2\nPercentile 5: 3\nPercentile 10: 6\nPercentile 20: 11\nPercentile 35: 17\nPercentile 50: 22\nPercentile 65: 27\nPercentile 80: 34\nPercentile 90: 40\nPercentile 95: 45\nPercentile 99: 54\nProbability below 0: 3%",
+  "p2_again": null
+ },
+ "95054": {
+  "live": "SYNTHETIC reasoning for question 95054.\nPercentile 10: 15\nPercentile 20: 24\nPercentile 40: 38\nPercentile 60: 50\nPercentile 80: 64\nPercentile 90: 73",
+  "p2_first": "SYNTHETIC reasoning for question 95054.\nUnit: firms\nPercentile 1: 3\nPercentile 5: 10\nPercentile 10: 15\nPercentile 20: 24\nPercentile 35: 35\nPercentile 50: 44\nPercentile 65: 53\nPercentile 80: 64\nPercentile 90: 73\nPercentile 95: 80\nPercentile 99: 92",
+  "p2_again": null
+ },
+ "95055": {
+  "live": "SYNTHETIC reasoning for question 95055.\nPercentile 10: 20\nPercentile 20: 34\nPercentile 40: 58\nPercentile 60: 78\nPercentile 80: 104\nPercentile 90: 122",
+  "p2_first": "SYNTHETIC reasoning for question 95055.\nUnit: ships\nPercentile 1: 4\nPercentile 5: 12\nPercentile 10: 20\nPercentile 20: 34\nPercentile 35: 52\nPercentile 50: 68\nPercentile 65: 84\nPercentile 80: 104\nPercentile 90: 122\nPercentile 95: 138\nPercentile 99: 172\nProbability above 169: 1.5%",
+  "p2_again": null
+ },
+ "95056": {
+  "live": "SYNTHETIC reasoning for question 95056.\nPercentile 10: 4\nPercentile 20: 6\nPercentile 40: 8\nPercentile 60: 11\nPercentile 80: 13\nPercentile 90: 16",
+  "p2_first": "SYNTHETIC reasoning for question 95056.\n0: 1.3%\n1: 2.6%\n2: 3.9%\n3: 5.2%\n4: 6.5%\n5: 7.8%\n6: 9.1%\n7: 10.4%\n8: 10.4%\n9: 10.4%\n10: 10.4%\n11: 9.1%\n12: 7.8%\n13: 7.8%\n14: 6.5%\n15: 5.2%\n16: 3.9%\n17: 3.9%\n18: 2.6%\n19: 2.6%\n20: 2.6%",
+  "p2_again": "SYNTHETIC reasoning for question 95056.\n0: 1%\n1: 2%\n2: 3%\n3: 4%\n4: 5%\n5: 6%\n6: 7%\n7: 8%\n8: 8%\n9: 8%\n10: 8%\n11: 7%\n12: 6%\n13: 6%\n14: 5%\n15: 4%\n16: 3%\n17: 3%\n18: 2%\n19: 2%\n20: 2%"
+ },
+ "95057": {
+  "live": "SYNTHETIC reasoning for question 95057.\nPercentile 10: 2027-03-15\nPercentile 20: 2027-05-01\nPercentile 40: 2027-07-01\nPercentile 60: 2027-08-20\nPercentile 80: 2027-10-10\nPercentile 90: 2027-11-30"
+ },
+ "95058": {
+  "live": "SYNTHETIC reasoning for question 95058.\nPercentile 10: 2027-06-01\nPercentile 20: 2027-10-01\nPercentile 40: 2028-01-15\nPercentile 60: 2028-04-01\nPercentile 80: 2028-08-01\nPercentile 90: 2028-11-15"
+ },
+ "95059": {
+  "live": "SYNTHETIC reasoning for question 95059.\nPercentile 10: 2027-02-10\nPercentile 20: 2027-03-20\nPercentile 40: 2027-05-15\nPercentile 60: 2027-07-01\nPercentile 80: 2027-09-01\nPercentile 90: 2027-10-20"
+ },
+ "95060": {
+  "live": "SYNTHETIC reasoning for question 95060.\nPercentile 10: 2027-06-30\nPercentile 20: 2028-01-01\nPercentile 40: 2028-09-01\nPercentile 60: 2029-03-01\nPercentile 80: 2029-11-01\nPercentile 90: 2030-06-01"
+ }
+}

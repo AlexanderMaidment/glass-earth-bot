@@ -13,6 +13,11 @@ the fingerprint, then add a line at the top of the list:
 A model chosen by a repository variable is a setting, not code: log a change
 of one here by hand. Earlier changes are in the git history and LESSONS.md.
 
+- 2026-12-21 (fingerprint ddaf292c8c80): P2 numeric and the multiple choice
+  parsing change, joined. Both are described below (10, 11 and 20
+  December); P2 is still off by default. Joining them changed no prompt
+  text and no model id: the fingerprint is new only because it now covers
+  both.
 - 2026-12-20 (fingerprint 6440f385f8c7): Multiple choice parsing. The
   parser still reads each answer twice, from the same prompt, as a check.
   The bot now compares the two readings by the forecast each gives, not as
@@ -28,6 +33,26 @@ of one here by hand. Earlier changes are in the git history and LESSONS.md.
   answer. Found while looking into question
   47348, which got no forecast on 14 December. Prompt text and models
   unchanged.
+- 2026-12-11 (fingerprint 14a73f5c6e06): Money guard for P2's shadow. With
+  GLASS_EARTH_P2_NUMERIC=shadow, P2 is asked after the run's last live
+  forecast and paid from an allowance of its own,
+  GLASS_EARTH_P2_SHADOW_ALLOWANCE_USD, in US dollars a UTC day (unset: 0, so
+  it asks nothing). The daily cap no longer counts its calls; their spend
+  lines have the event p2_shadow_call. Its notes are sealed in
+  forecasts/p2_shadow.jsonl. With the switch at shadow, a UTC day may spend
+  up to what the daily cap allows plus that allowance. Off and true are
+  unchanged.
+- 2026-12-10 (fingerprint 14a73f5c6e06): P2 numeric, built behind
+  GLASS_EARTH_P2_NUMERIC and off by default, so every forecast is as before.
+  When it is on, a numeric question asks for eleven percentiles, from the
+  1st to the 99th, and the chance beyond each open bound, and a discrete
+  question of up to 40 outcomes asks for one probability an outcome; the bot
+  reads the answer itself, with no parsing model, and asks once more about
+  an answer it cannot use; the members are combined by their mean, with an
+  even share and at least 2% beyond each open bound; any failure falls back
+  to the six-percentile path. With the value shadow it asks both and posts
+  the six-percentile forecast. The even share is GLASS_EARTH_P2_EVEN_FLOOR:
+  1, 2 or 5%, 5% by default.
 - 2026-12-08 (fingerprint 51353f0de46f): Phase 0 guards. Every forecast
   prompt (binary, multiple choice, numeric, date) and the research prompt
   now hold the resolution criteria, the fine print and today's date in UTC;

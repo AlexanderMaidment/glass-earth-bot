@@ -35,7 +35,7 @@ from decimal import ROUND_DOWN, Decimal
 from pathlib import Path
 from typing import Any, Callable
 
-from spend import UNKNOWN, github_run_url, money_display, money_text, to_decimal, utc_day
+from spend import SHADOW_CALL_EVENT, UNKNOWN, github_run_url, money_display, money_text, to_decimal, utc_day
 
 logger = logging.getLogger(__name__)
 
@@ -243,13 +243,15 @@ def end_of_run_failure(
     )
 
 
-def daily_burn(paths: list[Path], today: str) -> Decimal | None:
+def daily_burn(paths: list[Path], today: str, *, only_event: str | None = None) -> Decimal | None:
     """
     The mean spending per UTC day over the BURN_DAYS whole days before today
     (YYYY-MM-DD): what the spend logs' lines of those days booked against the
     cap (cap_basis_usd), over BURN_DAYS, so a day with no line counts as zero.
     None when no line falls in those days. A line or a file that cannot be
-    read is skipped.
+    read is skipped. Every line counts, P2's shadow calls included: they are
+    paid from the same key. With only_event, only the lines of that event
+    count (spend.SHADOW_CALL_EVENT: the shadow's part).
     """
     last = date.fromisoformat(today)
     first = last - timedelta(days=BURN_DAYS)
@@ -267,6 +269,8 @@ def daily_burn(paths: list[Path], today: str) -> Decimal | None:
                 continue
             try:
                 record = json.loads(line)
+                if only_event is not None and record.get("event") != only_event:
+                    continue
                 day = date.fromisoformat(record["utc_day"])
                 if first <= day < last:
                     total += to_decimal(record.get("cap_basis_usd", "0"))
@@ -276,20 +280,28 @@ def daily_burn(paths: list[Path], today: str) -> Decimal | None:
     return total / BURN_DAYS if seen else None
 
 
-def runway_warning(credit: Credit, burn: Decimal | None) -> str | None:
+def runway_warning(credit: Credit, burn: Decimal | None, shadow_burn: Decimal | None = None) -> str | None:
     """
     The runway warning (L6), or None: the credit or the spending is Unknown,
-    nothing was spent, or the credit lasts RUNWAY_ALERT_DAYS or more.
+    nothing was spent, or the credit lasts RUNWAY_ALERT_DAYS or more. burn
+    counts every call on the key; shadow_burn, the part of it that was P2's
+    shadow on its own allowance (daily_burn with spend.SHADOW_CALL_EVENT), is
+    named only when it is above zero.
     """
     if credit.remaining_usd is None or burn is None or burn <= 0:
         return None
     days = max(credit.remaining_usd, Decimal("0")) / burn
     if days >= RUNWAY_ALERT_DAYS:
         return None
+    shadow = (
+        f" (of which US${money_display(shadow_burn)} a day was P2's shadow allowance)"
+        if shadow_burn is not None and shadow_burn > 0
+        else ""
+    )
     return (
         f"OpenRouter credit runs short: US${money_display(credit.remaining_usd)} left on the bot's key "
         f"covers {days.quantize(Decimal('0.1'), rounding=ROUND_DOWN)} days at the last {BURN_DAYS} days' "
-        f"spending of US${money_display(burn)} a day, "
+        f"spending of US${money_display(burn)} a day{shadow}, "
         f"under {RUNWAY_ALERT_DAYS} days. Top up the key before it runs out."
     )
 

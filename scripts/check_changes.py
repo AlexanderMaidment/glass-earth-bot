@@ -12,7 +12,10 @@ The fingerprint covers:
   with openrouter/;
 - the code of every function in main.py that builds a prompt: one whose
   name holds "prompt", one that calls clean_indents, and the helpers named
-  in PROMPT_HELPERS. Comments, docstrings and blank lines are left out.
+  in PROMPT_HELPERS. Comments, docstrings and blank lines are left out;
+- the code of the numeric.py functions that write into P2's prompt
+  (NUMERIC_PROMPT_HELPERS) and the constants they use
+  (NUMERIC_PROMPT_CONSTANTS), the same way.
 A model chosen by a repository variable (for example the fallback
 forecaster) is a setting, not code, so this check cannot see it: log such a
 change by hand.
@@ -46,6 +49,9 @@ PROMPT_HELPERS = (
 )
 # Module-level names whose values go into a prompt or decide what reaches one.
 PROMPT_CONSTANTS = ("NOT_STATED", "_METACULUS_ADDRESS", "_SENTENCE_END")
+# numeric.py's functions and constants that write into P2's prompt (p2_numeric.py).
+NUMERIC_PROMPT_HELPERS = ("answer_format", "discrete_answer_format", "reask_text", "plain_number", "_named_ends")
+NUMERIC_PROMPT_CONSTANTS = ("PERCENTILES", "PLAIN_DIGITS")
 MODEL_ID = re.compile(r"""["'](openrouter/[^"'\s]+)["']""")
 FINGERPRINT_CHARS = 12
 DATED_LINE = re.compile(r"^- (\d{4}-\d{2}-\d{2}) \(fingerprint ([0-9a-f]{%d})\):" % FINGERPRINT_CHARS)
@@ -61,7 +67,9 @@ def model_ids(*sources: str) -> list[str]:
     return sorted({found for source in sources for found in MODEL_ID.findall(_lines(source))})
 
 
-def _builds_a_prompt(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+def _builds_a_prompt(node: ast.FunctionDef | ast.AsyncFunctionDef, names: tuple[str, ...] | None = None) -> bool:
+    if names is not None:
+        return node.name in names
     if "prompt" in node.name or node.name in PROMPT_HELPERS:
         return True
     return any(
@@ -79,14 +87,17 @@ def _comment_columns(source: str) -> dict[int, int]:
     return found
 
 
-def prompt_functions(source: str) -> list[tuple[str, str]]:
-    """(name, code) of each function in the source that builds a prompt, in the order they appear."""
+def prompt_functions(source: str, names: tuple[str, ...] | None = None) -> list[tuple[str, str]]:
+    """
+    (name, code) of each function in the source that builds a prompt, in the
+    order they appear; with names, of each function by one of those names.
+    """
     source = _lines(source)
     lines = source.split("\n")
     comments = _comment_columns(source)
     found: list[tuple[int, str, str]] = []
     for node in ast.walk(ast.parse(source)):
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or not _builds_a_prompt(node):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or not _builds_a_prompt(node, names):
             continue
         left_out: set[int] = set()
         first = node.body[0] if node.body else None
@@ -110,8 +121,8 @@ def prompt_functions(source: str) -> list[tuple[str, str]]:
     return [(name, code) for _, name, code in sorted(found)]
 
 
-def prompt_constants(source: str) -> list[tuple[str, str]]:
-    """(name, code) of each module-level assignment to a name in PROMPT_CONSTANTS, comments left out."""
+def prompt_constants(source: str, wanted: tuple[str, ...] = PROMPT_CONSTANTS) -> list[tuple[str, str]]:
+    """(name, code) of each module-level assignment to a name in wanted (PROMPT_CONSTANTS), comments left out."""
     source = _lines(source)
     lines = source.split("\n")
     comments = _comment_columns(source)
@@ -120,7 +131,7 @@ def prompt_constants(source: str) -> list[tuple[str, str]]:
         if not isinstance(node, ast.Assign):
             continue
         names = [target.id for target in node.targets if isinstance(target, ast.Name)]
-        if not any(name in PROMPT_CONSTANTS for name in names):
+        if not any(name in wanted for name in names):
             continue
         kept = []
         for number in range(node.lineno, (node.end_lineno or node.lineno) + 1):
@@ -133,14 +144,23 @@ def prompt_constants(source: str) -> list[tuple[str, str]]:
     return found
 
 
-def fingerprint(main_source: str, routing_source: str) -> str:
-    """The prompts' and model ids' fingerprint: the first characters of a SHA-256."""
+def fingerprint(main_source: str, routing_source: str, numeric_source: str = "") -> str:
+    """
+    The prompts' and model ids' fingerprint: the first characters of a SHA-256.
+    With numeric_source, numeric.py's prompt helpers count too.
+    """
     parts = ["models", *model_ids(main_source, routing_source), "prompts"]
     for name, code in prompt_functions(main_source):
         parts += [f"def {name}", code]
     parts.append("constants")
     for name, code in prompt_constants(main_source):
         parts += [name, code]
+    if numeric_source:
+        parts.append("numeric")
+        for name, code in prompt_functions(numeric_source, NUMERIC_PROMPT_HELPERS):
+            parts += [f"def {name}", code]
+        for name, code in prompt_constants(numeric_source, NUMERIC_PROMPT_CONSTANTS):
+            parts += [name, code]
     return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:FINGERPRINT_CHARS]
 
 
@@ -172,7 +192,9 @@ def check(changes_text: str, current: str) -> tuple[bool, str]:
 
 def main() -> int:
     current = fingerprint(
-        (ROOT / "main.py").read_text(encoding="utf-8"), (ROOT / "routing.py").read_text(encoding="utf-8")
+        (ROOT / "main.py").read_text(encoding="utf-8"),
+        (ROOT / "routing.py").read_text(encoding="utf-8"),
+        (ROOT / "numeric.py").read_text(encoding="utf-8"),
     )
     text = CHANGES_PATH.read_text(encoding="utf-8") if CHANGES_PATH.exists() else ""
     ok, message = check(text, current)

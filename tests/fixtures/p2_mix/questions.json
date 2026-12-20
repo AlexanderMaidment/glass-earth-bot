@@ -1,0 +1,702 @@
+{
+ "about": "SYNTHETIC questions for the P2 dry run; nothing here is from Metaculus.",
+ "launch_utc": "2026-12-28T09:00:00Z",
+ "questions": [
+  {
+   "id": 95001,
+   "post": 9501,
+   "type": "binary",
+   "text": "SYNTHETIC: Will made-up event number 1 happen before 1 July 2027?",
+   "close_minutes": 181,
+   "case": "live_only"
+  },
+  {
+   "id": 95002,
+   "post": 9502,
+   "type": "binary",
+   "text": "SYNTHETIC: Will made-up event number 2 happen before 1 July 2027?",
+   "close_minutes": 182,
+   "case": "live_only"
+  },
+  {
+   "id": 95003,
+   "post": 9503,
+   "type": "binary",
+   "text": "SYNTHETIC: Will made-up event number 3 happen before 1 July 2027?",
+   "close_minutes": 183,
+   "case": "live_only"
+  },
+  {
+   "id": 95004,
+   "post": 9504,
+   "type": "binary",
+   "text": "SYNTHETIC: Will made-up event number 4 happen before 1 July 2027?",
+   "close_minutes": 184,
+   "case": "live_only"
+  },
+  {
+   "id": 95005,
+   "post": 9505,
+   "type": "binary",
+   "text": "SYNTHETIC: Will made-up event number 5 happen before 1 July 2027?",
+   "close_minutes": 185,
+   "case": "live_only"
+  },
+  {
+   "id": 95006,
+   "post": 9506,
+   "type": "binary",
+   "text": "SYNTHETIC: Will made-up event number 6 happen before 1 July 2027?",
+   "close_minutes": 186,
+   "case": "live_only"
+  },
+  {
+   "id": 95007,
+   "post": 9507,
+   "type": "binary",
+   "text": "SYNTHETIC: Will made-up event number 7 happen before 1 July 2027?",
+   "close_minutes": 187,
+   "case": "live_only"
+  },
+  {
+   "id": 95008,
+   "post": 9508,
+   "type": "binary",
+   "text": "SYNTHETIC: Will made-up event number 8 happen before 1 July 2027?",
+   "close_minutes": 188,
+   "case": "live_only"
+  },
+  {
+   "id": 95009,
+   "post": 9509,
+   "type": "binary",
+   "text": "SYNTHETIC: Will made-up event number 9 happen before 1 July 2027?",
+   "close_minutes": 189,
+   "case": "live_only"
+  },
+  {
+   "id": 95010,
+   "post": 9510,
+   "type": "binary",
+   "text": "SYNTHETIC: Will made-up event number 10 happen before 1 July 2027?",
+   "close_minutes": 190,
+   "case": "live_only"
+  },
+  {
+   "id": 95011,
+   "post": 9511,
+   "type": "binary",
+   "text": "SYNTHETIC: Will made-up event number 11 happen before 1 July 2027?",
+   "close_minutes": 191,
+   "case": "live_only"
+  },
+  {
+   "id": 95012,
+   "post": 9512,
+   "type": "binary",
+   "text": "SYNTHETIC: Will made-up event number 12 happen before 1 July 2027?",
+   "close_minutes": 192,
+   "case": "live_only"
+  },
+  {
+   "id": 95013,
+   "post": 9513,
+   "type": "binary",
+   "text": "SYNTHETIC: Will made-up event number 13 happen before 1 July 2027?",
+   "close_minutes": 193,
+   "case": "live_only"
+  },
+  {
+   "id": 95014,
+   "post": 9514,
+   "type": "binary",
+   "text": "SYNTHETIC: Will made-up event number 14 happen before 1 July 2027?",
+   "close_minutes": 194,
+   "case": "live_only"
+  },
+  {
+   "id": 95015,
+   "post": 9515,
+   "type": "binary",
+   "text": "SYNTHETIC: Will made-up event number 15 happen before 1 July 2027?",
+   "close_minutes": 195,
+   "case": "live_only"
+  },
+  {
+   "id": 95016,
+   "post": 9516,
+   "type": "binary",
+   "text": "SYNTHETIC: Will made-up event number 16 happen before 1 July 2027?",
+   "close_minutes": 196,
+   "case": "live_only"
+  },
+  {
+   "id": 95017,
+   "post": 9517,
+   "type": "binary",
+   "text": "SYNTHETIC: Will made-up event number 17 happen before 1 July 2027?",
+   "close_minutes": 197,
+   "case": "live_only"
+  },
+  {
+   "id": 95018,
+   "post": 9518,
+   "type": "binary",
+   "text": "SYNTHETIC: Will made-up event number 18 happen before 1 July 2027?",
+   "close_minutes": 198,
+   "case": "live_only"
+  },
+  {
+   "id": 95019,
+   "post": 9519,
+   "type": "binary",
+   "text": "SYNTHETIC: Will made-up event number 19 happen before 1 July 2027?",
+   "close_minutes": 199,
+   "case": "live_only"
+  },
+  {
+   "id": 95020,
+   "post": 9520,
+   "type": "binary",
+   "text": "SYNTHETIC: Will made-up event number 20 happen before 1 July 2027?",
+   "close_minutes": 200,
+   "case": "live_only"
+  },
+  {
+   "id": 95021,
+   "post": 9521,
+   "type": "binary",
+   "text": "SYNTHETIC: Will made-up event number 21 happen before 1 July 2027?",
+   "close_minutes": 201,
+   "case": "live_only"
+  },
+  {
+   "id": 95022,
+   "post": 9522,
+   "type": "binary",
+   "text": "SYNTHETIC: Will made-up event number 22 happen before 1 July 2027?",
+   "close_minutes": 202,
+   "case": "live_only"
+  },
+  {
+   "id": 95023,
+   "post": 9523,
+   "type": "binary",
+   "text": "SYNTHETIC: Will made-up event number 23 happen before 1 July 2027?",
+   "close_minutes": 203,
+   "case": "live_only"
+  },
+  {
+   "id": 95024,
+   "post": 9524,
+   "type": "binary",
+   "text": "SYNTHETIC: Will made-up event number 24 happen before 1 July 2027?",
+   "close_minutes": 204,
+   "case": "live_only"
+  },
+  {
+   "id": 95025,
+   "post": 9525,
+   "type": "multiple_choice",
+   "text": "SYNTHETIC: Which made-up option wins contest number 1?",
+   "close_minutes": 205,
+   "options": [
+    "Amber",
+    "Basalt",
+    "Cobalt"
+   ],
+   "case": "live_only"
+  },
+  {
+   "id": 95026,
+   "post": 9526,
+   "type": "multiple_choice",
+   "text": "SYNTHETIC: Which made-up option wins contest number 2?",
+   "close_minutes": 206,
+   "options": [
+    "North",
+    "South",
+    "East",
+    "West"
+   ],
+   "case": "live_only"
+  },
+  {
+   "id": 95027,
+   "post": 9527,
+   "type": "multiple_choice",
+   "text": "SYNTHETIC: Which made-up option wins contest number 3?",
+   "close_minutes": 207,
+   "options": [
+    "0 or 1",
+    "2",
+    "3",
+    "4",
+    "5 or more"
+   ],
+   "case": "live_only"
+  },
+  {
+   "id": 95028,
+   "post": 9528,
+   "type": "multiple_choice",
+   "text": "SYNTHETIC: Which made-up option wins contest number 4?",
+   "close_minutes": 208,
+   "options": [
+    "Alpha",
+    "Bravo",
+    "Charlie",
+    "Delta",
+    "Echo",
+    "Foxtrot"
+   ],
+   "case": "live_only"
+  },
+  {
+   "id": 95029,
+   "post": 9529,
+   "type": "multiple_choice",
+   "text": "SYNTHETIC: Which made-up option wins contest number 5?",
+   "close_minutes": 209,
+   "options": [
+    "Yes, before June",
+    "Yes, in June or later",
+    "No"
+   ],
+   "case": "live_only"
+  },
+  {
+   "id": 95030,
+   "post": 9530,
+   "type": "multiple_choice",
+   "text": "SYNTHETIC: Which made-up option wins contest number 6?",
+   "close_minutes": 210,
+   "options": [
+    "Lark",
+    "Heron",
+    "Swift",
+    "Wren"
+   ],
+   "case": "live_only"
+  },
+  {
+   "id": 95031,
+   "post": 9531,
+   "type": "multiple_choice",
+   "text": "SYNTHETIC: Which made-up option wins contest number 7?",
+   "close_minutes": 211,
+   "options": [
+    "Under 10",
+    "10 to 19",
+    "20 to 29",
+    "30 to 39",
+    "40 or more"
+   ],
+   "case": "live_only"
+  },
+  {
+   "id": 95032,
+   "post": 9532,
+   "type": "multiple_choice",
+   "text": "SYNTHETIC: Which made-up option wins contest number 8?",
+   "close_minutes": 212,
+   "options": [
+    "Red",
+    "Orange",
+    "Yellow",
+    "Green",
+    "Blue",
+    "Violet"
+   ],
+   "case": "live_only"
+  },
+  {
+   "id": 95033,
+   "post": 9533,
+   "type": "numeric",
+   "text": "SYNTHETIC: What will the made-up index number 1 read on 30 June 2027?",
+   "close_minutes": 213,
+   "lower": 0,
+   "upper": 100,
+   "open_lower": true,
+   "open_upper": true,
+   "zero_point": null,
+   "unit": "points",
+   "case": "fine"
+  },
+  {
+   "id": 95034,
+   "post": 9534,
+   "type": "numeric",
+   "text": "SYNTHETIC: How long will the made-up rail line number 2 be at the end of 2027?",
+   "close_minutes": 214,
+   "lower": 0,
+   "upper": 1000,
+   "open_lower": true,
+   "open_upper": true,
+   "zero_point": null,
+   "unit": "km",
+   "case": "tail_contradiction"
+  },
+  {
+   "id": 95035,
+   "post": 9535,
+   "type": "numeric",
+   "text": "SYNTHETIC: What will the made-up balance number 3 be at the end of 2027?",
+   "close_minutes": 215,
+   "lower": -50,
+   "upper": 50,
+   "open_lower": true,
+   "open_upper": true,
+   "zero_point": null,
+   "unit": "million USD",
+   "case": "fine"
+  },
+  {
+   "id": 95036,
+   "post": 9536,
+   "type": "numeric",
+   "text": "SYNTHETIC: How much made-up grain number 4 will be stored at the end of 2027?",
+   "close_minutes": 216,
+   "lower": 0,
+   "upper": 500,
+   "open_lower": true,
+   "open_upper": true,
+   "zero_point": null,
+   "unit": "thousand tonnes",
+   "case": "units_then_fixed"
+  },
+  {
+   "id": 95037,
+   "post": 9537,
+   "type": "numeric",
+   "text": "SYNTHETIC: How many people will attend the made-up meeting number 5?",
+   "close_minutes": 217,
+   "lower": 0,
+   "upper": 200,
+   "open_lower": false,
+   "open_upper": true,
+   "zero_point": null,
+   "unit": "people",
+   "case": "fine"
+  },
+  {
+   "id": 95038,
+   "post": 9538,
+   "type": "numeric",
+   "text": "SYNTHETIC: What will the made-up item number 6 cost on 1 June 2027?",
+   "close_minutes": 218,
+   "lower": 1000,
+   "upper": 5000,
+   "open_lower": false,
+   "open_upper": true,
+   "zero_point": null,
+   "unit": "USD",
+   "case": "fine"
+  },
+  {
+   "id": 95039,
+   "post": 9539,
+   "type": "numeric",
+   "text": "SYNTHETIC: How many days will the made-up project number 7 take?",
+   "close_minutes": 219,
+   "lower": 0,
+   "upper": 200,
+   "open_lower": false,
+   "open_upper": true,
+   "zero_point": null,
+   "unit": "days",
+   "case": "range_then_kept"
+  },
+  {
+   "id": 95040,
+   "post": 9540,
+   "type": "numeric",
+   "text": "SYNTHETIC: How many made-up incidents number 8 will be reported in 2027?",
+   "close_minutes": 220,
+   "lower": 0,
+   "upper": 100,
+   "open_lower": false,
+   "open_upper": false,
+   "zero_point": null,
+   "unit": "incidents",
+   "case": "held_at_closed_lower"
+  },
+  {
+   "id": 95041,
+   "post": 9541,
+   "type": "numeric",
+   "text": "SYNTHETIC: What share of the made-up survey number 9 will answer yes?",
+   "close_minutes": 221,
+   "lower": 0,
+   "upper": 100,
+   "open_lower": false,
+   "open_upper": false,
+   "zero_point": null,
+   "unit": "%",
+   "case": "fine"
+  },
+  {
+   "id": 95042,
+   "post": 9542,
+   "type": "numeric",
+   "text": "SYNTHETIC: How many downloads will the made-up app number 10 have by 1 July 2027?",
+   "close_minutes": 222,
+   "lower": 1,
+   "upper": 1000000,
+   "open_lower": true,
+   "open_upper": true,
+   "zero_point": 0,
+   "unit": "downloads",
+   "case": "fine"
+  },
+  {
+   "id": 95043,
+   "post": 9543,
+   "type": "numeric",
+   "text": "SYNTHETIC: What will the made-up fund number 11 be worth at the end of 2027?",
+   "close_minutes": 223,
+   "lower": 10,
+   "upper": 100000,
+   "open_lower": true,
+   "open_upper": true,
+   "zero_point": 0,
+   "unit": "thousand USD",
+   "case": "units_twice"
+  },
+  {
+   "id": 95044,
+   "post": 9544,
+   "type": "numeric",
+   "text": "SYNTHETIC: How many subscribers will the made-up channel number 12 have at the end of 2027?",
+   "close_minutes": 224,
+   "lower": 1,
+   "upper": 1000000,
+   "open_lower": false,
+   "open_upper": true,
+   "zero_point": 0,
+   "unit": "subscribers",
+   "case": "equal_values_twice"
+  },
+  {
+   "id": 95045,
+   "post": 9545,
+   "type": "numeric",
+   "text": "SYNTHETIC: How many made-up rocket launches number 13 will there be in each half of 2027?",
+   "close_minutes": 225,
+   "lower": 0,
+   "upper": 50,
+   "open_lower": false,
+   "open_upper": true,
+   "zero_point": null,
+   "unit": "launches",
+   "group": 9545,
+   "group_option": "First half of 2027",
+   "case": "fine"
+  },
+  {
+   "id": 95046,
+   "post": 9545,
+   "type": "numeric",
+   "text": "SYNTHETIC: How many made-up rocket launches number 13 will there be in each half of 2027?",
+   "close_minutes": 226,
+   "lower": 0,
+   "upper": 50,
+   "open_lower": false,
+   "open_upper": true,
+   "zero_point": null,
+   "unit": "launches",
+   "group": 9545,
+   "group_option": "Second half of 2027",
+   "case": "fine"
+  },
+  {
+   "id": 95047,
+   "post": 9547,
+   "type": "discrete",
+   "text": "SYNTHETIC: How many goals will the made-up team number 14 score in its next match?",
+   "close_minutes": 227,
+   "lower": -0.5,
+   "upper": 10.5,
+   "open_lower": false,
+   "open_upper": false,
+   "outcomes": 11,
+   "unit": "goals",
+   "case": "fine"
+  },
+  {
+   "id": 95048,
+   "post": 9548,
+   "type": "discrete",
+   "text": "SYNTHETIC: How many seats will the made-up party number 15 win?",
+   "close_minutes": 228,
+   "lower": 19.5,
+   "upper": 30.5,
+   "open_lower": false,
+   "open_upper": false,
+   "outcomes": 11,
+   "unit": "seats",
+   "case": "fine"
+  },
+  {
+   "id": 95049,
+   "post": 9549,
+   "type": "discrete",
+   "text": "SYNTHETIC: How many made-up storms number 16 will be named in March 2027?",
+   "close_minutes": 229,
+   "lower": -0.5,
+   "upper": 10.5,
+   "open_lower": false,
+   "open_upper": false,
+   "outcomes": 11,
+   "unit": "storms",
+   "case": "missing_outcome_line"
+  },
+  {
+   "id": 95050,
+   "post": 9550,
+   "type": "discrete",
+   "text": "SYNTHETIC: What will the made-up net change number 17 be in 2027?",
+   "close_minutes": 230,
+   "lower": -0.5,
+   "upper": 10.5,
+   "open_lower": true,
+   "open_upper": false,
+   "outcomes": 11,
+   "unit": "points",
+   "case": "fine"
+  },
+  {
+   "id": 95051,
+   "post": 9551,
+   "type": "discrete",
+   "text": "SYNTHETIC: How many made-up bills number 18 will pass in 2027?",
+   "close_minutes": 231,
+   "lower": -0.5,
+   "upper": 39.5,
+   "open_lower": false,
+   "open_upper": false,
+   "outcomes": 40,
+   "unit": "bills",
+   "case": "fine"
+  },
+  {
+   "id": 95052,
+   "post": 9552,
+   "type": "discrete",
+   "text": "SYNTHETIC: How many made-up medals number 19 will be won?",
+   "close_minutes": 232,
+   "lower": -0.5,
+   "upper": 40.5,
+   "open_lower": false,
+   "open_upper": false,
+   "outcomes": 41,
+   "unit": "medals",
+   "case": "fine"
+  },
+  {
+   "id": 95053,
+   "post": 9553,
+   "type": "discrete",
+   "text": "SYNTHETIC: What will the made-up net count number 20 be at the end of 2027?",
+   "close_minutes": 233,
+   "lower": -0.5,
+   "upper": 59.5,
+   "open_lower": true,
+   "open_upper": false,
+   "outcomes": 60,
+   "unit": "units",
+   "case": "fine"
+  },
+  {
+   "id": 95054,
+   "post": 9554,
+   "type": "discrete",
+   "text": "SYNTHETIC: How many made-up firms number 21 will join by the end of 2027?",
+   "close_minutes": 234,
+   "lower": -0.5,
+   "upper": 100.5,
+   "open_lower": false,
+   "open_upper": false,
+   "outcomes": 101,
+   "unit": "firms",
+   "case": "fine"
+  },
+  {
+   "id": 95055,
+   "post": 9555,
+   "type": "discrete",
+   "text": "SYNTHETIC: How many made-up ships number 22 will dock in January 2027?",
+   "close_minutes": 235,
+   "lower": -0.5,
+   "upper": 169.5,
+   "open_lower": false,
+   "open_upper": true,
+   "outcomes": 170,
+   "unit": "ships",
+   "case": "fine"
+  },
+  {
+   "id": 95056,
+   "post": 9556,
+   "type": "discrete",
+   "text": "SYNTHETIC: How many made-up launches number 23 will succeed in 2027?",
+   "close_minutes": 236,
+   "lower": -0.5,
+   "upper": 20.5,
+   "open_lower": false,
+   "open_upper": false,
+   "outcomes": 21,
+   "unit": "launches",
+   "case": "sum_130_then_fixed"
+  },
+  {
+   "id": 95057,
+   "post": 9557,
+   "type": "date",
+   "text": "SYNTHETIC: When will the made-up milestone number 24 be reached?",
+   "close_minutes": 237,
+   "lower_utc": "2027-01-01T00:00:00Z",
+   "upper_utc": "2028-01-01T00:00:00Z",
+   "open_lower": false,
+   "open_upper": true,
+   "case": "live_only"
+  },
+  {
+   "id": 95058,
+   "post": 9558,
+   "type": "date",
+   "text": "SYNTHETIC: When will the made-up report number 25 be published?",
+   "close_minutes": 238,
+   "lower_utc": "2027-02-01T00:00:00Z",
+   "upper_utc": "2029-02-01T00:00:00Z",
+   "open_lower": true,
+   "open_upper": true,
+   "case": "live_only"
+  },
+  {
+   "id": 95059,
+   "post": 9559,
+   "type": "date",
+   "text": "SYNTHETIC: When will the made-up vote number 26 take place?",
+   "close_minutes": 239,
+   "lower_utc": "2027-01-01T00:00:00Z",
+   "upper_utc": "2027-12-31T00:00:00Z",
+   "open_lower": false,
+   "open_upper": false,
+   "case": "live_only"
+  },
+  {
+   "id": 95060,
+   "post": 9560,
+   "type": "date",
+   "text": "SYNTHETIC: When will the made-up record number 27 be broken?",
+   "close_minutes": 240,
+   "lower_utc": "2026-12-31T00:00:00Z",
+   "upper_utc": "2030-12-31T00:00:00Z",
+   "open_lower": true,
+   "open_upper": false,
+   "case": "live_only"
+  }
+ ]
+}

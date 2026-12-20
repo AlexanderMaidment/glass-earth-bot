@@ -1592,6 +1592,7 @@ class ShadowForecaster(main.GlassEarthBot):
             read_back=False,
             second_lab=False,
             connection_retry=False,
+            p2_numeric="off",
             clock=clock,
             parallel_questions=parallel,
             max_failed_runs=None,

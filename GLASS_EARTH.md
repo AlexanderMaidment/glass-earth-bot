@@ -267,6 +267,75 @@ The models, token limits and worst-case assumptions are set at the top of
 `main.py`; the prices and the reservation are in `spend.py`, and the credit
 check is in `credit.py`.
 
+### P2's shadow and its allowance
+
+With the repository variable `GLASS_EARTH_P2_NUMERIC` set to `shadow`, P2
+(the numeric and discrete path in `p2_numeric.py`) is asked beside today's
+forecast and kept apart: the run posts each forecast, its comment and its
+spend lines exactly as with the switch off. P2 is asked in one pass after
+the run's last live forecast, up to `GLASS_EARTH_PARALLEL_QUESTIONS`
+questions at once, about each numeric or discrete question the run
+forecast on its usual route.
+
+The pass is paid from an allowance of its own,
+`GLASS_EARTH_P2_SHADOW_ALLOWANCE_USD`, in US dollars a UTC day, read only
+while the switch is at `shadow`. Unset or blank, it is 0, so P2 asks
+nothing. A value that is not an amount of 0 or more, written in the digits
+0 to 9 with at most 4 decimal places, stops the run before anything is
+fetched or spent: `3_00` or `1e3` stops it, and does not allow US$300 or
+US$1000 a day. The daily cap never counts the shadow's
+calls, and the shadow never uses the cap. Each of its calls is a line in
+`forecasts/spend.jsonl` with the event `p2_shadow_call` and the field
+`p2_shadow_allowance_usd` in place of `daily_cap_usd`. The two parts of the
+cap, the failed calls' share and the rests leave these lines out; the
+credit runway counts them, since the key paid for them, and says how much
+of each day was the shadow's.
+
+The allowance holds as the cap does. Earlier runs of the UTC day are
+counted from `forecasts/spend.jsonl`, each call reserves its worst case
+before it runs, and a call that fails or is cut off is booked at its worst
+case. A member is asked only while the allowance can hold its first ask and
+a second one, each at its worst case. If it cannot, the member waits for
+any other shadow call in flight to end and looks again; with none in
+flight, it is skipped with the reason `allowance` and nothing is called. A
+call that costs more than its own worst case can take the day past the
+allowance by that much, as on the cap. A line of the log that cannot be
+read and could be today's counts as the dearest shadow call on record, and
+the run's lines say the shadow's day as its allowance counts it. If the log
+cannot be read when the UTC day turns during a pass, the new day's spending
+is unknown: a call already made keeps its line, and the shadow calls
+nothing more in that run.
+
+No shadow call starts later than 8 minutes before the next scheduled
+forecast run (minute 7, 27 or 47 UTC), and the pass is stopped 3 minutes
+before it. There is no pass when another live forecast run wrote a spend
+line under 10 minutes before this run began, since the next run may then
+be waiting, or when the key's credit is low. While the live meter rests
+P2's model, P2 asks nothing. A failure anywhere in the pass is logged, and
+every forecast the run posted stands.
+
+Each note is sealed with the ledger key in a file of its own,
+`forecasts/p2_shadow.jsonl`, its box written first to
+`forecasts/p2_shadow_boxes.jsonl`, as the question's full record plus
+`p2`. A dry run writes it unsealed to `forecasts/dry_run/p2_shadow.jsonl`.
+The record keeps the live forecast's time, so a question that closes
+between its live forecast and the pass keeps its note. A publishing
+tournament run reveals a note once the ledger has revealed its question's
+forecast, with no request of its own. F1 reads the file as it reads the
+ledger, with the same resolutions: take R2 and R4 from `python
+scripts/f1_replay.py score --ledger forecasts/p2_shadow.jsonl --resolutions
+PATH`, and R1 and R3 from the run on `forecasts/ledger.jsonl`, since the
+shadow file holds only the questions the pass asked about.
+
+**The day's most.** With the switch at `shadow`, a UTC day can spend up to
+what the daily cap allows (the cap, plus at most one question's allowance
+past it for each kind of run, above) plus
+`GLASS_EARTH_P2_SHADOW_ALLOWANCE_USD`. Each run says so in its log at the
+start, and shows the shadow's spending beside the cap's at its start and at
+the end of its live work, before the pass; the pass's own line then gives
+the day's total. With the switch off or `true` nothing changes: at `true`
+P2's calls count against the cap, as before.
+
 ## Learning loop
 
 Every morning at 07:00 in Brisbane (21:00 UTC), the **Learning loop**

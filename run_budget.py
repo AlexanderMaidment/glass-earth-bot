@@ -19,7 +19,7 @@ from __future__ import annotations
 import os
 import re
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Callable
 
 RUN_BUDGET_ENV = "GLASS_EARTH_RUN_BUDGET_MINUTES"
@@ -103,6 +103,25 @@ def max_failed_runs_from_env(override: str | None = None) -> int | None:
             "Leave it unset for no limit."
         )
     return int(text)
+
+
+# The minutes past each hour, UTC, at which the forecast workflow is scheduled to start a run
+# (run_bot_on_tournament.yaml, cron "7,27,47 * * * *"; a test keeps the two the same).
+FORECAST_START_MINUTES = (7, 27, 47)
+
+
+def next_forecast_start(after: datetime) -> datetime:
+    """The first scheduled start of a forecast run (FORECAST_START_MINUTES, UTC) later than this moment."""
+    if after.tzinfo is None:
+        raise ValueError("next_forecast_start needs a time with its zone")
+    moment = after.astimezone(timezone.utc)
+    hour = moment.replace(minute=0, second=0, microsecond=0)
+    for hours in (0, 1):
+        for minute in FORECAST_START_MINUTES:
+            start = hour + timedelta(hours=hours, minutes=minute)
+            if start > moment:
+                return start
+    raise AssertionError("A scheduled start always comes within the hour")
 
 
 class RunBudget:

@@ -107,6 +107,10 @@ RECORD_FIELDS = (
     "code_commit",
     "run_url",
 )
+# Fields a record has only when the entry has them, placed after
+# RECORD_FIELDS: "p2" is P2's note (p2_numeric.question_note), numbers and
+# fixed words only, written only for a question P2 was asked about.
+OPTIONAL_RECORD_FIELDS = ("p2",)
 # Of each model forecast, the record keeps the model and the forecast, not
 # its readable form (which, like final_forecast_readable, can spell out
 # multiple choice options).
@@ -265,7 +269,8 @@ def options_as_indices(value: Any, options: list[str] | None) -> Any:
 def record_for(entry: Mapping[str, Any], salt: str) -> dict[str, Any]:
     """
     The record a sealed line commits to: the entry's RECORD_FIELDS, with
-    multiple choice options as indices, then option_count and the salt.
+    multiple choice options as indices, then each OPTIONAL_RECORD_FIELDS the
+    entry has, then option_count and the salt.
     """
     if not isinstance(salt, str) or not _SALT_HEX.fullmatch(salt):
         raise ValueError(f"The salt must be {SALT_BYTES} bytes in lowercase hex")
@@ -287,6 +292,9 @@ def record_for(entry: Mapping[str, Any], salt: str) -> dict[str, Any]:
         if isinstance(forecasts, list)
         else None
     )
+    for name in OPTIONAL_RECORD_FIELDS:
+        if name in entry:
+            record[name] = entry[name]
     record["option_count"] = (
         len(options) if options is not None and entry.get("type") == "multiple_choice" else None
     )
