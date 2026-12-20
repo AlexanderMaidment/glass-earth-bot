@@ -185,6 +185,85 @@ class AgreedReading(unittest.TestCase):
                 with self.assertLogs("option_parsing", level="INFO"):
                     self.agreed(in_percentages, in_fractions)
 
+    def assert_one_reading_and_one_forecast(self, first, second):
+        """
+        In either order the readings are one, and the forecast the bot sends,
+        read from the first, is the forecast the other gives on its own.
+        """
+        for readings in ((first, second), (second, first)):
+            with self.subTest(first=values_of(read(readings[0]))):
+                with self.assertLogs("option_parsing", level="INFO") as logs:
+                    agreed = self.agreed(*readings)
+                self.assertEqual(agreed, read(readings[0]))
+                self.assertIn("give the same forecast: read as one", logs.output[-1])
+                sent = option_list_from_raw(OPTIONS, agreed)
+                alone = option_list_from_raw(OPTIONS, read(readings[1]))
+                for one, other in zip(sent.predicted_options, alone.predicted_options):
+                    self.assertAlmostEqual(one.probability, other.probability, places=9)
+
+    # Alex's answer of 20 December 2026 (rule): "count two readings as one when
+    # the forecast we would send is the same after the rescale and the 1%
+    # floor". The next three tests pin it; the one after them shows readings
+    # whose forecasts differ after the rescale and the floor still refused.
+
+    def test_readings_that_differ_only_by_the_rescale_are_one_reading(self):
+        # One option holds the whole list: 1.02 in fractions in one reading,
+        # 98.5 in percentages in the other. Both rescale to all of it on Shade
+        # A, and the floor gives each other option 1%.
+        rest = [(name, 0) for name in OPTIONS[1:]]
+        in_fractions, in_percentages = rows([("Shade A", 1.02)] + rest), rows([("Shade A", 98.5)] + rest)
+        self.assert_one_reading_and_one_forecast(in_fractions, in_percentages)
+        sent = option_list_from_raw(OPTIONS, read(in_fractions))
+        for option, share in zip(sent.predicted_options, [0.96, 0.01, 0.01, 0.01, 0.01]):
+            self.assertAlmostEqual(option.probability, share, places=9)
+        # The whole list, at a sum of 1.02 in fractions and of 98.5 in percentages.
+        self.assert_one_reading_and_one_forecast(
+            rows(zip(OPTIONS, [share * 1.02 for share in SHARES])),
+            rows(zip(OPTIONS, [share * 98.5 for share in SHARES])),
+        )
+
+    def test_readings_a_small_scale_up_apart_are_one_reading(self):
+        # 5% more on every option, in fractions and in percentages: the
+        # rescale takes it out.
+        for scale in (1, 100):
+            with self.subTest(scale=scale):
+                self.assert_one_reading_and_one_forecast(
+                    rows(zip(OPTIONS, [share * scale for share in SHARES])),
+                    rows(zip(OPTIONS, [share * scale * 1.05 for share in SHARES])),
+                )
+
+    def test_readings_that_differ_only_below_the_floor_are_one_reading(self):
+        # Half a percent moved between two options under the 1% floor, and one
+        # such option at 0.5% or at 0: the floor raises each to 1%, and the
+        # rescale takes up the rest.
+        top = [("Shade A", 0.5), ("Shade B", 0.3), ("Shade C", 0.19)]
+        self.assert_one_reading_and_one_forecast(
+            rows(top + [("Shade D", 0.005), ("Shade E", 0.004)]),
+            rows(top + [("Shade D", 0.0), ("Shade E", 0.009)]),
+        )
+        self.assert_one_reading_and_one_forecast(
+            rows(top + [("Shade D", 0.005), ("Shade E", 0.005)]),
+            rows(top + [("Shade D", 0.005), ("Shade E", 0.0)]),
+        )
+
+    def test_readings_whose_forecasts_differ_after_the_rescale_and_the_floor_are_refused(self):
+        top = [("Shade A", 0.5), ("Shade B", 0.3), ("Shade C", 0.19)]
+        under = [("Shade D", 0.005), ("Shade E", 0.005)]
+        different = {
+            # Half a percent moved between two options above the floor.
+            "a shift above the floor": rows([("Shade A", 0.495), ("Shade B", 0.305), ("Shade C", 0.19)] + under),
+            # Half a percent moved from an option under the floor to one above it.
+            "a shift across the floor": rows(top[:2] + [("Shade C", 0.195), ("Shade D", 0.0), ("Shade E", 0.005)]),
+            # Shade E at 2% here, under the floor in the reading it is compared with.
+            "an option above the floor in one only": rows(top[:2] + [("Shade C", 0.18), ("Shade D", 0.0), ("Shade E", 0.02)]),
+            # 15% more on every option: past the sum's tolerance, it cannot be read.
+            "a scale-up past the tolerance": rows([(name, value * 1.15) for name, value in top + under]),
+        }
+        for what, other in different.items():
+            with self.subTest(what=what):
+                self.assert_refused(rows(top + under), other)
+                self.assert_refused(other, rows(top + under))
+
     def test_names_written_two_ways_are_one_reading(self):
         with self.assertLogs("option_parsing", level="INFO"):
             self.assertEqual(self.agreed(AS_NAMED, NAMED_ANOTHER_WAY), read(AS_NAMED))
@@ -305,10 +384,16 @@ class WhatTheParserIsShown(unittest.TestCase):
 
 class InsideTheBot(OfflineTestCase):
     def forecast(self, shape, readings=None):
-        answer = "\n".join(SHAPES[shape]["forecaster_answer"])
+        return self.forecast_with(
+            SHAPES[shape]["forecaster_answer"], readings or SHAPES[shape]["parser_readings"]
+        )
+
+    def forecast_with(self, answer_lines, readings, publish=False):
+        """The question forecast with this answer and these parser readings in turn; published if asked."""
+        answer = "\n".join(answer_lines)
         self.models.forecast_answer = lambda model, prompt, n: answer
-        self.models.parse_answer = readings_in_turn(readings or SHAPES[shape]["parser_readings"])
-        self.bot = self.make_bot(publish=False, skip=False)
+        self.models.parse_answer = readings_in_turn(readings)
+        self.bot = self.make_bot(publish=publish, skip=False)
         [report] = asyncio.run(self.bot.forecast_questions([question()], return_exceptions=True))
         return report
 
@@ -383,6 +468,48 @@ class InsideTheBot(OfflineTestCase):
         report = self.forecast("one_answer_with_names_written_two_ways")
         self.assertEqual(len(self.parser_calls()), 2, self.what_a_log_shows(report))
         self.assert_forecast(report)
+
+    def assert_sent_as_each_reading_gives_alone(self, answer_lines, readings):
+        """
+        Published: one try, the parser's two readings are one, and the forecast
+        posted is the forecast each reading gives on its own.
+        """
+        report = self.forecast_with(answer_lines, readings, publish=True)
+        self.assertIsInstance(report, ForecastReport, self.what_a_log_shows(report))
+        self.assertEqual(len(self.models.forecast_calls), 1)
+        self.assertEqual(len(self.parser_calls()), 2)
+        [sent] = self.metaculus.forecasts()
+        self.assertEqual(sent["question"], question().id_of_question)
+        posted = sent["probability_yes_per_category"]
+        self.assertEqual(list(posted), OPTIONS)
+        for reading in readings:
+            alone = option_list_from_raw(OPTIONS, read(reading))
+            for option in alone.predicted_options:
+                self.assertAlmostEqual(posted[option.option_name], option.probability, places=9)
+        return posted
+
+    def test_readings_that_differ_only_by_the_rescale_send_one_forecast(self):
+        # Alex's answer of 20 December 2026, through the bot to what is posted.
+        rest = [(name, 0) for name in OPTIONS[1:]]
+        posted = self.assert_sent_as_each_reading_gives_alone(
+            ["Adjusted forecast:", "Shade A: 98.5%"] + [f"{name}: 0%" for name in OPTIONS[1:]],
+            [rows([("Shade A", 1.02)] + rest), rows([("Shade A", 98.5)] + rest)],
+        )
+        for option, share in zip(OPTIONS, [0.96, 0.01, 0.01, 0.01, 0.01]):
+            self.assertAlmostEqual(posted[option], share, places=9)
+
+    def test_readings_a_small_scale_up_apart_send_one_forecast(self):
+        self.assert_sent_as_each_reading_gives_alone(
+            SHAPES["one_answer_in_two_notations"]["forecaster_answer"],
+            [IN_PERCENTAGES, rows(zip(OPTIONS, [share * 105 for share in SHARES]))],
+        )
+
+    def test_readings_that_differ_only_below_the_floor_send_one_forecast(self):
+        top = [("Shade A", 0.5), ("Shade B", 0.3), ("Shade C", 0.19)]
+        self.assert_sent_as_each_reading_gives_alone(
+            ["Adjusted forecast:", "Shade A: 50%", "Shade B: 30%", "Shade C: 19%", "Shade D: 0.5%", "Shade E: 0.4%"],
+            [rows(top + [("Shade D", 0.005), ("Shade E", 0.004)]), rows(top + [("Shade D", 0.0), ("Shade E", 0.009)])],
+        )
 
     def test_two_readings_that_differ_get_no_forecast(self):
         # Refused by agreed_reading now, where structure_output refused them
