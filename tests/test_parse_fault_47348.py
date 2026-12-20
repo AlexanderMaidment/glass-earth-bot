@@ -33,7 +33,10 @@ after the rescale and the 1% floor; a list in percentages mostly on a name
 that is no option, which was read as fractions and posted, is refused; and
 binary, numeric and date parsing are not changed. Readings that differ,
 where one names an option twice, are refused as well: that applies his
-answer 2 to a case he was not asked about.
+answer 2 to a case he was not asked about. So is one list that names an
+option twice, first in percentages and last in fractions (the FUP review's
+finding): it ends in a refusal, so his answer 2 keeps the code, and the tests
+prove the refusal.
 Everything here is SYNTHETIC; nothing reaches the network.
 """
 
@@ -193,6 +196,43 @@ class AListInPercentagesMostlyOnANameThatIsNoOption(unittest.TestCase):
             got = option_list_from_raw(OPTIONS, read(rows(list(zip(OPTIONS, shares)) + [("Total", 1.02)])))
         for option, share in zip(got.predicted_options, shares):
             self.assertAlmostEqual(option.probability, share / 1.02, places=9)
+
+
+def in_percentages(pairs):
+    return [(name, value * 100) for name, value in pairs]
+
+
+class AListThatNamesAnOptionTwiceInTwoNotations(unittest.TestCase):
+    """
+    The FUP review's finding of 20 December 2026: the check above also
+    refuses a list read as fractions with a value above 1.1 under an option's
+    own name, when a later row for that option replaces it. 78e26fe read such
+    a list by its last values. The list does not show which notation holds
+    the final answer: with the base rates in percentages and then the final
+    answer in fractions, 78e26fe's option_list_from_raw gave the final answer;
+    with the final answer in percentages and then the base rates in
+    fractions, it gave the base rates (both measured). It ends in a refusal,
+    so by Alex's answer 2 of 20 December 2026 (rule) the code stays, and this
+    test proves the refusal. That applies his answer 2 to a form he was not
+    asked about.
+    """
+
+    def test_it_is_refused_whichever_notation_holds_the_final_answer(self):
+        final, base = list(zip(OPTIONS, SHARES)), list(zip(OPTIONS, BASE_RATES))
+        for what, pairs in {
+            "the base rates in percentages, then the final answer": in_percentages(base) + final,
+            "the final answer in percentages, then the base rates": in_percentages(final) + base,
+            "one option in percentages, then the final answer": [("Shade A", 46)] + final,
+        }.items():
+            with self.subTest(what=what):
+                with self.assertRaisesRegex(ValueError, "^A value read is above 1.1, so the list is in percentages"):
+                    option_list_from_raw(OPTIONS, read(rows(pairs)))
+
+    def test_the_findings_two_option_example_is_refused(self):
+        # The finding's own example: A 30, B 70, A 0.4, B 0.6.
+        reading = read(rows([("Shade A", 30), ("Shade B", 70), ("Shade A", 0.4), ("Shade B", 0.6)]))
+        with self.assertRaisesRegex(ValueError, "^A value read is above 1.1, so the list is in percentages"):
+            option_list_from_raw(["Shade A", "Shade B"], reading)
 
 
 class AgreedReading(unittest.TestCase):
@@ -604,6 +644,25 @@ class InsideTheBot(OfflineTestCase):
             report = self.forecast_with(answer, [rows(final + base), rows(base)], publish=True)
         self.assertEqual(self.metaculus.forecasts(), [])
         self.assert_fails_as_question_47348_did(report, "ValueError", "agreed_reading")
+
+    def test_a_list_that_names_each_option_twice_in_two_notations_is_not_posted(self):
+        # The FUP review's finding of 20 December 2026, through the bot with
+        # publish on: the parser reads the base rates in percentages and then
+        # the final answer in fractions, alike twice, so the readings are one.
+        # 78e26fe's option_list_from_raw read the last values (measured); now
+        # the list is refused when it is read, every try fails the same way,
+        # and nothing is posted (Alex's answer 2 of 20 December 2026, applied).
+        final, base = list(zip(OPTIONS, SHARES)), list(zip(OPTIONS, BASE_RATES))
+        answer = [
+            "Reference class and base rate: SYNTHETIC. Base rates: Shade A 30%, Shade B 30%, "
+            "Shade C 20%, Shade D 10%, Shade E 10%.",
+            "Current evidence: SYNTHETIC.",
+            "Adjusted forecast:",
+        ] + [f"{name}: {share:.1%}" for name, share in final]
+        with self.assertLogs("main", level="INFO"):
+            report = self.forecast_with(answer, [rows(in_percentages(base) + final)], publish=True)
+        self.assertEqual(self.metaculus.forecasts(), [])
+        self.assert_fails_as_question_47348_did(report, "ValueError", "option_list_from_raw")
 
     def test_two_readings_that_differ_get_no_forecast(self):
         # Refused by agreed_reading now, where structure_output refused them
