@@ -120,7 +120,8 @@ has tests named for it in tests/test_parity_rulings.py):
     why_fewer_draws), in the public console of a live run too.
 17. Parity on beside an ensemble above one no longer stops the run: parity
     is off for it, every question takes today's path, and a setting_ignored
-    alert says why (fit_to_ensemble).
+    alert says why (fit_to_ensemble): a warning, at most once a UTC day
+    (alerts.ONCE_A_DAY, ruling 9 of 21 Dec 2026).
 33. The draws are kept apart (spend.RESTED_APART): a failed draw never
     pauses today's single call to the same model, however much failed
     draws have booked, nor a failed single call the draws. (The draws' own
@@ -380,8 +381,10 @@ def fit_to_ensemble(
     ensemble of one. With parity on and another ensemble size, parity is
     off for the run and every question takes today's path; the second value
     says so, for the run's alert (setting_ignored). (rule) Alex's ruling 17
-    of 20 Dec 2026: fall back to today's path and raise an alert. Otherwise
-    the settings come back as given, with None.
+    of 20 Dec 2026: fall back to today's path and raise an alert. (rule) His
+    ruling 9 of 21 Dec 2026 on that alert: "Once a day, as a warning."
+    (alerts.ONCE_A_DAY; every run still says the line on its console).
+    Otherwise the settings come back as given, with None.
     """
     if not settings.on or ensemble_size == 1:
         return settings, None

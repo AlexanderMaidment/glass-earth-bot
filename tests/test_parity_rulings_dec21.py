@@ -13,6 +13,7 @@ import asyncio
 import json
 from datetime import timedelta
 from decimal import Decimal
+from unittest import mock
 
 import support  # noqa: F401  First: it blocks the network and keeps litellm on its local price list.
 
@@ -22,6 +23,7 @@ from litellm.types.utils import Choices, Message, Usage
 import parity
 import spend
 from parity_fakes import NOW, TODAY, UNREADABLE, ParityTestCase, binary, choice, shares, write_history, yes
+from test_parity_rulings import binary_post  # a SYNTHETIC open post of the test area
 from virtual_time import run_virtual
 
 OPUS = "openrouter/anthropic/claude-opus-5.5"
@@ -823,3 +825,118 @@ class Ruling8FailedDrawQuarterTests(ParityTestCase):
         # Two draws fit the quarter of US$1.00 at once and were running; none is counted after.
         self.assertEqual((seen, running), ([1, 2], 2 * gate.plan.draw_worst_usd))
         self.assertEqual((meter.draws_running, meter.failed_draws_today), (Decimal("0"), Decimal("0")))
+
+
+CLASH = (
+    "GLASS_EARTH_PARITY is on, but GLASS_EARTH_ENSEMBLE_SIZE is 3, not 1: parity is off in this run, "
+    "and every question takes today's path"
+)
+CLASH_LINE = f"::warning title=A setting could not be used::Run: a setting could not be used: {CLASH}"
+RAISED_EARLIER = "Alerts: none new. Raised earlier today and not recorded again: 1 setting_ignored."
+
+
+class Ruling9OnceADayWarningTests(ParityTestCase):
+    """(rule) Ruling 9, on the alert of ruling 17 (parity on beside an ensemble above one): "Once a day, as a warning." """
+
+    ALERTS = "forecasts/alerts.jsonl"
+
+    def book(self, moment):
+        from alerts import AlertBook
+
+        said = []
+        book = AlertBook(run_mode="tournament", github_actions=True, enabled=True, out=said.append, clock=lambda: moment)
+        return book, said
+
+    @staticmethod
+    def clash():
+        return parity.fit_to_ensemble(parity.ParitySettings(on=True), 3, "GLASS_EARTH_ENSEMBLE_SIZE")[1]
+
+    def test_ruling_9_the_alert_is_a_warning_of_a_once_a_day_kind(self):
+        import alerts
+
+        self.assertEqual(self.clash(), CLASH)
+        self.assertEqual(alerts.KINDS["setting_ignored"][0], "warning")
+        self.assertIn("setting_ignored", alerts.ONCE_A_DAY)
+
+    def test_ruling_9_one_warning_and_one_line_a_day_and_no_run_fails_on_it(self):
+        from datetime import datetime, timezone
+
+        first, said = self.book(datetime(2026, 12, 21, 0, 5, tzinfo=timezone.utc))
+        self.assertTrue(first.add("setting_ignored", detail=self.clash()).new_today)
+        # Met again in the same run: not said, not written.
+        self.assertFalse(first.add("setting_ignored", detail=self.clash()).new_today)
+        self.assertEqual(said, [CLASH_LINE])
+        self.assertEqual([(line["kind"], line["level"], line["utc_day"]) for line in self.read_jsonl(self.ALERTS)],
+                         [("setting_ignored", "warning", "2026-12-21")])
+        # A warning never ends a run with a failing exit code, so no email either.
+        self.assertIsNone(first.finish())
+
+        # The 72nd run of the day: nothing said, nothing written, and its last line says why.
+        late, said = self.book(datetime(2026, 12, 21, 23, 59, 59, tzinfo=timezone.utc))
+        self.assertFalse(late.add("setting_ignored", detail=self.clash()).new_today)
+        self.assertEqual((said, late.alerts), ([], []))
+        self.assertEqual(len(self.read_jsonl(self.ALERTS)), 1)
+        self.assertEqual(late.summary_line(), RAISED_EARLIER)
+        self.assertIsNone(late.finish())
+
+        # The next UTC day it is said again, once.
+        next_day, said = self.book(datetime(2026, 12, 22, 0, 0, 1, tzinfo=timezone.utc))
+        self.assertTrue(next_day.add("setting_ignored", detail=self.clash()).new_today)
+        self.assertEqual(said, [CLASH_LINE])
+        self.assertEqual([line["utc_day"] for line in self.read_jsonl(self.ALERTS)], ["2026-12-21", "2026-12-22"])
+        self.assertIsNone(next_day.finish())
+
+    def test_ruling_9_another_ensemble_size_is_other_news_and_is_said(self):
+        from datetime import datetime, timezone
+
+        moment = datetime(2026, 12, 21, 9, 0, tzinfo=timezone.utc)
+        first, _ = self.book(moment)
+        first.add("setting_ignored", detail=self.clash())
+        later, said = self.book(moment)
+        other = parity.fit_to_ensemble(parity.ParitySettings(on=True), 5, "GLASS_EARTH_ENSEMBLE_SIZE")[1]
+        self.assertTrue(later.add("setting_ignored", detail=other).new_today)
+        self.assertEqual(len(said), 1)
+        self.assertEqual(len(self.read_jsonl(self.ALERTS)), 2)
+
+    def test_ruling_9_runs_of_one_day_record_the_alert_once_and_each_still_says_why_and_forecasts(self):
+        import contextlib
+        import io
+        from collections import Counter
+        from datetime import datetime, timezone
+
+        import main
+
+        self.metaculus.posts_page = {"next": None, "previous": None, "results": [binary_post(1)]}
+        self.set_env(
+            GLASS_EARTH_PARITY="true",
+            GLASS_EARTH_ENSEMBLE_SIZE="3",
+            OPENROUTER_API_KEY="sk-or-synthetic-key",
+            GLASS_EARTH_SIDE_ALLOWANCE_USD="4.00",
+        )
+        self.fakes.single_answer = yes(64)
+        consoles = []
+        moments = (
+            datetime(2026, 12, 21, 9, 0, tzinfo=timezone.utc),
+            datetime(2026, 12, 21, 9, 20, tzinfo=timezone.utc),
+            datetime(2026, 12, 22, 9, 0, tzinfo=timezone.utc),
+        )
+        for moment in moments:
+            with mock.patch.object(main, "_utc_now", return_value=moment), contextlib.redirect_stdout(io.StringIO()) as console:
+                [report] = main.run(["--mode", "test_questions", "--dry-run", "--daily-cap-usd", "9.00"])
+            self.assertEqual(report.prediction, 0.64)
+            consoles.append(console.getvalue())
+        # Every run says on its console that parity is off, and why.
+        for console in consoles:
+            self.assertIn(f"Parity: {CLASH}.", console)
+        # The alert is on file once for each day: the second run of 21 Dec wrote nothing for it.
+        alerts = self.read_jsonl("forecasts/dry_run/alerts.jsonl")
+        self.assertEqual(
+            [(line["kind"], line["level"], line["detail"], line["utc_day"]) for line in alerts],
+            [("setting_ignored", "warning", CLASH, "2026-12-21"), ("setting_ignored", "warning", CLASH, "2026-12-22")],
+        )
+        self.assertIn("Alerts: 1 (1 setting_ignored).", consoles[0])
+        self.assertIn(RAISED_EARLIER, consoles[1])
+        self.assertIn("Alerts: 1 (1 setting_ignored).", consoles[2])
+        # Each run took today's path: three forecasts of the ensemble, no draw.
+        made = Counter(line["purpose"] for line in self.read_jsonl("forecasts/dry_run/spend.jsonl") if line["event"] == "model_call")
+        self.assertEqual((made["forecaster"], made[parity.FORECASTER_PURPOSE], made[parity.OLD_FORECAST_PURPOSE]), (9, 0, 0))
