@@ -10,9 +10,19 @@ SYNTHETIC.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import io
 import json
+import logging
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
 from datetime import timedelta
 from decimal import Decimal
+from pathlib import Path
 from unittest import mock
 
 import support  # noqa: F401  First: it blocks the network and keeps litellm on its local price list.
@@ -22,7 +32,7 @@ from litellm.types.utils import Choices, Message, Usage
 
 import parity
 import spend
-from parity_fakes import NOW, TODAY, UNREADABLE, ParityTestCase, binary, choice, shares, write_history, yes
+from parity_fakes import NOW, TODAY, UNREADABLE, ParityTestCase, binary, choice, history_lines, shares, write_history, yes
 from test_parity_rulings import binary_post  # a SYNTHETIC open post of the test area
 from virtual_time import run_virtual
 
@@ -940,3 +950,408 @@ class Ruling9OnceADayWarningTests(ParityTestCase):
         # Each run took today's path: three forecasts of the ensemble, no draw.
         made = Counter(line["purpose"] for line in self.read_jsonl("forecasts/dry_run/spend.jsonl") if line["event"] == "model_call")
         self.assertEqual((made["forecaster"], made[parity.FORECASTER_PURPOSE], made[parity.OLD_FORECAST_PURPOSE]), (9, 0, 0))
+
+
+# ---------------------------------------------------------------- ruling 10
+
+# What the draws and the single forecast answer in these tests, in percent: no two alike, and none like a
+# cost, a count, an ID or a time the fakes use.
+DRAW_PERCENTS = (13.57, 24.68, 35.79, 46.81, 57.93)
+SINGLE_PERCENT = 86.42
+MONEY = re.compile(r"US\$-?\d+(?:\.\d+)?")
+MODEL_NAMES = ("anthropic/claude-opus-5.5", "openai/gpt-6.1-terra", "anthropic/claude-fable-5.1")
+THIRD_PARTY = ("forecasting_tools", "litellm", "LiteLLM", "asyncio", "httpx", "httpcore", "openai", "urllib3")
+DRIVER = Path(__file__).resolve().parent / "live_run_driver.py"
+
+
+def marks_of(*percents: float) -> list[str]:
+    """
+    How a value would show in a line, however it were written: as a percent (13.57, 13.57%) or as a
+    probability (0.1357, .1357, 0.13570000000000002). Four digits each, so nothing else has them by chance.
+    """
+    marks = []
+    for percent in percents:
+        digits = f"{round(percent * 100):04d}"
+        marks += [f"{digits[:2]}.{digits[2:]}", digits]
+    return marks
+
+
+def numbers_shown(line: str) -> list[str]:
+    """
+    What could be a probability or a percentage in a line: a number with a decimal point, or a percent sign.
+    Money (US$ and its amount) and the models' own names are left out first; whole numbers are counts and IDs.
+    """
+    for name in MODEL_NAMES:
+        line = line.replace(name, "")
+    return re.findall(r"\d+\.\d+|\d*\s*%|percent", MONEY.sub("", line), flags=re.IGNORECASE)
+
+
+class Ruling10NoValueShownTests(ParityTestCase):
+    """
+    (rule) Ruling 10, on the per-question parity lines in a live run's public console (IDs, money, counts):
+    "Keep them in the console, as long as they never show a probability or a draw's value."
+
+    The draws and the single forecast answer with values of their own. None of them, in any spelling, may be
+    in a line the run shows or logs on the parity path, and parity's own lines hold no probability and no
+    percentage at all. The lines read here are every line the bot's own code logs, at any level, and every
+    line any other code logs at INFO or above: a run logs from INFO (main.py, run_log.py), so the DEBUG lines
+    of forecasting-tools and litellm, which hold each model call's text, are never written by one.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.fakes.costs = {"research": "0.02", "summary": "0.0003", "draw": "0.01", "parser": "0.0002", "forecast": "0.04"}
+        self.fakes.draw_answers = {n: yes(percent) for n, percent in enumerate(DRAW_PERCENTS, start=1)}
+        self.fakes.single_answer = yes(SINGLE_PERCENT)
+
+    def run_and_read(self, bot, questions):
+        """The reports, and the lines of the run: (logger's name, text) for each line logged, and what it printed."""
+        records: list[logging.LogRecord] = []
+
+        class Keep(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                records.append(record)
+
+        handler, root = Keep(level=logging.DEBUG), logging.getLogger()
+        level = root.level
+        root.setLevel(logging.DEBUG)
+        root.addHandler(handler)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as printed:
+                reports = self.forecast(bot, questions)
+        finally:
+            root.removeHandler(handler)
+            root.setLevel(level)
+        lines = [
+            (record.name, record.getMessage())
+            for record in records
+            if record.levelno >= logging.INFO or not record.name.startswith(THIRD_PARTY)
+        ]
+        lines += [("printed", line) for line in printed.getvalue().splitlines() if line.strip()]
+        return reports, lines
+
+    def assert_no_value(self, lines, marks):
+        for name, line in lines:
+            for mark in marks:
+                self.assertNotIn(mark, line, f"{name}: {line[:200]}")
+
+    def parity_lines(self, lines):
+        """Parity's own lines: each starts with the word."""
+        own = [line for _, line in lines if line.startswith("Parity")]
+        for line in own:
+            self.assertEqual(numbers_shown(line), [], line)
+            self.assertNotIn("SYNTHETIC", line)
+        return own
+
+    def test_ruling_10_the_checks_would_see_a_value(self):
+        self.assertEqual(marks_of(13.57, 5.5), ["13.57", "1357", "05.50", "0550"])
+        for shown in ("posted 0.1357", "posted 13.57%", "median .1357", "0.13570000000000002", "1357 basis points"):
+            self.assertTrue(any(mark in shown for mark in marks_of(13.57)), shown)
+        for line in ("the median is 0.36", "36% yes", "36 %", "about 36 percent", "posted: 0.5", "1.0"):
+            self.assertNotEqual(numbers_shown(f"Parity: question 90001 (post 9001): {line}"), [], line)
+        ok = (
+            "Parity: question 90001 (post 9001): 2 of 5 draws read: 1 failed (1 RuntimeError); the question cap "
+            "stopped the draws, with US$0.2603 of it kept for today's single forecast; posted: the draws' aggregate"
+        )
+        self.assertEqual(numbers_shown(ok), [])
+        self.assertEqual(numbers_shown(parity.ParitySettings(on=True).describe()), [])
+
+    def test_ruling_10_no_line_of_a_question_with_five_draws_shows_a_value(self):
+        bot = self.parity_bot(publish=True)
+        [report], lines = self.run_and_read(bot, [binary(1)])
+        # The draws were read and aggregated, and the single forecast was made, unposted.
+        self.assertEqual(report.prediction, 0.3579)
+        note = self.notes(publish=True)[90001]
+        self.assertEqual((note["draws_read"], note["old"]["made"], note["old"]["forecast"]), (5, True, {"probability_yes": 0.8642}))
+        self.assert_no_value(lines, marks_of(*DRAW_PERCENTS, SINGLE_PERCENT))
+        own = self.parity_lines(lines)
+        self.assertEqual(len(own), 1, own)
+        self.assertTrue(own[0].startswith("Parity for question 90001 (post 9001): five_and_old"), own)
+        # Each of the six forecasts left its two lines in the log, without its text or its value.
+        logged = [line for name, line in lines if name == "main"]
+        url = "https://www.metaculus.com/questions/9001/"
+        self.assertEqual(logged.count(f"Reasoning for URL {url}: not logged (a parity call)."), 6)
+        self.assertEqual(logged.count(f"Forecasted URL {url}: read, and its value is not logged (a parity call)."), 6)
+        self.assertEqual([line for line in logged if "with prediction" in line or "Probability" in line], [])
+
+    def test_ruling_10_no_line_of_a_multiple_choice_question_shows_a_share(self):
+        draws = [(13.57, 24.68, 61.75), (17.29, 28.31, 54.40), (12.34, 23.45, 64.21), (14.26, 25.37, 60.37), (16.48, 27.59, 55.93)]
+        single = (41.53, 37.86, 20.61)
+        self.fakes.draw_answers = {n: shares(*row) for n, row in enumerate(draws, start=1)}
+        self.fakes.single_answer = shares(*single)
+        bot = self.parity_bot()
+        [report], lines = self.run_and_read(bot, [choice(1)])
+        note = self.notes()[95001]
+        self.assertEqual((note["draws_read"], note["old"]["made"], note["posted"]["source"]), (5, True, "draws"))
+        posted = [option.probability * 100 for option in report.prediction.predicted_options]
+        every = [percent for row in (*draws, single) for percent in row] + posted
+        self.assert_no_value(lines, marks_of(*every))
+        self.parity_lines(lines)
+        self.assertEqual([line for name, line in lines if name == "main" and "with prediction" in line], [])
+
+    def test_ruling_10_the_lines_for_fewer_draws_hold_ids_money_and_counts_only(self):
+        from forecasting_tools import NumericQuestion
+
+        seen: list[str] = []
+
+        def collect(bot, questions, marks=marks_of(*DRAW_PERCENTS, SINGLE_PERCENT)):
+            reports, lines = self.run_and_read(bot, questions)
+            self.assert_no_value([pair for pair in lines if pair[1].startswith("Parity")], marks)
+            own = self.parity_lines(lines)
+            seen.extend(own)
+            return reports, lines
+
+        with self.subTest("a plan of three draws"):
+            import main
+
+            question = binary(1)
+            worst = self.parity_bot(max_usd="5.00")._worst_case_question_cost(question, main.DEFAULT_FORECASTER)
+            collect(self.parity_bot(max_usd="5.00", cap=str(worst + Decimal("1.50"))), [question])
+        with self.subTest("no room for draws"):
+            write_history(history_lines("2026-12-20", 20, "0.20"))
+            collect(self.parity_bot(cap="3.00"), [binary(2)])
+            Path("forecasts/spend.jsonl").unlink()
+        with self.subTest("failed, cut-off and unreadable draws, and the retry round"):
+            self.fakes.counts.clear()
+            self.fakes.draw_answers = {1: yes(13.57), 2: RuntimeError("SYNTHETIC 46.81%"), 3: UNREADABLE, 4: yes(24.68),
+                                       5: TimeoutError("SYNTHETIC"), 6: yes(35.79), 7: yes(57.93)}
+            self.fakes.draw_endings = {4: {"finish_reason": "length"}}
+            collect(self.parity_bot(max_usd="5.00"), [binary(3)])
+            self.fakes.draw_endings = {}
+        with self.subTest("the question's cap, with room kept for the single forecast"):
+            self.fakes.counts.clear()
+            self.fakes.draw_answers = {1: yes(13.57), 2: RuntimeError("SYNTHETIC"), 3: yes(35.79), 4: yes(46.81), 5: yes(57.93)}
+            collect(self.parity_bot(max_usd="0.80"), [binary(4)])
+        with self.subTest("the failed draws' quarter, and the day's stop"):
+            # Failed draws booked US$0.50 earlier today, of the US$1.00 they may at a cap of US$4.00: draw 1
+            # is read, draw 2 fails at its worst case, and no third draw fits. The next question gets none.
+            Path("forecasts/spend.jsonl").unlink()
+            write_history([{"event": spend.DRAW_FAILED_EVENT, "utc_day": TODAY, "run_mode": "tournament",
+                            "failed_draw_usd": "0.50", "cap_basis_usd": "0", "synthetic_history": True}])
+            self.fakes.counts.clear()
+            self.fakes.draw_answers = {1: yes(13.57), 2: RuntimeError("SYNTHETIC"), 3: yes(35.79), 4: yes(46.81), 5: yes(57.93)}
+            self.fakes.seconds = {"draw": 40.0}
+            collect(self.parity_bot(cap="4.00", max_usd="5.00"), [binary(5), binary(6)])
+            self.fakes.seconds = {}
+            Path("forecasts/spend.jsonl").unlink()
+        with self.subTest("a type that keeps today's path"):
+            numeric = NumericQuestion(
+                question_text="SYNTHETIC: How many?", id_of_post=9101, id_of_question=91001,
+                page_url="https://www.metaculus.com/questions/9101/", upper_bound=10, lower_bound=0,
+                open_upper_bound=False, open_lower_bound=False, background_info="SYNTHETIC background.",
+            )
+            numeric.already_forecasted = False
+            collect(self.parity_bot(), [numeric], marks=[])
+        with self.subTest("an error parity did not plan for"):
+            self.fakes.counts.clear()
+            self.fakes.draw_answers = {n: yes(percent) for n, percent in enumerate(DRAW_PERCENTS, start=1)}
+
+            async def broken(**kwargs):
+                raise RuntimeError("SYNTHETIC 13.57%")
+
+            with mock.patch.object(parity, "run_draws", broken):
+                collect(self.parity_bot(), [binary(7)])
+        # Every kind of line was met: the plan's, and why a question got fewer than five draws.
+        kinds = (
+            "Parity for question 90001 (post 9001): three",
+            "3 of 5 draws read: the plan gave 3: the reserve left room for this much",
+            "0 of 5 draws read: the plan gave none: the reserve left no room for extra draws",
+            "its one retry round was made",
+            "1 CutOffAtLimit",
+            "the question cap stopped the draws, with US$",
+            "the failed-draw quarter stopped the draws",
+            "parity is stopped for the day: failed draws have booked US$",
+            "its type keeps today's path",
+            "its draws are not used: an error parity did not plan for (RuntimeError)",
+            "Parity draw 2 dropped: RuntimeError",
+        )
+        for kind in kinds:
+            self.assertTrue(any(kind in line for line in seen), f"{kind}\n" + "\n".join(seen))
+
+    def test_ruling_10_the_fall_back_single_call_is_logged_as_today_and_no_draw_is(self):
+        # Two draws are read and the rest fail, also in the retry round: the question gets today's single
+        # call, posted as today, and that call is logged as today. No draw's value is in any line.
+        self.fakes.draw_answers = {1: yes(13.57), 2: yes(24.68), **{n: RuntimeError("SYNTHETIC") for n in range(3, 20)}}
+        bot = self.parity_bot(max_usd="5.00")
+        [report], lines = self.run_and_read(bot, [binary(1)])
+        self.assertEqual((report.prediction, self.notes()[90001]["posted"]["source"]), (0.8642, "single call"))
+        self.assert_no_value(lines, marks_of(13.57, 24.68))
+        self.parity_lines(lines)
+        url = "https://www.metaculus.com/questions/9001/"
+        logged = [line for name, line in lines if name == "main"]
+        self.assertEqual(logged.count(f"Forecasted URL {url} with prediction: 0.8642."), 1)
+        self.assertEqual(logged.count(f"Reasoning for URL {url}: {yes(SINGLE_PERCENT)}"), 1)
+
+    def test_ruling_10_with_parity_off_todays_two_lines_are_as_before(self):
+        bot = self.parity_bot(on=False)
+        [report], lines = self.run_and_read(bot, [binary(1)])
+        self.assertEqual(report.prediction, 0.8642)
+        url = "https://www.metaculus.com/questions/9001/"
+        logged = [line for name, line in lines if name == "main"]
+        self.assertIn(f"Reasoning for URL {url}: {yes(SINGLE_PERCENT)}", logged)
+        self.assertIn(f"Forecasted URL {url} with prediction: 0.8642.", logged)
+        # A multiple choice question: its text, and its options as read.
+        self.fakes.single_answer = shares(41.53, 37.86, 20.61)
+        [report], more = self.run_and_read(bot, [choice(1)])
+        url = "https://www.metaculus.com/questions/9501/"
+        logged = [line for name, line in more if name == "main"]
+        self.assertIn(f"Reasoning for URL {url}: {shares(41.53, 37.86, 20.61)}", logged)
+        self.assertEqual(len([line for line in logged if line.startswith(f"Forecasted URL {url} with prediction: predicted_options=[")]), 1, logged)
+        for pair in (*lines, *more):
+            self.assertNotIn("parity call", pair[1])
+            self.assertFalse(pair[1].startswith("Parity"), pair)
+
+    def test_ruling_10_the_filter_changes_two_lines_on_the_parity_path_and_nothing_off_it(self):
+        import main
+        from metered_llm import booked_as
+
+        def passed(message, *args):
+            record = logging.LogRecord("main", logging.INFO, "main.py", 1, message, args or None, None)
+            self.assertTrue(main._ParityLogFilter().filter(record))
+            return record.getMessage()
+
+        url = "https://www.metaculus.com/questions/9001/"
+        text = f"Reasoning for URL {url}: {yes(13.57)}"
+        value = f"Forecasted URL {url} with prediction: 0.1357."
+        # Off the parity path, as with parity off: every line is as it was written.
+        self.assertFalse(main._on_parity_path())
+        self.assertEqual((passed(text), passed(value)), (text, value))
+        for purpose in (parity.FORECASTER_PURPOSE, parity.OLD_FORECAST_PURPOSE):
+            token = booked_as.set(purpose)
+            try:
+                self.assertTrue(main._on_parity_path())
+                self.assertEqual(passed(text), f"Reasoning for URL {url}: not logged (a parity call).")
+                self.assertEqual(passed(value), f"Forecasted URL {url}: read, and its value is not logged (a parity call).")
+                # A line put together from arguments is read the same way, and a multiple choice or numeric one too.
+                self.assertEqual(passed("Reasoning for URL %s: %s", url, yes(13.57)), f"Reasoning for URL {url}: not logged (a parity call).")
+                self.assertEqual(
+                    passed(f"Forecasted URL {url} with prediction: predicted_options=[PredictedOption(option_name='A', probability=0.1357)]."),
+                    f"Forecasted URL {url}: read, and its value is not logged (a parity call).",
+                )
+                # Any other line passes as written.
+                other = "Parity draw 2 dropped: RuntimeError"
+                self.assertEqual(passed(other), other)
+            finally:
+                booked_as.reset(token)
+        # Today's own purposes are not the parity path.
+        token = booked_as.set("forecaster")
+        try:
+            self.assertEqual(passed(value), value)
+        finally:
+            booked_as.reset(token)
+
+    def test_ruling_10_a_runs_own_parity_lines_hold_settings_only(self):
+        import main
+
+        self.metaculus.posts_page = {"next": None, "previous": None, "results": [binary_post(1)]}
+        self.set_env(GLASS_EARTH_PARITY="true", OPENROUTER_API_KEY="sk-or-synthetic-key", GLASS_EARTH_SIDE_ALLOWANCE_USD="4.00")
+        with mock.patch.object(main, "_utc_now", return_value=NOW), contextlib.redirect_stdout(io.StringIO()) as console:
+            [report] = main.run(["--mode", "test_questions", "--dry-run", "--daily-cap-usd", "9.00"])
+        self.assertEqual(report.prediction, 0.3579)
+        shown = console.getvalue().splitlines()
+        own = [line for line in shown if line.startswith("Parity")]
+        self.assertEqual(own, [parity.ParitySettings(on=True).describe()])
+        self.assertEqual(numbers_shown(own[0]), [])
+        marks = marks_of(*DRAW_PERCENTS, SINGLE_PERCENT)
+        self.assertEqual([line for line in shown for mark in marks if mark in line], [])
+
+
+class Ruling10LiveConsoleTests(unittest.TestCase):
+    """
+    The public console of a live run on GitHub Actions with parity on: the real main.main() in a process of
+    its own (tests/live_run_driver.py, scenario parity), on fakes. What that process writes to stdout and
+    stderr is what the run's log on GitHub shows. (rule) Ruling 10: "Keep them in the console, as long as
+    they never show a probability or a draw's value."
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        import live_run_driver
+
+        cls.driver = live_run_driver
+        cls._tmp = tempfile.TemporaryDirectory()
+        folder = Path(cls._tmp.name)
+        with open(folder / "stdout.txt", "wb") as out, open(folder / "stderr.txt", "wb") as err:
+            process = subprocess.Popen(
+                [sys.executable, str(DRIVER), "parity", str(folder)],
+                stdout=out, stderr=err, env=dict(os.environ, PYTHONUTF8="1"),
+            )
+            try:
+                cls.exit_code = process.wait(timeout=600)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+                raise
+        cls.console = [
+            line
+            for name in ("stdout.txt", "stderr.txt")
+            for line in (folder / name).read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        cls.log_file = folder / "runner_temp" / "glass-earth-run-4242.log"
+        cls.log_text = cls.log_file.read_text(encoding="utf-8") if cls.log_file.exists() else None
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp.cleanup()
+
+    def test_ruling_10_the_run_posted_every_question_with_parity_on(self):
+        self.assertEqual(self.exit_code, 0, self.console)
+        posted = [line for line in self.console if re.match(r"^Question 7000[123] \(.*\): posted, ", line)]
+        self.assertEqual(len(posted), 3, self.console)
+
+    def test_ruling_10_the_parity_lines_stay_in_the_console(self):
+        own = [line for line in self.console if line.startswith("Parity")]
+        self.assertEqual(own[0], parity.ParitySettings(on=True).describe())
+        fewer = [line for line in own if line.startswith("Parity: question ")]
+        # One question lost draws to a failed call and its own cap, one to a draw cut off at its limit.
+        self.assertEqual(len(fewer), 2, own)
+        self.assertEqual(len(own), 3, own)
+        self.assertRegex(
+            fewer[0],
+            r"^Parity: question 7000\d \(post 700\d\): 2 of 5 draws read: 1 failed \(1 RuntimeError\); the question cap "
+            r"stopped the draws, with US\$0\.\d+ of it kept for today's single forecast; posted: the draws' aggregate$",
+        )
+        self.assertRegex(
+            fewer[1],
+            r"^Parity: question 7000\d \(post 700\d\): 4 of 5 draws read: 1 failed \(1 CutOffAtLimit\); "
+            r"posted: the draws' aggregate$",
+        )
+
+    def test_ruling_10_no_console_line_shows_a_draws_value_or_a_forecast(self):
+        marks = marks_of(*self.driver.PARITY_DRAW_PERCENTS, self.driver.PARITY_SINGLE_PERCENT)
+        for line in self.console:
+            for mark in marks:
+                self.assertNotIn(mark, line)
+            for content in ("SYNTHETIC", "Probability", "probability_yes", "Reference class", self.driver.MARKER):
+                self.assertNotIn(content, line)
+        for line in self.console:
+            if line.startswith("Parity"):
+                self.assertEqual(numbers_shown(line), [], line)
+
+    def test_ruling_10_in_the_runners_log_file_only_the_posted_report_lists_its_forecasts(self):
+        # The file that stays on the runner and is never uploaded or committed. What the parity path writes
+        # to it, for each draw and for the unposted single forecast, holds no text and no value. One thing in
+        # it is today's and unchanged: the template's report of each posted forecast (the comment's own text),
+        # which lists the forecasts the posted one was made from, here the draws. The unposted single
+        # forecast is in no report, so its value is nowhere in the file.
+        self.assertIsNotNone(self.log_text)
+        start = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} - (\S+) - [A-Z]+ - ")
+        records: list[tuple[str, str]] = []
+        for line in self.log_text.splitlines():
+            found = start.match(line)
+            if found:
+                records.append((found.group(1), line))
+            elif records:
+                records[-1] = (records[-1][0], records[-1][1] + "\n" + line)
+        self.assertTrue(any(name == "main" and "not logged (a parity call)" in text for name, text in records))
+        marks = marks_of(*self.driver.PARITY_DRAW_PERCENTS, self.driver.PARITY_SINGLE_PERCENT)
+        report_logger = "forecasting_tools.forecast_bots.forecast_bot"
+        for name, text in records:
+            if name != report_logger:
+                for mark in marks:
+                    self.assertNotIn(mark, text, f"{name}: {text[:200]}")
+        reports = [text for name, text in records if name == report_logger and "parity draw" in text]
+        self.assertTrue(reports)
+        for mark in marks_of(self.driver.PARITY_SINGLE_PERCENT):
+            self.assertNotIn(mark, self.log_text)

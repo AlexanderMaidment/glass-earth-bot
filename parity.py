@@ -180,6 +180,18 @@ for it in tests/test_parity_rulings_dec21.py):
    it booked counts, its parsing included. This takes the place of the
    draws' own rest (ruling 33): a draw's model is never rested, and a
    failed draw still never pauses today's single call.
+9. The alert of ruling 17 is a warning raised at most once a UTC day
+   (alerts.ONCE_A_DAY).
+10. The per-question lines stay in a live run's public console (draws_line,
+    run_log.note), and they never show a probability or a draw's value:
+    IDs, money, counts, limit names and exception types only. The same
+    holds for every line the parity path logs. A draw's text ends in its
+    value, so for a draw, and for the unposted single forecast, the two
+    lines today's forecast code logs (the text, then the value) say only
+    that one was read (main.py, _ParityLogFilter). The
+    template's report of a posted forecast is today's and still lists the
+    forecasts it was made from, in the run's log file and never in a live
+    run's console.
 """
 
 from __future__ import annotations
@@ -1013,7 +1025,9 @@ def draws_line(question_id: Any, post_id: Any, text: str) -> str:
     The run's line for a question that got fewer than DRAWS draws read
     (ruling 15): its IDs, then why. The text holds money, counts, limit
     names and exception types only, never anything of the question or of an
-    answer: run_log.note() shows it in a live run's public console.
+    answer: run_log.note() shows it in a live run's public console. (rule)
+    Alex's ruling 10 of 21 Dec 2026: "Keep them in the console, as long as
+    they never show a probability or a draw's value."
     """
     return f"Parity: question {question_id} (post {post_id}): {text}"
 

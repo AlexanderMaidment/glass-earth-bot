@@ -572,6 +572,56 @@ def _question_tag(question: MetaculusQuestion) -> QuestionTag:
     )
 
 
+def _on_parity_path() -> bool:
+    """
+    Whether the code running now is a parity draw or parity's unposted single
+    forecast: their calls, and only theirs, are booked under parity's two
+    purposes (booked_as, set in _parity_draw and _parity_old_forecast).
+    Today's single call, posted or as the fall-back from parity, is not.
+    """
+    return booked_as.get() in (parity.FORECASTER_PURPOSE, parity.OLD_FORECAST_PURPOSE)
+
+
+class _ParityLogFilter(logging.Filter):
+    """
+    Today's forecast code logs each forecast in two lines: its text
+    ("Reasoning for URL ..."), then its value ("Forecasted URL ... with
+    prediction: ..."). On the parity path each of the two says only that
+    it happened: a draw's text ends in its value. (rule) Alex's ruling 10 of
+    21 Dec 2026 keeps parity's lines "as long as they never show a
+    probability or a draw's value". The text and the value stay in the
+    sealed record, and a posted forecast's in its comment.
+
+    A filter on this module's logger, so the forecast functions themselves
+    are as they were, for every question type, and off the parity path
+    every line is written as before. It never drops a line.
+    """
+
+    REASONING = "Reasoning for URL "
+    FORECAST = "Forecasted URL "
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not _on_parity_path():
+            return True
+        try:
+            text = record.getMessage()
+        except Exception:
+            # A line that cannot be put together is not one to pass on from here.
+            text, record.msg, record.args = "", "A log line of a parity call could not be read.", None
+        for start, rest in (
+            (self.REASONING, "not logged (a parity call)."),
+            (self.FORECAST, "read, and its value is not logged (a parity call)."),
+        ):
+            if text.startswith(start):
+                # The address is the line's next word; it holds the post's ID and nothing of the answer.
+                address = text[len(start):].split(None, 1)[0].rstrip(":") if text[len(start):].strip() else "?"
+                record.msg, record.args = f"{start}{address}: {rest}", None
+        return True
+
+
+logger.addFilter(_ParityLogFilter())
+
+
 def _last_forecast_on_metaculus(question: MetaculusQuestion) -> datetime | None:
     try:
         return question.timestamp_of_my_last_forecast
