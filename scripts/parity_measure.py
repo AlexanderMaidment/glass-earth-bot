@@ -26,8 +26,10 @@ about half are each type however early the run stops (20 draws: 10 binary,
 
 Hard limits, in code (rule):
 - at most MAX_DRAWS draws to the parity model and MAX_USD booked, counted
-  over every run booked under LABEL in the spend log given (use the same log
-  for every run);
+  over every run booked under LABEL in the spend log. A paid run books in
+  one log only, forecasts/dry_run/spend.jsonl, where a local bot run books
+  (paid_spend_log), and a paid run given any other --spend-log is refused
+  before any call;
 - before each draw, what is booked under LABEL plus that draw's worst case
   (the bot's own worst case for a forecast and its parsing) must stay within
   the limit, or the run stops;
@@ -54,7 +56,7 @@ From the top folder of this checkout, on fakes:
 Paid, with Alex's yes only:
 
     <bot venv python> scripts\\parity_measure.py --paid --env-file <bot checkout>\\.env
-        --spend-log forecasts\\dry_run\\spend.jsonl --out <folder>\\parity_measure.json
+        --out <folder>\\parity_measure.json
 
 The JSON in --out is written again after every draw. Per draw: question ID,
 type, ok, failed or refused, the failure kind (timeout, length, unparsed,
@@ -634,12 +636,25 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         "--spend-log",
         type=Path,
         default=None,
-        help="the spend log to book in and count from (default with --paid: forecasts/dry_run/spend.jsonl "
-        "in this checkout, where a local bot run books; without: a new file beside --out)",
+        help="on fakes: the spend log to book in and count from (default: a new file beside --out); "
+        "a paid run books in forecasts/dry_run/spend.jsonl, where a local bot run books, and no other",
     )
     parser.add_argument("--draws", default=str(MAX_DRAWS), help=f"draws in this run, 1 to {MAX_DRAWS}")
     parser.add_argument("--max-usd", default=money_text(MAX_USD), help=f"the limit on all booked under {LABEL}, at most {MAX_USD}")
     return parser.parse_args(argv)
+
+
+def paid_spend_log(root: Path = ROOT) -> Path:
+    """
+    The one spend log every paid run books in and counts its limits from:
+    forecasts/dry_run/spend.jsonl, where a local bot run books. check()
+    refuses a paid run with any other, so the limits count every paid run.
+    """
+    return (root / spend.spend_log_paths(github_actions=False)[0]).resolve()
+
+
+def _same_path(first: Path, second: Path) -> bool:
+    return os.path.normcase(str(first)) == os.path.normcase(str(second))
 
 
 def check(args: argparse.Namespace) -> Settings:
@@ -664,10 +679,15 @@ def check(args: argparse.Namespace) -> Settings:
     out = args.out.resolve()
     if out.exists():
         raise StartRefused(f"{out} exists: give a new --out")
-    if args.spend_log is not None:
+    if args.paid:
+        spend_log = paid_spend_log()
+        if args.spend_log is not None and not _same_path(args.spend_log.resolve(), spend_log):
+            raise StartRefused(
+                f"a paid run books in {spend_log} and in no other spend log, so that every paid run counts "
+                f"against the same {MAX_DRAWS} draws and US${MAX_USD}: give no --spend-log"
+            )
+    elif args.spend_log is not None:
         spend_log = args.spend_log.resolve()
-    elif args.paid:
-        spend_log = (ROOT / spend.spend_log_paths(github_actions=False)[0]).resolve()
     else:
         spend_log = out.with_name(out.stem + ".spend.jsonl")
         if spend_log.exists():

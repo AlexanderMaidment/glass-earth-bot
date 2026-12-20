@@ -47,6 +47,9 @@ SPEC = importlib.util.spec_from_file_location("parity_measure", SCRIPT)
 measure = importlib.util.module_from_spec(SPEC)
 sys.modules["parity_measure"] = measure
 SPEC.loader.exec_module(measure)
+# The script's own paid_spend_log. Every test runs with it patched to the test's run/spend.jsonl
+# (MeasureTestCase), so that no test books in a checkout's forecasts/dry_run/spend.jsonl.
+PAID_SPEND_LOG = measure.paid_spend_log
 
 NOW = datetime(2026, 12, 20, 6, 0, tzinfo=timezone.utc)
 DRAW_MODEL = "openrouter/anthropic/claude-opus-5.5"
@@ -220,6 +223,9 @@ class MeasureTestCase(OfflineTestCase):
         self.loop = VirtualTimeLoop()
         self.stdout = ""
         self.stderr = ""
+        paid_log = mock.patch.object(measure, "paid_spend_log", return_value=Path("run/spend.jsonl").resolve())
+        paid_log.start()
+        self.addCleanup(paid_log.stop)
 
     def now(self) -> datetime:
         return NOW + timedelta(seconds=self.loop.time())
@@ -635,13 +641,36 @@ class TheGuardsTest(MeasureTestCase):
         self.assertEqual(self.fake.requests, [])
         self.assertFalse(Path("run").exists())
 
-    def test_the_paid_default_spend_log_is_where_a_local_bot_run_books(self):
+    def test_the_paid_spend_log_is_where_a_local_bot_run_books(self):
+        self.assertEqual(spend.spend_log_paths(github_actions=False)[0], Path("forecasts/dry_run/spend.jsonl"))
+        self.assertEqual(PAID_SPEND_LOG(), (ROOT / "forecasts" / "dry_run" / "spend.jsonl").resolve())
         env_file = self.env_file(f"OPENROUTER_API_KEY={FAKE_KEY}\n")
         with mock.patch.object(measure.dotenv, "dotenv_values", side_effect=AssertionError("read")):
             settings = measure.check(measure.parse_args(["--paid", "--env-file", str(env_file), "--out", "run/out.json"]))
-        self.assertEqual(spend.spend_log_paths(github_actions=False)[0], Path("forecasts/dry_run/spend.jsonl"))
-        self.assertEqual(settings.spend_log, (ROOT / "forecasts" / "dry_run" / "spend.jsonl").resolve())
+            # Naming the paid log itself is no other log.
+            named = measure.check(
+                measure.parse_args(["--paid", "--env-file", str(env_file), "--out", "run/out.json", "--spend-log", "run/spend.jsonl"])
+            )
+        self.assertEqual(settings.spend_log, measure.paid_spend_log())
+        self.assertEqual(named.spend_log, settings.spend_log)
         self.assertEqual((settings.draws, settings.limit), (20, Decimal("5.00")))
+
+    def test_a_paid_run_with_another_spend_log_is_refused_before_any_call(self):
+        # The limits count one log, so a paid run books in one log only (measure.paid_spend_log). Twenty
+        # draws are booked there already: a paid run with a new log would start again from zero.
+        write_log([booked_line(cost="0.05") for _ in range(20)])
+        env_file = self.env_file(f"OPENROUTER_API_KEY={FAKE_KEY}\n")
+        with mock.patch.object(measure.dotenv, "dotenv_values", side_effect=AssertionError("read")) as reader:
+            code = self.run_measure("--paid", "--env-file", str(env_file), out="other/out.json", spend_log="other/spend.jsonl")
+        self.assertEqual(code, 2, self.stdout)
+        self.assertIn("Refused to start: a paid run books in ", self.stdout)
+        self.assertIn("give no --spend-log", self.stdout)
+        reader.assert_not_called()
+        self.assertEqual(self.fake.requests, [])
+        self.assertFalse(Path("other").exists())
+        # The same paid run on the paid log stops before its first draw: the twenty are booked there.
+        self.assertEqual(self.run_measure("--paid", "--env-file", str(env_file), out="other/out.json", spend_log=None), 1)
+        self.assertEqual((self.result("other/out.json")["stopped_by"], self.fake.requests), ("draw limit", []))
 
     def test_an_existing_out_or_fake_spend_log_is_refused(self):
         Path("run").mkdir()
