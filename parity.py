@@ -98,6 +98,19 @@ never skips a question (tests/test_parity.py names a test for each):
 12. A plan that cannot be made (the spend log cannot be read, say) leaves
     the question on today's path, with no draws and no paired record, and
     the run goes on (main.py, _forecast_one).
+
+Alex's rulings of 20 Dec 2026, by the numbers of the lead's report (each
+has tests named for it in tests/test_parity_rulings.py):
+
+11. The allowance (the busiest day minus those done today) counts every
+    run and every tournament in the spend log (read_history).
+14. A low-value question holds back both reserves, their sum
+    (room_after_reserves).
+35. A question taken up and waiting for room holds no money yet, so the
+    reserve counts it with those waiting (main.py, _forecast_one).
+36. Any error parity did not plan for, after the plan is made, leaves the
+    question to today's single call with no paired record: every question
+    gets a forecast (main.py, _parity_predictions).
 """
 
 from __future__ import annotations

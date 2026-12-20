@@ -2105,11 +2105,28 @@ class GlassEarthBot(ForecastBot):
         parity's median or mean of them. None when the question gets today's
         single call: the switch is off, the plan has no draws, or fewer than
         3 draws were read after the one retry round. The note for the sealed
-        record is kept either way.
+        record is kept either way. Any other error leaves the question to
+        today's single call too, with no paired record: every question gets
+        a forecast (ruling 36). A cancelled question stays cancelled.
         """
         plan = _parity_plan.get()
         if plan is None:
             return None
+        try:
+            return await self._parity_draws_for(question, research, plan)
+        except Exception as error:
+            self._parity_notes.pop(question.id_of_question, None)
+            # The type only: the message can hold model output.
+            logger.warning(
+                f"Parity: question {question.id_of_question} (post {question.id_of_post}): no parity forecast "
+                f"({type(error).__name__}); today's single call takes it"
+            )
+            return None
+
+    async def _parity_draws_for(
+        self, question: MetaculusQuestion, research: str, plan: parity.Plan
+    ) -> list[ReasonedPrediction[PredictionTypes]] | None:
+        """_parity_predictions with a plan, before its net for errors."""
         question_id = question.id_of_question
         timer = asyncio.get_running_loop().time
         began = timer()
@@ -2171,7 +2188,12 @@ class GlassEarthBot(ForecastBot):
                 f"Parity: the {run.limited} stopped the draws for {question.page_url}; "
                 f"the {len(run.read)} read are aggregated"
             )
-        return [draw.prediction for draw in run.read]
+        predictions = [draw.prediction for draw in run.read]
+        # The posted forecast is parity's aggregate of these
+        # (_aggregate_predictions). Made once here as well, so that draws it
+        # cannot take fall back under the net above, not fail the question.
+        parity.aggregate(question, [prediction.prediction_value for prediction in predictions])
+        return predictions
 
     async def _parity_draw(
         self, question: MetaculusQuestion, research: str, number: int

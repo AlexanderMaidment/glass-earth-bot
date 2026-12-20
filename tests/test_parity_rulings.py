@@ -18,7 +18,7 @@ from unittest import mock
 import support  # noqa: F401  First: it blocks the network and keeps litellm on its local price list.
 
 import parity
-from parity_fakes import TODAY, ParityTestCase, binary, history_lines, write_history
+from parity_fakes import TODAY, ParityTestCase, binary, history_lines, write_history, yes
 
 DAY_BEFORE = "2026-12-20"
 
@@ -118,6 +118,42 @@ class Ruling35WaitingForRoomTests(ParityTestCase):
         self.forecast(self.parity_bot(cap="50.00"), [binary(n) for n in range(1, 4)])
         notes = self.notes()
         self.assertEqual([notes[90000 + n]["plan"]["questions_to_come"] for n in range(1, 4)], [2, 1, 0])
+
+
+class Ruling36FallBackTests(ParityTestCase):
+    def failing(self, error):
+        def fail(*args, **kwargs):
+            raise error("SYNTHETIC: parity did not plan for this")
+
+        return fail
+
+    def test_ruling_36_any_unexpected_error_in_the_draws_leaves_the_question_to_todays_single_call(self):
+        # Before any draw, after the draws (the note), and in the aggregate of the draws read.
+        for name, error in (("run_draws", RuntimeError), ("note", KeyError), ("aggregate", ValueError)):
+            with self.subTest(where=name):
+                self.tearDown()
+                self.setUp()
+                self.fakes.single_answer = yes(64)
+                bot = self.parity_bot()
+                with mock.patch.object(parity, name, self.failing(error)):
+                    reports = self.forecast(bot, [binary(1), binary(2)])
+                self.assertTrue(all(not isinstance(report, BaseException) for report in reports), reports)
+                self.assertEqual([report.prediction for report in reports], [0.64, 0.64])
+                # Today's single call made each forecast, and no paired record claims otherwise.
+                self.assertEqual(self.calls_by_purpose()["forecaster"], 2)
+                self.assertEqual(self.notes(), {})
+                self.assertEqual([alert.kind for alert in bot.alerts.alerts if alert.kind == "question_failed"], [])
+                self.assertEqual(bot.meter.skips, [])
+
+    def test_ruling_36_the_fall_back_does_not_catch_a_cancelled_question(self):
+        import asyncio
+
+        bot = self.parity_bot()
+        with mock.patch.object(parity, "run_draws", self.failing(asyncio.CancelledError)):
+            reports = self.forecast(bot, [binary(1)])
+        self.assertEqual(self.notes(), {})
+        self.assertEqual(self.calls_by_purpose()["forecaster"], 0)
+        self.assertTrue(all(isinstance(report, BaseException) for report in reports), reports)
 
 
 class Ruling14BothReservesTests(ParityTestCase):
