@@ -2464,8 +2464,8 @@ _NO_NAME_BEFORE, _NO_NAME_AFTER = r"(?<![A-Za-z0-9_])", r"(?![A-Za-z0-9_])"
 def imported_names(source: str) -> set[str]:
     """
     The modules a source imports, by their first name: import x, from x import
-    y, and a module asked for by its name as text, import_module("x") or
-    __import__("x").
+    y, and a module asked for by its name as text, import_module("x"),
+    __import__("x") or runpy's run_module("x").
     """
     found = set()
     for node in ast.walk(ast.parse(source)):
@@ -2476,7 +2476,7 @@ def imported_names(source: str) -> set[str]:
         elif isinstance(node, ast.Call) and node.args:
             called = getattr(node.func, "attr", None) or getattr(node.func, "id", None)
             asked = node.args[0]
-            if called in ("import_module", "__import__") and isinstance(asked, ast.Constant):
+            if called in ("import_module", "__import__", "run_module") and isinstance(asked, ast.Constant):
                 if isinstance(asked.value, str):
                     found.add(asked.value.split(".")[0])
     return found
@@ -2524,8 +2524,9 @@ def names_of_this_shadow(text: str) -> list[str]:
     Each of this shadow's own names a text holds, sorted: a setting (or a longer
     name that starts with one), one of its files, its log branch, one of its
     modules, or a name its part of spend.py defines. An empty list: the text
-    names none. The module shadow is left to imported_names: its bare name is
-    the word P2 uses too.
+    names none. The bare name shadow is the word P2 uses too, so it is found
+    only where the module is run by its name: python -m shadow, or "-m",
+    "shadow" in an argument list. Elsewhere it is left to imported_names.
     """
     files = {f"{name}.py" for name in SHADOW_MODULES} | {shadow.SHADOW_WORKFLOW}
     files |= {path.name for path in (REPO / "scripts").glob("shadow*")}
@@ -2533,6 +2534,9 @@ def names_of_this_shadow(text: str) -> list[str]:
     found = {name for name in shadow_settings() if re.search(_NO_NAME_BEFORE + re.escape(name), text)}
     found |= {name for name in files | {shadow.LOG_BRANCH} if re.search(_NO_NAME_BEFORE + re.escape(name), text)}
     found |= {name for name in whole if re.search(_NO_NAME_BEFORE + re.escape(name) + _NO_NAME_AFTER, text)}
+    # A module run by its name: -m then a space, or "-m", then the name in an argument list.
+    run = _NO_NAME_BEFORE + r"-m(?:\s+|[\"']\s*,\s*[\"'])"
+    found |= {name for name in SHADOW_MODULES if re.search(run + re.escape(name) + _NO_NAME_AFTER, text)}
     return sorted(found)
 
 
@@ -2737,6 +2741,29 @@ class Isolation(ShadowCase):
         for text, named in hooks.items():
             with self.subTest(hook=text):
                 self.assertEqual(names_of_this_shadow(text), sorted(named))
+
+    def test_the_names_check_finds_this_shadow_run_by_its_module_name(self):
+        # The bare name shadow is the word P2 uses too, so a text may hold it. Run as a module by its name, it is
+        # a hook all the same: found on a command line, in an argument list, and through runpy. SYNTHETIC lines.
+        hooks = {
+            "      - run: python -m shadow cards  # P2": ["shadow"],
+            'subprocess.run([sys.executable, "-m", "shadow", "cards"])': ["shadow"],
+            "subprocess.run(['python', '-m', 'shadow_seal'])": ["shadow_seal"],
+        }
+        for text, named in hooks.items():
+            with self.subTest(hook=text):
+                self.assertEqual(names_of_this_shadow(text), named)
+        workflow = "name: SYNTHETIC live workflow\n      - run: python -m shadow cards  # P2"
+        with self.assertRaises(AssertionError) as caught:
+            self.assert_no_hook_in_live_workflow(workflow)
+        self.assertIn("shadow", str(caught.exception))
+        runs = 'import runpy\nrunpy.run_module("shadow", run_name="__main__")'
+        self.assertEqual(imported_names(runs), {"runpy", "shadow"})
+        # Another module run by its name, a longer name, and P2's words: not this shadow.
+        for text in ("      - run: python -m unittest discover -s tests", "python -m shadowed", "python -m p2_shadow",
+                     "--p2-numeric shadow", 'if self.p2_numeric == "shadow":'):
+            with self.subTest(other=text):
+                self.assertEqual(names_of_this_shadow(text), [])
 
     def test_meter_paths_never_touch_forecasts(self):
         self.post(*lines_for("binary", "conditional"))
