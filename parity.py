@@ -106,6 +106,9 @@ has tests named for it in tests/test_parity_rulings.py):
     run and every tournament in the spend log (read_history).
 14. A low-value question holds back both reserves, their sum
     (room_after_reserves).
+33. The draws are rested apart (spend.RESTED_APART): a failed draw never
+    pauses today's single call to the same model, nor a failed single call
+    the draws.
 35. A question taken up and waiting for room holds no money yet, so the
     reserve counts it with those waiting (main.py, _forecast_one).
 36. Any error parity did not plan for, after the plan is made, leaves the

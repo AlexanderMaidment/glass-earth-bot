@@ -174,6 +174,13 @@ REST_MINUTES = 60
 # The two ways a model is rested (SpendMeter.rest_state).
 RESTED_FOR_NOW = "for now"
 RESTED_FOR_THE_DAY = "for the day"
+# Purposes whose calls are rested apart from every other call to the same
+# model (rest_key): parity's draws (parity.FORECASTER_PURPOSE), with the
+# parsing calls booked as a draw. A failed draw then never pauses today's
+# single forecast call to that model, and a failed single call never pauses
+# the draws (Alex's ruling 33 of 20 Dec 2026). Their failed calls still count
+# in what failed calls have booked today, as every failed call does.
+RESTED_APART = frozenset({"parity_forecaster"})
 
 
 # The least one unreadable line of a spend log counts as against today's cap
@@ -328,13 +335,20 @@ def is_web_search_model(model: str) -> bool:
     return model.endswith(":online")
 
 
-def rest_key(model: str) -> str:
+def rest_key(model: str, purpose: object = None) -> str:
     """
     What a model is rested as (FAILED_CALL_SHARE): its price key, and apart
     from it the same model with web search, whose calls can fail on their own.
+    A call for a purpose in RESTED_APART is rested apart again, as the same
+    key with its purpose added.
     """
     key = price_key(model)
-    return f"{key}:online" if is_web_search_model(model) else key
+    return _rest_name(f"{key}:online" if is_web_search_model(model) else key, purpose)
+
+
+def _rest_name(key: str, purpose: object) -> str:
+    """A rest key with the purpose added when it rests apart (RESTED_APART)."""
+    return f"{key} ({purpose})" if isinstance(purpose, str) and purpose in RESTED_APART else key
 
 
 def estimate_tokens(text: str) -> int:
@@ -889,6 +903,7 @@ class SpendMeter:
                     is_call = event == "model_call"
                     model = record.get("model")
                     web_search = record.get("web_search") is True
+                    purpose = record.get("purpose")
                     failed = str(record.get("outcome") or "").startswith("failed")
                     worst_case = record.get("worst_case_usd")
                     recorded_at = record.get("recorded_at_utc")
@@ -914,7 +929,7 @@ class SpendMeter:
                     if failed:
                         self.failed_before_run += booked
                     if isinstance(model, str):
-                        key = f"{model}:online" if web_search else model
+                        key = _rest_name(f"{model}:online" if web_search else model, purpose)
                         # A time that cannot be read counts as now: the rest then lasts its whole length.
                         moment = _moment_or(recorded_at, started)
                         if key not in last_call or moment >= last_call[key][0]:
@@ -1006,18 +1021,19 @@ class SpendMeter:
         """What failed calls may book of today's cap before a failing model is rested for the day."""
         return self.cap * FAILED_CALL_LIMIT_SHARE
 
-    def is_failing(self, model: str) -> bool:
-        """Whether this model's last call today failed."""
-        return rest_key(model) in self._last_failed_at
+    def is_failing(self, model: str, purpose: str | None = None) -> bool:
+        """Whether this model's last call today failed (for a purpose that rests apart: its last such call)."""
+        return rest_key(model, purpose) in self._last_failed_at
 
-    def rest_state(self, model: str) -> str | None:
+    def rest_state(self, model: str, purpose: str | None = None) -> str | None:
         """
         None when this model may be called. RESTED_FOR_NOW when a call to it
         would be refused and it gets one call again REST_MINUTES after its
         last failed call; RESTED_FOR_THE_DAY when it is refused until the
-        next UTC day (see FAILED_CALL_SHARE).
+        next UTC day (see FAILED_CALL_SHARE). A call for a purpose in
+        RESTED_APART goes by that purpose's own calls to the model.
         """
-        key = rest_key(model)
+        key = rest_key(model, purpose)
         failed_at = self._last_failed_at.get(key)
         if failed_at is None or self.failed_today < self.failed_call_allowance:
             return None
@@ -1028,9 +1044,9 @@ class SpendMeter:
             return None
         return RESTED_FOR_NOW
 
-    def is_rested(self, model: str) -> bool:
-        """Whether a call to this model would be refused as rested."""
-        return self.rest_state(model) is not None
+    def is_rested(self, model: str, purpose: str | None = None) -> bool:
+        """Whether a call to this model (for this purpose) would be refused as rested."""
+        return self.rest_state(model, purpose) is not None
 
     def remaining(self) -> Decimal:
         return self.cap - self.counted_today - self.in_flight
@@ -1182,7 +1198,7 @@ class SpendMeter:
 
     def _ensure_affordable(self, amount: Decimal, model: str, purpose: str) -> Decimal:
         self.refresh_day()
-        rest = self.rest_state(model)
+        rest = self.rest_state(model, purpose)
         if rest is not None:
             self._record_rest(amount, model, purpose, rest)
             until = (
@@ -1191,7 +1207,7 @@ class SpendMeter:
                 else f"until {REST_MINUTES} minutes after that call"
             )
             raise ModelRested(
-                f"Refused a {purpose} call to {rest_key(model)}: its last call today failed, and "
+                f"Refused a {purpose} call to {rest_key(model, purpose)}: its last call today failed, and "
                 f"failed calls have booked US${money_display(self.failed_today)} of today's "
                 f"US${money_display(self.cap)} cap. It is rested {until}."
             )
@@ -1231,7 +1247,7 @@ class SpendMeter:
         with self._lock:
             allowance = self._ensure_affordable(amount, model, purpose)
             self.in_flight += amount
-            key = rest_key(model)
+            key = rest_key(model, purpose)
             self._calls_in_flight[key] = self._calls_in_flight.get(key, 0) + 1
             hold_key = self._hold_key_for_call()
             hold = self._holds.get(hold_key)
@@ -1309,7 +1325,7 @@ class SpendMeter:
         key = price_key(reservation.model)
         # For FAILED_CALL_SHARE: what failed calls have booked, and whether
         # this model's last call failed.
-        rested_as = rest_key(reservation.model)
+        rested_as = rest_key(reservation.model, reservation.purpose)
         self._calls_in_flight[rested_as] = max(0, self._calls_in_flight.get(rested_as, 0) - 1)
         if outcome.startswith("failed"):
             self.failed_this_run += cap_basis
@@ -1358,8 +1374,9 @@ class SpendMeter:
 
     def _record_rest(self, amount: Decimal, model: str, purpose: str, rest: str) -> None:
         tag = current_question.get()
-        if self.rested.get(rest_key(model)) != RESTED_FOR_THE_DAY:
-            self.rested[rest_key(model)] = rest
+        rested_as = rest_key(model, purpose)
+        if self.rested.get(rested_as) != RESTED_FOR_THE_DAY:
+            self.rested[rested_as] = rest
         self._append(
             {
                 "event": "call_rested",
@@ -2090,7 +2107,7 @@ class ShadowSpendMeter(SpendMeter):
         """Nothing: the run budget is the run's, whatever the UTC day (the base class would start it again)."""
         return None
 
-    def rest_state(self, model: str) -> str | None:
+    def rest_state(self, model: str, purpose: str | None = None) -> str | None:
         """
         None, always. The live rule (FAILED_CALL_SHARE) rests a model once
         failed calls have booked a quarter of a day's cap. Here the cap is

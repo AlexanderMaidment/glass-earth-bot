@@ -18,7 +18,9 @@ from unittest import mock
 import support  # noqa: F401  First: it blocks the network and keeps litellm on its local price list.
 
 import parity
+import spend
 from parity_fakes import TODAY, ParityTestCase, binary, history_lines, write_history, yes
+from spend import ModelRested
 
 DAY_BEFORE = "2026-12-20"
 
@@ -154,6 +156,100 @@ class Ruling36FallBackTests(ParityTestCase):
         self.assertEqual(self.notes(), {})
         self.assertEqual(self.calls_by_purpose()["forecaster"], 0)
         self.assertTrue(all(isinstance(report, BaseException) for report in reports), reports)
+
+
+OPUS = "openrouter/anthropic/claude-opus-5.5"
+LUNA = "openrouter/openai/gpt-6-luna"
+
+
+class Ruling33OwnRestTests(ParityTestCase):
+    def meter(self, cap="4.00"):
+        return self.make_meter(cap=cap, reserve="0", clock=self.now)
+
+    @staticmethod
+    def fail(meter, model, purpose, worst_case="0.25"):
+        meter.settle_failed(meter.reserve_call(Decimal(worst_case), model, purpose), "SyntheticOutage")
+
+    @staticmethod
+    def refused(meter, model, purpose, worst_case="0.25"):
+        try:
+            meter.ensure_affordable(Decimal(worst_case), model, purpose)
+        except ModelRested:
+            return True
+        return False
+
+    def test_ruling_33_the_draws_purpose_is_the_one_the_meter_rests_apart(self):
+        self.assertEqual(spend.RESTED_APART, frozenset({parity.FORECASTER_PURPOSE}))
+        self.assertEqual(spend.rest_key(OPUS, parity.FORECASTER_PURPOSE), "anthropic/claude-opus-5.5 (parity_forecaster)")
+        self.assertEqual(spend.rest_key(OPUS, "forecaster"), spend.rest_key(OPUS))
+
+    def test_ruling_33_a_failed_draw_rests_the_draws_and_leaves_the_single_call_free(self):
+        meter = self.meter("4.00")
+        # Failed draws book a quarter of the cap (FAILED_CALL_SHARE): the model's last call failed.
+        for _ in range(4):
+            self.fail(meter, OPUS, parity.FORECASTER_PURPOSE)
+        self.assertEqual(meter.failed_today, Decimal("1.00"))
+        self.assertFalse(self.refused(meter, OPUS, "forecaster"))
+        self.assertTrue(self.refused(meter, OPUS, parity.FORECASTER_PURPOSE))
+        # A draw's parsing calls are booked as the draw (reading 4) and rested with it.
+        self.fail(meter, LUNA, parity.FORECASTER_PURPOSE, "0.01")
+        self.assertFalse(self.refused(meter, LUNA, "parser", "0.01"))
+        self.assertTrue(self.refused(meter, LUNA, parity.FORECASTER_PURPOSE, "0.01"))
+        self.assertEqual(
+            meter.rested,
+            {
+                "anthropic/claude-opus-5.5 (parity_forecaster)": spend.RESTED_FOR_NOW,
+                "openai/gpt-6-luna (parity_forecaster)": spend.RESTED_FOR_NOW,
+            },
+        )
+        self.assertEqual((meter.rest_state(OPUS), meter.rest_state(OPUS, "forecaster")), (None, None))
+
+    def test_ruling_33_failed_single_calls_leave_the_draws_free(self):
+        meter = self.meter("4.00")
+        for _ in range(4):
+            self.fail(meter, OPUS, "forecaster")
+        self.assertTrue(self.refused(meter, OPUS, "forecaster"))
+        self.assertFalse(self.refused(meter, OPUS, parity.FORECASTER_PURPOSE))
+
+    def test_ruling_33_the_next_run_reads_the_draws_rest_apart_from_the_spend_log(self):
+        meter = self.meter("4.00")
+        for _ in range(4):
+            self.fail(meter, OPUS, parity.FORECASTER_PURPOSE)
+        fresh = self.meter("4.00")
+        self.assertEqual(fresh.failed_today, Decimal("1.00"))
+        self.assertFalse(self.refused(fresh, OPUS, "forecaster"))
+        self.assertTrue(self.refused(fresh, OPUS, parity.FORECASTER_PURPOSE))
+
+    def test_ruling_33_draws_that_fail_leave_the_live_single_call_to_the_same_model_free(self):
+        # Failed calls of another model have booked US$15.00 of the US$50.00 cap today, past a quarter.
+        # Every draw fails. The draws are then rested (the retry round is refused), and today's single
+        # call to the same model, opus-5.5, still goes through: no rest, no fallback forecaster.
+        write_history(
+            [
+                {
+                    "event": "model_call", "utc_day": TODAY, "run_mode": "tournament", "dry_run": False,
+                    "question_id": 5000, "purpose": "researcher", "model": "anthropic/claude-fable-5.2",
+                    "web_search": False, "outcome": "failed (SyntheticOutage)", "cost_usd": "Unknown",
+                    "worst_case_usd": "15.00", "cap_basis_usd": "15.00", "recorded_at_utc": "2026-12-21T08:00:00Z",
+                    "synthetic_history": True,
+                }
+            ]
+        )
+        self.fakes.draw_answers = {n: RuntimeError("SYNTHETIC outage") for n in range(1, 20)}
+        self.fakes.single_answer = yes(64)
+        bot = self.parity_bot(cap="50.00", max_usd="5.00")
+        [report] = self.forecast(bot, [binary(1)])
+        self.assertEqual(report.prediction, 0.64)
+        note = self.notes()[90001]
+        self.assertEqual((note["draws_read"], note["stopped_by"], note["posted"]["source"]), (0, "model rest", "single call"))
+        self.assertEqual(self.calls_by_purpose()["forecaster"], 1)
+        self.assertEqual(self.calls_by_purpose()["forecaster_fallback"], 0)
+        rested = [line for line in self.spend() if line["event"] == "call_rested"]
+        self.assertTrue(rested)
+        self.assertEqual({line["purpose"] for line in rested}, {parity.FORECASTER_PURPOSE})
+        kinds = [alert.kind for alert in bot.alerts.alerts]
+        self.assertNotIn("fallback_forecaster", kinds)
+        self.assertNotIn("retry_used", kinds)
 
 
 class Ruling14BothReservesTests(ParityTestCase):
