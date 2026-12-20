@@ -641,9 +641,35 @@ class TheGuardsTest(MeasureTestCase):
         self.assertEqual(self.fake.requests, [])
         self.assertFalse(Path("run").exists())
 
+    def test_every_checkout_of_a_clone_books_paid_runs_in_its_main_checkout(self):
+        # A SYNTHETIC clone with a second worktree, as the bot has one per branch: a paid run from either
+        # books in forecasts/dry_run/spend.jsonl of the main checkout, so the limits count both.
+        # git runs with no global or system settings, and never above the test's folder.
+        settings = Path("synthetic.gitconfig").resolve()
+        settings.write_text("", encoding="utf-8")
+        env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+        env.update(GIT_CONFIG_GLOBAL=str(settings), GIT_CONFIG_NOSYSTEM="1", GIT_CEILING_DIRECTORIES=str(Path.cwd()))
+
+        def git(*args: str) -> None:
+            subprocess.run(["git", *args], check=True, capture_output=True, env=env, timeout=60)
+
+        main_checkout = Path("clone").resolve()
+        git("init", "-q", str(main_checkout))
+        identity = ("-c", "user.name=SYNTHETIC", "-c", "user.email=synthetic@example.invalid")
+        git("-C", str(main_checkout), *identity, "commit", "-q", "--allow-empty", "-m", "SYNTHETIC")
+        worktree = Path("clone-synthetic-branch").resolve()
+        git("-C", str(main_checkout), "worktree", "add", "-q", "-b", "synthetic", str(worktree))
+        outside = Path("not-a-clone").resolve()
+        outside.mkdir()
+        with mock.patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": str(Path.cwd())}):
+            self.assertEqual(PAID_SPEND_LOG(main_checkout), (main_checkout / "forecasts" / "dry_run" / "spend.jsonl").resolve())
+            self.assertEqual(PAID_SPEND_LOG(worktree), PAID_SPEND_LOG(main_checkout))
+            # Where git cannot say, a paid run does not start.
+            with self.assertRaisesRegex(measure.StartRefused, "git cannot say"):
+                PAID_SPEND_LOG(outside)
+
     def test_the_paid_spend_log_is_where_a_local_bot_run_books(self):
         self.assertEqual(spend.spend_log_paths(github_actions=False)[0], Path("forecasts/dry_run/spend.jsonl"))
-        self.assertEqual(PAID_SPEND_LOG(), (ROOT / "forecasts" / "dry_run" / "spend.jsonl").resolve())
         env_file = self.env_file(f"OPENROUTER_API_KEY={FAKE_KEY}\n")
         with mock.patch.object(measure.dotenv, "dotenv_values", side_effect=AssertionError("read")):
             settings = measure.check(measure.parse_args(["--paid", "--env-file", str(env_file), "--out", "run/out.json"]))

@@ -27,9 +27,10 @@ about half are each type however early the run stops (20 draws: 10 binary,
 Hard limits, in code (rule):
 - at most MAX_DRAWS draws to the parity model and MAX_USD booked, counted
   over every run booked under LABEL in the spend log. A paid run books in
-  one log only, forecasts/dry_run/spend.jsonl, where a local bot run books
-  (paid_spend_log), and a paid run given any other --spend-log is refused
-  before any call;
+  one log only, forecasts/dry_run/spend.jsonl, where a local bot run books,
+  in the main checkout of this clone, whichever of its worktrees the run
+  starts from (paid_spend_log). A paid run given any other --spend-log is
+  refused before any call;
 - before each draw, what is booked under LABEL plus that draw's worst case
   (the bot's own worst case for a forecast and its parsing) must stay within
   the limit, or the run stops;
@@ -637,7 +638,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         type=Path,
         default=None,
         help="on fakes: the spend log to book in and count from (default: a new file beside --out); "
-        "a paid run books in forecasts/dry_run/spend.jsonl, where a local bot run books, and no other",
+        "a paid run books in forecasts/dry_run/spend.jsonl of the main checkout of this clone, and no other",
     )
     parser.add_argument("--draws", default=str(MAX_DRAWS), help=f"draws in this run, 1 to {MAX_DRAWS}")
     parser.add_argument("--max-usd", default=money_text(MAX_USD), help=f"the limit on all booked under {LABEL}, at most {MAX_USD}")
@@ -647,10 +648,30 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
 def paid_spend_log(root: Path = ROOT) -> Path:
     """
     The one spend log every paid run books in and counts its limits from:
-    forecasts/dry_run/spend.jsonl, where a local bot run books. check()
-    refuses a paid run with any other, so the limits count every paid run.
+    forecasts/dry_run/spend.jsonl, where a local bot run books, in the main
+    checkout of the clone that holds root (the folder of its .git). The bot
+    has a worktree for each branch, and a paid run from any of them books
+    there, so the limits count every paid run from every checkout of this
+    clone. check() refuses a paid run given any other log. A run from
+    another clone would count its own log: make every paid run from one
+    clone. StartRefused when git cannot say where that main checkout is.
     """
-    return (root / spend.spend_log_paths(github_actions=False)[0]).resolve()
+    # Settings that would point git at another repository than root's.
+    env = {name: value for name, value in os.environ.items() if name not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")}
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--git-common-dir"],
+            capture_output=True, text=True, timeout=20, check=False, env=env,
+        )
+        found = done.stdout.strip() if done.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        found = ""
+    common = (root / found).resolve() if found else None
+    if common is None or common.name != ".git":
+        raise StartRefused(
+            f"git cannot say which checkout holds the .git of {root}, so the one spend log of paid runs is unknown"
+        )
+    return (common.parent / spend.spend_log_paths(github_actions=False)[0]).resolve()
 
 
 def _same_path(first: Path, second: Path) -> bool:
