@@ -2157,6 +2157,21 @@ class GlassEarthBot(ForecastBot):
 
         gate = parity.Gate(plan, booked)
         run: parity.DrawRun | None = None
+        old_cost = ZERO
+
+        async def make_old() -> dict[str, Any]:
+            # Today's single forecast, unposted. No draw of this question is
+            # running while it is made, so what the question books meanwhile
+            # is its cost. Made before the note exists, so
+            # _aggregate_predictions treats it as today's forecast.
+            nonlocal old_cost
+            before = booked()
+            try:
+                return await self._parity_old_forecast(question, research, plan, gate, timer)
+            finally:
+                gate.old_settled = True
+                old_cost += booked() - before
+
         if plan.draws:
             run = await parity.run_draws(
                 plan=plan,
@@ -2164,20 +2179,26 @@ class GlassEarthBot(ForecastBot):
                 make_draw=lambda number: self._parity_draw(question, research, number),
                 refusal_of=_meter_refusal,
                 timer=timer,
+                # Ruling 6 of 21 Dec 2026: room for it before draws 4 and 5 (parity.Gate).
+                make_old=make_old if plan.old_forecast else None,
             )
-        after_draws = booked()
         stands = run is not None and run.stands
-        if not stands:
-            old: dict[str, Any] = {"made": False, "why": "the posted forecast is today's single call"}
+        if run is not None and run.old is not None:
+            # Made between the draws, once three were read (parity.run_draws).
+            old: dict[str, Any] = run.old
+        elif not stands:
+            old = {"made": False, "why": "the posted forecast is today's single call"}
         elif not plan.old_forecast:
             old = {"made": False, "why": "dropped by the plan"}
-        elif run is not None and run.limited is not None:
-            # A limit stopped the draws, and the unposted forecast is the first thing dropped.
+        elif run is not None and run.limited in parity.LIMITS_THAT_DROP_OLD:
+            # The day's money stopped the draws: the unposted forecast is left out too.
             old = {"made": False, "why": run.limited, "tries": 0}
         else:
-            # Before the note exists, so _aggregate_predictions treats it as today's forecast.
-            old = await self._parity_old_forecast(question, research, plan, gate, timer)
-        after_old = booked()
+            # Also when the question's own cap or plan stopped the draws: finding
+            # 6 of 20 Dec 2026 was that this forecast was dropped then, and so
+            # never made (parity.py, ruling 6). Each try still needs its room.
+            old = await make_old()
+        after_all = booked()
         self._parity_notes[question_id] = parity.note(
             settings=self.parity,
             plan=plan,
@@ -2186,8 +2207,8 @@ class GlassEarthBot(ForecastBot):
             old=old,
             cost_usd={
                 "before_the_draws": gate.base,
-                parity.FORECASTER_PURPOSE: after_draws - gate.base,
-                parity.OLD_FORECAST_PURPOSE: after_old - after_draws,
+                parity.FORECASTER_PURPOSE: after_all - gate.base - old_cost,
+                parity.OLD_FORECAST_PURPOSE: old_cost,
             },
             seconds=timer() - began,
         )

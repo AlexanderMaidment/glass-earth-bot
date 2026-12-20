@@ -125,6 +125,9 @@ class ParityModels:
         # call reports in US dollars, and the seconds it takes.
         self.costs: dict[str, str] = {}
         self.seconds: dict[str, float] = {}
+        # By a draw's number: the cost its own call reports, in place of the
+        # cost of its kind.
+        self.draw_costs: dict[int, str] = {}
         self.running = 0
         self.most_draws_at_once = 0
         models.forecast_answer = self._forecast_answer
@@ -158,8 +161,10 @@ class ParityModels:
         finally:
             if kind == "draw":
                 self.running -= 1
-        if kind in self.costs:
-            response._hidden_params = {"additional_headers": {COST_HEADER: float(self.costs[kind])}}
+        cost = self.draw_costs.get(number) if kind == "draw" else None
+        cost = cost if cost is not None else self.costs.get(kind)
+        if cost is not None:
+            response._hidden_params = {"additional_headers": {COST_HEADER: float(cost)}}
         ending = self.draw_endings.get(number) if kind == "draw" else self.single_ending if kind == "forecast" else None
         if ending:
             self._end(response, ending)

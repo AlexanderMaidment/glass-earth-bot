@@ -679,14 +679,18 @@ class PairedRecordTests(ParityTestCase):
         note = record["parity"]
         self.assertEqual(record["final_forecast"], {"probability_yes": 0.3})
         self.assertEqual((note["version"], note["level"], note["model"], note["effort"]),
-                         (1, "five_and_old", "anthropic/claude-opus-5.5", "high"))
+                         (2, "five_and_old", "anthropic/claude-opus-5.5", "high"))
         self.assertEqual([d["forecast"]["probability_yes"] for d in note["draws"]], [0.1, 0.9, 0.4, 0.2, 0.3])
         self.assertEqual([d["n"] for d in note["draws"]], [1, 2, 3, 4, 5])
         self.assertTrue(all(d["seconds"] == 40.0 for d in note["draws"]))
         # (c) A draw's worst case is about 39 cents at its 16,000 tokens: beside 8 cents of research,
-        # one fits under the 80 cent cap at a time.
+        # one fits under the 80 cent cap at a time. Before draw 4 the cap must also have room for the old
+        # forecast (26 cents at worst): it is made there, in 25 seconds, and draws 4 and 5 follow
+        # (ruling 6 of 21 Dec 2026).
         self.assertEqual(note["plan"]["draw_worst_case_usd"], "0.3851404")
-        self.assertEqual([d["started_s"] for d in note["draws"]], [0.0, 40.0, 80.0, 120.0, 160.0])
+        self.assertEqual(note["plan"]["old_worst_case_usd"], "0.2603404")
+        self.assertEqual([d["started_s"] for d in note["draws"]], [0.0, 40.0, 80.0, 145.0, 185.0])
+        self.assertEqual((note["old"]["before_draw"], note["kept_for_old_usd"]), (4, None))
         self.assertEqual((note["draws_read"], note["retried"], note["stopped_by"]), (5, False, None))
         self.assertEqual(note["posted"], {"source": "draws", "forecast": {"probability_yes": 0.3}})
         self.assertEqual(note["old"]["made"], True)
@@ -855,25 +859,31 @@ class CostTests(ParityTestCase):
         note = self.notes()[90001]
         self.assertEqual([(d["n"], d["outcome"], d.get("error")) for d in note["draws"][3:]],
                          [(4, "not started", "question cap"), (5, "not started", "question cap")])
-        # The old forecast is the first thing dropped when the cap runs short.
+        # The old forecast has no room either: 0.56 booked and 0.26 at its worst pass 0.80.
         self.assertEqual(note["old"], {"made": False, "why": "question cap", "tries": 0})
         self.assertEqual(self.fakes.of("forecast"), [])
         self.assertEqual((note["stopped_by"], note["retried"]), ("question cap", False))
         self.assertLessEqual(bot.meter.question_cost(90001).cap_basis, Decimal("0.80"))
 
     def test_the_old_forecast_starts_only_if_its_worst_case_fits_under_the_per_question_cap(self):
-        # Five draws are read at 0.1304 each beside 0.0803 of research and summary: 0.7323 is booked. The old
-        # forecast's worst case (0.2603) does not fit under a 0.99 cap beside that, so it is not made.
-        self.fakes.costs = {"research": "0.08", "summary": "0.0003", "draw": "0.13", "parser": "0.0002"}
-        bot = self.parity_bot(max_usd="0.99")
-        [report] = self.forecast(bot, [binary(1)])
-        self.assertFalse(isinstance(report, BaseException))
-        note = self.notes()[90001]
-        self.assertEqual((note["level"], note["draws_read"], note["stopped_by"]), (parity.LEVEL_FULL, 5, None))
-        self.assertEqual(note["plan"]["draw_worst_case_usd"], "0.3851404")
-        self.assertEqual(bot.meter.question_cost(90001).cap_basis, Decimal("0.7323"))
-        self.assertEqual(note["old"], {"made": False, "why": "question cap", "tries": 0})
-        self.assertEqual(self.fakes.of("forecast"), [])
+        # Three draws are read beside 0.0803 of research and summary, and the cap stops the fourth. The old
+        # forecast's worst case is 0.2603: it fits under 0.80 beside 0.5309 booked, and not beside 0.5609.
+        for draw, booked, made in (("0.15", "0.5315", True), ("0.16", "0.5615", False)):
+            with self.subTest(draw=draw):
+                self.tearDown()
+                self.setUp()
+                self.fakes.costs = {"research": "0.08", "summary": "0.0003", "draw": draw, "parser": "0.0002", "forecast": "0.04"}
+                bot = self.parity_bot()
+                [report] = self.forecast(bot, [binary(1)])
+                self.assertFalse(isinstance(report, BaseException))
+                note = self.notes()[90001]
+                self.assertEqual((note["level"], note["draws_read"], note["stopped_by"]), (parity.LEVEL_FULL, 3, "question cap"))
+                self.assertEqual(note["plan"]["old_worst_case_usd"], "0.2603404")
+                self.assertEqual(Decimal(note["cost_usd"]["before_the_draws"]) + Decimal(note["cost_usd"]["parity_forecaster"]), Decimal(booked))
+                self.assertEqual(note["old"]["made"], made)
+                self.assertEqual(len(self.fakes.of("forecast")), 1 if made else 0)
+                if not made:
+                    self.assertEqual(note["old"], {"made": False, "why": "question cap", "tries": 0})
 
     def test_the_plans_extra_is_held_of_the_cap_and_adds_nothing_to_how_far_past_the_cap_a_question_may_go(self):
         holds = {}

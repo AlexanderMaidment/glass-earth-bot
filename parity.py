@@ -80,11 +80,14 @@ never skips a question (tests/test_parity.py names a test for each):
    research and summary included, and is checked on worst cases.
 3. When a money limit stops the draws (the per-question cap, the plan's
    extra, the daily cap, or the meter's rest for a failing model), the
-   draws already read are aggregated, even 1 or 2, and no other call is
+   draws already read are aggregated, even 1 or 2, and no other draw is
    made: the rule's words for the cap are that it "aggregates the draws
    already made", and this spends less than a single call on top. With no
    draw read the question gets today's single call. The 3 of 5 rule and its
    retry round are for draws that were made and could not be read.
+   (Since ruling 6 of 21 Dec 2026, below, the unposted single forecast is
+   still made beside those draws when the question's own limits have room
+   for it.)
 4. A draw's parsing calls are booked under parity_forecaster too.
 5. The reserve counts the questions waiting in this batch and, on top, the
    busiest day's count minus those done today (the literal sum).
@@ -147,6 +150,21 @@ for it in tests/test_parity_rulings_dec21.py):
    the run's line names it by its error type only (CutOffAtLimit,
    NoAnswerText). Today's single call, posted or kept unposted, is read as
    it always was.
+6. The per-question cap stays 0.80, and room is always made in it for the
+   unposted single forecast before draws 4 and 5: before either starts,
+   the gate holds back that forecast's worst case as well, until it has
+   been made (Gate.held_for_old). Draws 1 to 3, and the retry round's
+   draws, are checked as before. When only that room is in the way of draw
+   4 or 5: with three draws read the forecast is made right then, booked at
+   what it cost, and the draws go on if the cap still has room (run_draws);
+   otherwise the draws stop and the forecast is made from the room kept.
+   Why it was never made at 20 Dec's costs (finding 6 of
+   research/bot/PARITY_MEASURE_2026-12-20.md in the desk): it was dropped
+   outright whenever a limit stopped the draws, and when all five draws
+   ran it was checked only after them, against a cap they had used up.
+   Now a limit of the question's own (its cap, its plan) stops draws only,
+   and the forecast is tried under the gate; only the day's cap leaves it
+   out (LIMITS_THAT_DROP_OLD).
 """
 
 from __future__ import annotations
@@ -216,7 +234,16 @@ LEVEL_SINGLE = "single"
 # What the posted forecast is, in the sealed note.
 SOURCE_DRAWS = "draws"
 SOURCE_SINGLE = "single call"
-NOTE_VERSION = 1
+# The sealed note's version. 2 since Alex's rulings of 21 Dec 2026: a draw
+# that ended at its limit is "failed" (ruling 5), the plan names the single
+# forecast's worst case, and the note says what was kept for that forecast
+# and whether it was made before draw 4 or 5 (ruling 6).
+NOTE_VERSION = 2
+
+# Limits of the day's money that stop the draws and leave the unposted single
+# forecast out as well. The question's own limits (its cap, its plan) and the
+# failed draws' quarter stop draws only: that forecast is still tried.
+LIMITS_THAT_DROP_OLD = frozenset({"daily cap", "model rest"})
 
 # A draw's yes/no answer is held between these as it is read (start_draw),
 # the template's bounds, not today's 2% and 98%.
@@ -583,6 +610,7 @@ class Plan:
             "extra_usd": text(self.extra_usd),
             "question_cap_usd": text(self.max_usd),
             "draw_worst_case_usd": text(self.draw_worst_usd),
+            "old_worst_case_usd": text(self.old_worst_usd),
             "room_usd": text(self.room_usd),
             "reserve_usd": text(self.reserve_usd),
             "high_value_reserve_usd": text(self.kept_usd),
@@ -676,6 +704,12 @@ class DrawRun:
     # The money limit that stopped the draws, if one did: "question cap",
     # "plan", "daily cap" or "model rest".
     limited: str | None = None
+    # Ruling 6 of 21 Dec 2026. What was kept for today's single forecast
+    # when only that stood between the limit and one more draw (zero
+    # otherwise), and that forecast's own record when it was made between
+    # the draws (Gate.held_for_old, run_draws).
+    held_usd: Decimal = ZERO
+    old: dict[str, Any] | None = None
 
     @property
     def read(self) -> list[DrawResult]:
@@ -701,19 +735,36 @@ class Gate:
     Whether one more call of this question may start: the per-question cap
     and the plan's extra, both on worst cases (reading 2). `booked` gives
     what the question has booked against the daily cap so far.
+
+    (rule) Alex's ruling 6 of 21 Dec 2026: "Keep the 0.80 cap, but always
+    make room in it for the sealed single forecast before draws 4 and 5. It
+    is the other half of every round 2 pair." So before draw 4 or draw 5
+    starts, the worst case of today's single forecast is held back as well
+    (held_for_old), until that forecast has been made or left out
+    (old_settled). Draws 1 to 3, and the draws of the retry round, which
+    are made to reach three, hold nothing back.
     """
 
     def __init__(self, plan: Plan, booked: Callable[[], Decimal]) -> None:
         self.plan = plan
         self.booked = booked
         self.base = booked()
+        # Set once today's single forecast, kept unposted, has had its
+        # tries: it is booked, or it is not going to be made.
+        self.old_settled = False
 
-    def refusal(self, job_worst: Decimal, in_flight_worst: Decimal = ZERO) -> str | None:
+    def held_for_old(self, number: int, retry: bool = False) -> Decimal:
+        """What is kept for today's single forecast before this draw starts (ruling 6)."""
+        if retry or number <= MIN_DRAWS or not self.plan.old_forecast or self.old_settled:
+            return ZERO
+        return self.plan.old_worst_usd
+
+    def refusal(self, job_worst: Decimal, in_flight_worst: Decimal = ZERO, held: Decimal = ZERO) -> str | None:
         """None when the call may start, or the name of the limit in its way."""
         booked = self.booked()
-        if booked + in_flight_worst + job_worst > self.plan.max_usd:
+        if booked + in_flight_worst + job_worst + held > self.plan.max_usd:
             return "question cap"
-        if (booked - self.base) + in_flight_worst + job_worst > self.plan.extra_usd:
+        if (booked - self.base) + in_flight_worst + job_worst + held > self.plan.extra_usd:
             return "plan"
         return None
 
@@ -725,6 +776,7 @@ async def run_draws(
     make_draw: Callable[[int], Awaitable[Any]],
     refusal_of: Callable[[BaseException], str | None],
     timer: Callable[[], float],
+    make_old: Callable[[], Awaitable[dict[str, Any]]] | None = None,
 ) -> DrawRun:
     """
     The plan's draws, in order, as many at once as the limits allow on worst
@@ -733,6 +785,16 @@ async def run_draws(
     when the meter refused a draw (the daily cap, or its rest for a failing
     model). A money limit ends the draws: nothing is retried after it, and
     the run says which limit it was (DrawRun.limited).
+
+    Ruling 6 of 21 Dec 2026: draws 4 and 5 start only with room left for
+    today's single forecast at its worst case (Gate.held_for_old). When
+    that room alone is in the way, the draws stop there (DrawRun.held_usd
+    says what was kept), and the caller makes that forecast from the room.
+    One case goes further, to the same end: with no draw running, at least
+    MIN_DRAWS draws read (so the draws stand whatever comes) and room for
+    that forecast now, `make_old` makes it then and there (DrawRun.old). It
+    is then booked at what it cost, nothing more is held for it, and draws
+    4 and 5 go on if the limits still have room for them.
     """
     run = DrawRun()
     began = timer()
@@ -749,17 +811,31 @@ async def run_draws(
             )
         return DrawResult(number, "ok", None, prediction, started - began, timer() - started)
 
-    async def a_round(numbers: list[int]) -> None:
+    async def a_round(numbers: list[int], retry: bool = False) -> None:
         pending = list(numbers)
         running: dict[asyncio.Task, int] = {}
         try:
             while pending or running:
                 while pending and run.limited is None:
-                    refusal = gate.refusal(plan.draw_worst_usd, len(running) * plan.draw_worst_usd)
+                    in_flight = len(running) * plan.draw_worst_usd
+                    held = gate.held_for_old(pending[0], retry)
+                    refusal = gate.refusal(plan.draw_worst_usd, in_flight, held)
                     if refusal is not None:
                         # With draws still running, what they book may leave room: wait for one.
-                        if not running:
-                            run.limited = refusal
+                        if running:
+                            break
+                        if held > ZERO and gate.refusal(plan.draw_worst_usd) is None:
+                            # Only the room kept for today's single forecast is in the way (ruling 6).
+                            if (
+                                make_old is not None
+                                and len(run.read) >= MIN_DRAWS
+                                and gate.refusal(plan.old_worst_usd) is None
+                            ):
+                                run.old = {**(await make_old()), "before_draw": pending[0]}
+                                gate.old_settled = True
+                                continue
+                            run.held_usd = held
+                        run.limited = refusal
                         break
                     number = pending.pop(0)
                     running[asyncio.ensure_future(one(number))] = number
@@ -783,7 +859,7 @@ async def run_draws(
     missing = MIN_DRAWS - len(run.read)
     if 0 < missing and run.limited is None and plan.draws > 0:
         run.retried = True
-        await a_round(list(range(plan.draws + 1, plan.draws + 1 + missing)))
+        await a_round(list(range(plan.draws + 1, plan.draws + 1 + missing)), retry=True)
     return run
 
 
@@ -821,7 +897,12 @@ def why_fewer_draws(plan: Plan, run: DrawRun | None) -> str | None:
         if run.retried:
             reasons.append("its one retry round was made")
         if run.limited is not None:
-            reasons.append(f"the {run.limited} stopped the draws")
+            kept = (
+                f", with US${money_display(run.held_usd)} of it kept for today's single forecast"
+                if run.held_usd > ZERO
+                else ""
+            )
+            reasons.append(f"the {run.limited} stopped the draws{kept}")
     posted = "the draws' aggregate" if run is not None and run.stands else "today's single call"
     return f"{read} of {DRAWS} draws read: {'; '.join(reasons) or 'no reason recorded'}; posted: {posted}"
 
@@ -872,6 +953,9 @@ def note(
         "retried": bool(run.retried) if run is not None else False,
         # The money limit that stopped the draws, if one did.
         "stopped_by": run.limited if run is not None else None,
+        # What that limit kept for today's single forecast when only that was
+        # in the way of draw 4 or 5 (ruling 6 of 21 Dec 2026).
+        "kept_for_old_usd": money_text(run.held_usd) if run is not None and run.held_usd > ZERO else None,
         # The posted forecast: its values are added when it is aggregated.
         "posted": {"source": source, "forecast": None},
         # Today's single forecast, never posted: made, or why not.
