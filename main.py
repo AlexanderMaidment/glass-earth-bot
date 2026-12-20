@@ -2184,18 +2184,18 @@ class GlassEarthBot(ForecastBot):
             },
             seconds=timer() - began,
         )
+        predictions = None
+        if stands:
+            assert run is not None
+            predictions = [draw.prediction for draw in run.read]
+            # The posted forecast is parity's aggregate of these
+            # (_aggregate_predictions). Made once here as well, so that draws it
+            # cannot take fall back under the net above, not fail the question.
+            parity.aggregate(question, [prediction.prediction_value for prediction in predictions])
         # Fewer than five draws read: the run says why, by IDs (ruling 15).
         why = parity.why_fewer_draws(plan, run)
         if why is not None:
             note(parity.draws_line(question_id, question.id_of_post, why))
-        if not stands:
-            return None
-        assert run is not None
-        predictions = [draw.prediction for draw in run.read]
-        # The posted forecast is parity's aggregate of these
-        # (_aggregate_predictions). Made once here as well, so that draws it
-        # cannot take fall back under the net above, not fail the question.
-        parity.aggregate(question, [prediction.prediction_value for prediction in predictions])
         return predictions
 
     async def _parity_draw(

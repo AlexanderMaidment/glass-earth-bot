@@ -482,6 +482,21 @@ class Ruling15WhyFewerDrawsTests(ParityTestCase):
                     _, lines = self.forecast_and_read(self.parity_bot(), [binary(1)])
                 self.assertEqual(lines, [expected])
 
+    def test_ruling_15_draws_that_cannot_be_aggregated_get_one_line_not_two(self):
+        # The question cap leaves one draw read, which would stand; its aggregate then fails, so
+        # today's single call is posted, and the one line says that, not that the draws were posted.
+        self.fakes.draw_answers = {1: yes(10), 2: RuntimeError("SYNTHETIC"), 3: RuntimeError("SYNTHETIC"),
+                                   4: RuntimeError("SYNTHETIC"), 5: yes(20)}
+        self.fakes.single_answer = yes(64)
+        with mock.patch.object(parity, "aggregate", side_effect=ValueError("SYNTHETIC")):
+            [report], lines = self.forecast_and_read(self.parity_bot(), [binary(1)])
+        self.assertEqual(report.prediction, 0.64)
+        self.assertEqual(
+            lines,
+            ["Parity: question 90001 (post 9001): its draws are not used: an error parity did not plan for "
+             "(ValueError); posted: today's single call"],
+        )
+
     def test_ruling_15_parity_off_logs_nothing(self):
         _, lines = self.forecast_and_read(self.parity_bot(on=False), [binary(1)])
         self.assertEqual(lines, [])
