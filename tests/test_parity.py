@@ -710,6 +710,8 @@ class PairedRecordTests(ParityTestCase):
 
     def test_the_note_holds_no_question_text_and_no_option_names(self):
         self.fakes.draw_answers = {n: shares(50, 30, 20) for n in range(1, 6)}
+        # Today's single forecast, kept unposted: the same shares as the draws, in another order.
+        self.fakes.single_answer = shares(20, 30, 50)
         bot = self.parity_bot(publish=True)
         question = choice(1)
         self.forecast(bot, [question])
@@ -718,7 +720,8 @@ class PairedRecordTests(ParityTestCase):
         for words in [question.question_text, *OPTIONS, "SYNTHETIC"]:
             self.assertNotIn(words, text)
         self.assertEqual(record["parity"]["draws"][0]["forecast"], {"probabilities": [0.5, 0.3, 0.2]})
-        self.assertEqual(record["parity"]["old"]["forecast"]["probabilities"], record["parity"]["old"]["forecast"]["probabilities"])
+        # The unposted single forecast's own shares, in the question's option order.
+        self.assertEqual(record["parity"]["old"]["forecast"], {"probabilities": [0.2, 0.3, 0.5]})
         self.assertEqual(len(record["parity"]["posted"]["forecast"]["probabilities"]), 3)
 
     def test_a_dropped_draw_is_named_in_the_record_as_without_a_forecast(self):
