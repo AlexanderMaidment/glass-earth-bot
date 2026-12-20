@@ -266,6 +266,18 @@ class MeasureMeter(SpendMeter):
             clock=clock,
         )
 
+    def rest_state(self, model: str, purpose: str | None = None) -> str | None:
+        """
+        The rest by the meter's two shares for the draws as well. The live
+        bot no longer rests a draw's model (ruling 8 of 21 Dec 2026: there
+        the failed draws' quarter stops parity for the day). The
+        measurement keeps this as its stop for a model that is down: calls
+        that fail and book a quarter of its limit rest the draws, and the
+        run stops. A draw that is dropped books answered calls, so it never
+        counts here: the measurement goes on counting those.
+        """
+        return self.rest_state_by_share(model, purpose)
+
     def _ensure_affordable(self, amount: Decimal, model: str, purpose: str) -> Decimal:
         allowance = super()._ensure_affordable(amount, model, purpose)
         totals = label_totals(self.log_path, self.draw_model_key)

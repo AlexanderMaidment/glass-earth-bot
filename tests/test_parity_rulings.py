@@ -215,26 +215,29 @@ class Ruling33OwnRestTests(ParityTestCase):
         self.assertEqual(spend.rest_key(OPUS, parity.FORECASTER_PURPOSE), "anthropic/claude-opus-5.5 (parity_forecaster)")
         self.assertEqual(spend.rest_key(OPUS, "forecaster"), spend.rest_key(OPUS))
 
-    def test_ruling_33_a_failed_draw_rests_the_draws_and_leaves_the_single_call_free(self):
+    def test_ruling_33_failed_draws_leave_the_single_call_free_and_since_ruling_8_rest_no_draw(self):
         meter = self.meter("4.00")
-        # Failed draws book a quarter of the cap (FAILED_CALL_SHARE): the model's last call failed.
+        # Failed draw calls book a quarter of the cap (FAILED_CALL_SHARE): the model's last call failed.
         for _ in range(4):
             self.book_failed(meter, OPUS, parity.FORECASTER_PURPOSE)
         self.assertEqual(meter.failed_today, Decimal("1.00"))
         self.assertFalse(self.refused(meter, OPUS, "forecaster"))
-        self.assertTrue(self.refused(meter, OPUS, parity.FORECASTER_PURPOSE))
-        # A draw's parsing calls are booked as the draw (reading 4) and rested with it.
+        # Ruling 8 of 21 Dec 2026: a draw's model is never rested. What failed draws may book is held to
+        # its own quarter before each draw starts (tests/test_parity_rulings_dec21.py).
+        self.assertFalse(self.refused(meter, OPUS, parity.FORECASTER_PURPOSE))
+        # A draw's parsing calls are booked as the draw (reading 4) and go with it.
         self.book_failed(meter, LUNA, parity.FORECASTER_PURPOSE, "0.01")
         self.assertFalse(self.refused(meter, LUNA, "parser", "0.01"))
-        self.assertTrue(self.refused(meter, LUNA, parity.FORECASTER_PURPOSE, "0.01"))
+        self.assertFalse(self.refused(meter, LUNA, parity.FORECASTER_PURPOSE, "0.01"))
+        self.assertEqual(meter.rested, {})
         self.assertEqual(
-            meter.rested,
-            {
-                "anthropic/claude-opus-5.5 (parity_forecaster)": spend.RESTED_FOR_NOW,
-                "openai/gpt-6-luna (parity_forecaster)": spend.RESTED_FOR_NOW,
-            },
+            (meter.rest_state(OPUS), meter.rest_state(OPUS, "forecaster"), meter.rest_state(OPUS, parity.FORECASTER_PURPOSE)),
+            (None, None, None),
         )
-        self.assertEqual((meter.rest_state(OPUS), meter.rest_state(OPUS, "forecaster")), (None, None))
+        # The two shares still answer for the draws when asked by themselves: the parity measurement's
+        # stop for a model that is down (scripts/parity_measure.py).
+        self.assertEqual(meter.rest_state_by_share(OPUS, parity.FORECASTER_PURPOSE), spend.RESTED_FOR_NOW)
+        self.assertIsNone(meter.rest_state_by_share(OPUS, "forecaster"))
 
     def test_ruling_33_failed_single_calls_leave_the_draws_free(self):
         meter = self.meter("4.00")
@@ -280,7 +283,7 @@ class Ruling33OwnRestTests(ParityTestCase):
             self.book_failed(meter, OPUS, parity.FORECASTER_PURPOSE)
         self.book_failed(meter, OPUS, "forecaster", "0.01")
         self.assertFalse(self.refused(meter, OPUS, "forecaster"))
-        self.assertTrue(self.refused(meter, OPUS, parity.FORECASTER_PURPOSE))
+        self.assertEqual(meter.rest_state_by_share(OPUS, parity.FORECASTER_PURPOSE), spend.RESTED_FOR_NOW)
         self.assertEqual(meter.failed_today, Decimal("1.01"))
         self.assertEqual(
             (meter.failed_today_in(parity.FORECASTER_PURPOSE), meter.failed_today_in("forecaster"), meter.failed_today_in()),
@@ -288,7 +291,7 @@ class Ruling33OwnRestTests(ParityTestCase):
         )
         fresh = self.meter("4.00")
         self.assertFalse(self.refused(fresh, OPUS, "forecaster"))
-        self.assertTrue(self.refused(fresh, OPUS, parity.FORECASTER_PURPOSE))
+        self.assertEqual(fresh.rest_state_by_share(OPUS, parity.FORECASTER_PURPOSE), spend.RESTED_FOR_NOW)
         self.assertEqual(
             (fresh.failed_today, fresh.failed_today_in(parity.FORECASTER_PURPOSE), fresh.failed_today_in("forecaster")),
             (Decimal("1.01"), Decimal("1.00"), Decimal("0.01")),
@@ -305,17 +308,18 @@ class Ruling33OwnRestTests(ParityTestCase):
         self.assertFalse(self.refused(fresh, OPUS, parity.FORECASTER_PURPOSE))
         self.assertTrue(self.refused(fresh, OPUS, "forecaster"))
 
-    def test_ruling_33_each_rest_group_is_rested_for_the_day_by_its_own_failed_calls_only(self):
-        # Single calls book a quarter of the cap, a draw half: the draws are rested until the next UTC day
-        # (FAILED_CALL_LIMIT_SHARE), and the single call for now, as by its own quarter alone.
+    def test_ruling_33_the_single_call_is_rested_by_its_own_failed_calls_only(self):
+        # Single calls book a quarter of the cap, a draw call half: the single call is rested for now, as
+        # by its own quarter alone. The draw is not rested at all (ruling 8 of 21 Dec 2026); by the two
+        # shares alone its half would rest it until the next UTC day (FAILED_CALL_LIMIT_SHARE).
         meter = self.meter("4.00")
         for _ in range(4):
             self.book_failed(meter, OPUS, "forecaster")
         self.book_failed(meter, OPUS, parity.FORECASTER_PURPOSE, "2.00")
         self.assertEqual(meter.rest_state(OPUS, "forecaster"), spend.RESTED_FOR_NOW)
-        self.assertEqual(meter.rest_state(OPUS, parity.FORECASTER_PURPOSE), spend.RESTED_FOR_THE_DAY)
-        with self.assertRaisesRegex(ModelRested, r"failed parity_forecaster calls have booked US\$2\.0000 "):
-            meter.ensure_affordable(Decimal("0.25"), OPUS, parity.FORECASTER_PURPOSE)
+        self.assertIsNone(meter.rest_state(OPUS, parity.FORECASTER_PURPOSE))
+        self.assertEqual(meter.rest_state_by_share(OPUS, parity.FORECASTER_PURPOSE), spend.RESTED_FOR_THE_DAY)
+        self.assertEqual(meter.ensure_affordable(Decimal("0.25"), OPUS, parity.FORECASTER_PURPOSE), Decimal("0"))
         with self.assertRaisesRegex(ModelRested, r"failed calls other than parity_forecaster have booked US\$1\.0000 "):
             meter.ensure_affordable(Decimal("0.25"), OPUS, "forecaster")
 
@@ -324,28 +328,31 @@ class Ruling33OwnRestTests(ParityTestCase):
         meter = self.make_meter(cap="4.00", reserve="0", clock=lambda: moment[0])
         for _ in range(4):
             self.book_failed(meter, OPUS, parity.FORECASTER_PURPOSE)
-        self.assertTrue(self.refused(meter, OPUS, parity.FORECASTER_PURPOSE))
+        self.assertEqual(meter.rest_state_by_share(OPUS, parity.FORECASTER_PURPOSE), spend.RESTED_FOR_NOW)
         # 00:30 UTC the next day, in the same run: one failed draw is all the day has.
         moment[0] += timedelta(hours=1)
         self.book_failed(meter, OPUS, parity.FORECASTER_PURPOSE)
-        self.assertFalse(self.refused(meter, OPUS, parity.FORECASTER_PURPOSE))
+        self.assertIsNone(meter.rest_state_by_share(OPUS, parity.FORECASTER_PURPOSE))
         self.assertEqual((meter.failed_today, meter.failed_today_in(parity.FORECASTER_PURPOSE)), (Decimal("0.25"), Decimal("0.25")))
 
-    def test_ruling_33_the_next_run_reads_the_draws_rest_apart_from_the_spend_log(self):
+    def test_ruling_33_the_next_run_reads_the_draws_failed_calls_apart_from_the_spend_log(self):
         meter = self.meter("4.00")
         for _ in range(4):
             self.book_failed(meter, OPUS, parity.FORECASTER_PURPOSE)
         fresh = self.meter("4.00")
         self.assertEqual(fresh.failed_today, Decimal("1.00"))
+        self.assertEqual((fresh.failed_today_in("forecaster"), fresh.failed_today_in(parity.FORECASTER_PURPOSE)), (Decimal("0"), Decimal("1.00")))
         self.assertFalse(self.refused(fresh, OPUS, "forecaster"))
-        self.assertTrue(self.refused(fresh, OPUS, parity.FORECASTER_PURPOSE))
+        self.assertFalse(self.refused(fresh, OPUS, parity.FORECASTER_PURPOSE))
+        self.assertEqual(fresh.rest_state_by_share(OPUS, parity.FORECASTER_PURPOSE), spend.RESTED_FOR_NOW)
 
     def test_ruling_33_draws_that_fail_leave_the_live_single_call_to_the_same_model_free(self):
         # Failed draws to opus-5.5 have booked US$12.00 of the US$50.00 cap today, just under a quarter,
         # and today's single call to opus-5.5 failed half an hour ago (US$0.25). Every draw fails: the
-        # draws' own failed calls pass a quarter, so the draws are rested (the retry round is refused).
-        # Today's single call still goes through: no rest, no fallback forecaster. With one count for
-        # every failed call it was rested here too, and the question went to the fallback forecaster.
+        # first books its worst case, the failed draws' quarter has no room for a second, and parity
+        # stops for the day (ruling 8 of 21 Dec 2026). Today's single call still goes through: no rest,
+        # no fallback forecaster. With one count for every failed call it was rested here too, and the
+        # question went to the fallback forecaster.
         failed = {
             "event": "model_call", "utc_day": TODAY, "run_mode": "tournament", "dry_run": False,
             "question_id": 5000, "model": "anthropic/claude-opus-5.5", "web_search": False,
@@ -357,6 +364,10 @@ class Ruling33OwnRestTests(ParityTestCase):
                  "recorded_at_utc": "2026-12-21T07:00:00Z"},
                 {**failed, "purpose": "forecaster", "worst_case_usd": "0.25", "cap_basis_usd": "0.25",
                  "recorded_at_utc": "2026-12-21T08:30:00Z"},
+                # The failed draw's own line, which the quarter counts (spend.DRAW_FAILED_EVENT).
+                {"event": spend.DRAW_FAILED_EVENT, "utc_day": TODAY, "run_mode": "tournament", "dry_run": False,
+                 "question_id": 5000, "failed_draw_usd": "12.00", "cap_basis_usd": "0", "synthetic_history": True,
+                 "recorded_at_utc": "2026-12-21T07:00:00Z"},
             ]
         )
         self.fakes.draw_answers = {n: RuntimeError("SYNTHETIC outage") for n in range(1, 20)}
@@ -365,12 +376,17 @@ class Ruling33OwnRestTests(ParityTestCase):
         [report] = self.forecast(bot, [binary(1)])
         self.assertEqual(report.prediction, 0.64)
         note = self.notes()[90001]
-        self.assertEqual((note["draws_read"], note["stopped_by"], note["posted"]["source"]), (0, "model rest", "single call"))
+        self.assertEqual(
+            (note["draws_read"], note["stopped_by"], note["posted"]["source"]),
+            (0, parity.LIMIT_FAILED_DRAWS, "single call"),
+        )
+        self.assertEqual(len(self.fakes.of("draw")), 1)
         self.assertEqual(self.calls_by_purpose()["forecaster"], 1)
         self.assertEqual(self.calls_by_purpose()["forecaster_fallback"], 0)
-        rested = [line for line in self.spend() if line["event"] == "call_rested"]
-        self.assertTrue(rested)
-        self.assertEqual({line["purpose"] for line in rested}, {parity.FORECASTER_PURPOSE})
+        # No call is rested, a draw's or the single call's, and the log says that parity stopped.
+        self.assertEqual([line for line in self.spend() if line["event"] == "call_rested"], [])
+        self.assertEqual(len([line for line in self.spend() if line["event"] == spend.PARITY_STOPPED_EVENT]), 1)
+        self.assertEqual(bot.meter.rested, {})
         kinds = [alert.kind for alert in bot.alerts.alerts]
         self.assertNotIn("fallback_forecaster", kinds)
         self.assertNotIn("retry_used", kinds)

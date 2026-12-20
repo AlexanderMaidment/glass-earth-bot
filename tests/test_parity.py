@@ -979,7 +979,7 @@ class CostTests(ParityTestCase):
         self.assertEqual(report.prediction, 0.64)
         note = self.notes()[90001]
         made = [draw for draw in note["draws"] if draw["outcome"] != "not started"]
-        draw_lines = [line for line in self.spend() if line["purpose"] == parity.FORECASTER_PURPOSE]
+        draw_lines = [line for line in self.spend() if line.get("purpose") == parity.FORECASTER_PURPOSE]
         self.assertEqual(len(draw_lines), len(made))
         self.assertTrue(all(line["outcome"] == "failed (ConnectionError)" for line in draw_lines))
         drawn = Decimal(note["cost_usd"][parity.FORECASTER_PURPOSE])

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import timedelta
 from decimal import Decimal
 
 import support  # noqa: F401  First: it blocks the network and keeps litellm on its local price list.
@@ -19,10 +20,12 @@ from litellm import ModelResponse
 from litellm.types.utils import Choices, Message, Usage
 
 import parity
-from parity_fakes import UNREADABLE, ParityTestCase, binary, choice, shares, yes
+import spend
+from parity_fakes import NOW, TODAY, UNREADABLE, ParityTestCase, binary, choice, shares, write_history, yes
 from virtual_time import run_virtual
 
 OPUS = "openrouter/anthropic/claude-opus-5.5"
+LUNA = "openrouter/openai/gpt-6-luna"
 
 
 class Ruling4DrawSettingsTests(ParityTestCase):
@@ -120,7 +123,7 @@ class Ruling5CutOffDrawsTests(ParityTestCase):
         # It was never sent to the parsing: two parsing calls for each draw read and for the single forecast.
         self.assertEqual(len(self.fakes.of("parser")), 2 * 4 + 2)
         # Its money stays booked, as the call it was: answered, at what it cost.
-        calls = [line for line in self.spend() if line["purpose"] == parity.FORECASTER_PURPOSE and line["model"] == "anthropic/claude-opus-5.5"]
+        calls = [line for line in self.spend() if line.get("purpose") == parity.FORECASTER_PURPOSE and line["model"] == "anthropic/claude-opus-5.5"]
         self.assertEqual([(line["outcome"], line["cost_usd"]) for line in calls], [("ok", "0.05")] * 5)
         self.assertEqual(self.total(self.spend(), purpose=parity.FORECASTER_PURPOSE), 5 * Decimal("0.05") + 8 * Decimal("0.0002"))
         self.assertEqual(
@@ -462,3 +465,361 @@ class Ruling6RoomForTheSingleForecastTests(ParityTestCase):
         [comment] = self.metaculus.comments()
         for old in ("64%", "64.0%", "0.64"):
             self.assertNotIn(old, comment["text"])
+
+
+class Ruling8FailedDrawQuarterTests(ParityTestCase):
+    """
+    (rule) "The daily cap stays one hard total for everything. Inside it, failed draws may book at most a
+    quarter of the cap; past that, parity stops for the day and questions get today's single call."
+    """
+
+    def meter(self, cap="4.00", **kwargs):
+        return self.make_meter(cap=cap, reserve="0", clock=kwargs.pop("clock", self.now), **kwargs)
+
+    @staticmethod
+    def call(meter, slot, cost=None, *, worst="0.30", model=OPUS, purpose=parity.FORECASTER_PURPOSE):
+        """One call made inside a draw (slot) or outside any (None): answered at `cost`, or failed at its worst case."""
+        token = spend.current_draw.set(slot)
+        try:
+            reservation = meter.reserve_call(Decimal(worst), model, purpose)
+        finally:
+            spend.current_draw.reset(token)
+        if cost is None:
+            meter.settle_failed(reservation, "SyntheticOutage")
+        else:
+            meter.settle(reservation, spend.CallUsage(10, 10, None, Decimal(cost)))
+
+    def lines(self, event):
+        return [line for line in self.read_jsonl("forecasts/spend.jsonl") if line.get("event") == event]
+
+    def failed_draw(self, meter, amount, worst="0.30"):
+        """A draw that failed after booking `amount`."""
+        slot = meter.open_draw(Decimal(worst))
+        self.call(meter, slot, amount, worst=worst)
+        meter.close_draw(slot, failed=True, number=1, error_type="SyntheticUnreadable")
+
+    # ---------------------------------------------------------------- the meter
+
+    def test_ruling_8_the_quarter_is_a_quarter_of_the_days_cap(self):
+        self.assertEqual(spend.FAILED_DRAW_SHARE, Decimal("0.25"))
+        self.assertEqual(self.meter("19.40").failed_draw_allowance, Decimal("4.85"))
+        self.assertEqual(self.meter("4.00").failed_draw_allowance, Decimal("1.00"))
+
+    def test_ruling_8_a_draw_starts_only_if_failed_draws_running_draws_and_its_own_worst_case_fit(self):
+        meter = self.meter("4.00")
+        first, second, third = (meter.open_draw(Decimal("0.30")) for _ in range(3))
+        self.assertEqual(meter.draws_running, Decimal("0.90"))
+        # 0.90 running and 0.30 more would pass the quarter of 1.00: not now. Parity has not stopped.
+        self.assertIsNone(meter.open_draw(Decimal("0.30")))
+        self.assertFalse(meter.parity_stopped())
+        # A draw that is read frees its place.
+        self.call(meter, first, "0.12")
+        meter.close_draw(first, failed=False, number=1)
+        self.assertEqual((meter.draws_running, meter.failed_draws_today), (Decimal("0.60"), Decimal("0")))
+        fourth = meter.open_draw(Decimal("0.30"))
+        self.assertIsNotNone(fourth)
+        # A draw that fails frees its place and leaves what it booked: 0.30 failed, 0.60 running.
+        self.call(meter, second)
+        meter.close_draw(second, failed=True, number=2, error_type="SyntheticOutage")
+        self.assertEqual((meter.draws_running, meter.failed_draws_today), (Decimal("0.60"), Decimal("0.30")))
+        # 0.30 failed + 0.60 running + 0.30 > 1.00, and 0.10 fits exactly.
+        self.assertIsNone(meter.open_draw(Decimal("0.30")))
+        self.assertIsNotNone(meter.open_draw(Decimal("0.10")))
+        self.assertFalse(meter.parity_stopped())
+        for amount in ("0.30", 0.30, 1):
+            with self.assertRaises(TypeError):
+                meter.open_draw(amount)
+
+    def test_ruling_8_a_failed_draw_counts_all_it_booked_and_a_read_draw_nothing(self):
+        meter = self.meter("4.00")
+        # An answer that could not be read: the draw call and both parsing calls were answered and paid.
+        unread = meter.open_draw(Decimal("0.30"))
+        self.call(meter, unread, "0.12")
+        self.call(meter, unread, "0.0002", model=LUNA, worst="0.01")
+        self.call(meter, unread, "0.0002", model=LUNA, worst="0.01")
+        meter.close_draw(unread, failed=True, number=1, error_type="ValueError")
+        # A call that failed: booked at its worst case.
+        down = meter.open_draw(Decimal("0.30"))
+        self.call(meter, down)
+        meter.close_draw(down, failed=True, number=2, error_type="SyntheticOutage")
+        # A draw that was read, a failed draw that booked nothing, and a failed call outside any draw.
+        read = meter.open_draw(Decimal("0.30"))
+        self.call(meter, read, "0.15")
+        meter.close_draw(read, failed=False, number=3)
+        refused = meter.open_draw(Decimal("0.30"))
+        meter.close_draw(refused, failed=True, number=4, error_type="SpendCapReached")
+        self.call(meter, None, purpose=parity.OLD_FORECAST_PURPOSE, worst="0.26")
+        self.assertEqual(meter.failed_draws_today, Decimal("0.4204"))
+        self.assertEqual(meter.draws_running, Decimal("0"))
+        failed = self.lines(spend.DRAW_FAILED_EVENT)
+        self.assertEqual(
+            [(line["draw"], line["error_type"], line["failed_draw_usd"], line["cap_basis_usd"]) for line in failed],
+            [(1, "ValueError", "0.1204", "0"), (2, "SyntheticOutage", "0.30", "0")],
+        )
+        self.assertEqual(failed[1]["failed_draws_usd"], "0.4204")
+        self.assertEqual(failed[1]["failed_draw_allowance_usd"], "1.0000")
+        # The log's own lines add nothing to the day's total: the calls' lines hold the money.
+        self.assertEqual(meter.spent_today, Decimal("0.1204") + Decimal("0.30") + Decimal("0.15") + Decimal("0.26"))
+        self.assertEqual(self.meter("4.00").spent_today, meter.spent_today)
+        # Closing a slot again changes nothing.
+        meter.close_draw(down, failed=True, number=2, error_type="SyntheticOutage")
+        self.assertEqual((meter.failed_draws_today, len(self.lines(spend.DRAW_FAILED_EVENT))), (Decimal("0.4204"), 2))
+
+    def test_ruling_8_parity_stops_once_a_draw_could_not_start_even_with_none_running(self):
+        meter = self.meter("4.00")
+        self.failed_draw(meter, "0.71")
+        self.assertFalse(meter.parity_stopped())
+        # 0.71 failed and 0.29 fit the quarter of 1.00 exactly: that draw may start, and asking changes nothing.
+        self.assertFalse(meter.parity_stopped(Decimal("0.29")))
+        self.assertEqual(self.lines(spend.PARITY_STOPPED_EVENT), [])
+        # 0.30 does not fit with nothing running: parity stops for the day, and the log says so once.
+        self.assertIsNone(meter.open_draw(Decimal("0.30")))
+        self.assertTrue(meter.parity_stopped())
+        self.assertIsNone(meter.open_draw(Decimal("0.01")))
+        self.assertTrue(meter.parity_stopped(Decimal("0.01")))
+        [line] = self.lines(spend.PARITY_STOPPED_EVENT)
+        self.assertEqual(
+            (line["worst_case_usd"], line["failed_draws_usd"], line["failed_draw_allowance_usd"], line["cap_basis_usd"]),
+            ("0.30", "0.71", "1.0000", "0"),
+        )
+        self.assertEqual(meter.draws_running, Decimal("0"))
+
+    def test_ruling_8_the_failed_draws_and_the_stop_hold_across_runs_and_end_with_the_utc_day(self):
+        moment = [NOW.replace(hour=22)]
+        meter = self.meter("4.00", clock=lambda: moment[0])
+        self.failed_draw(meter, "0.71")
+        # The next run of the day reads what failed draws have booked.
+        later = self.meter("4.00", clock=lambda: moment[0])
+        self.assertEqual((later.failed_draws_today, later.parity_stopped()), (Decimal("0.71"), False))
+        self.assertTrue(later.parity_stopped(Decimal("0.30")))
+        # And the run after that reads the stop.
+        third = self.meter("4.00", clock=lambda: moment[0])
+        self.assertEqual((third.failed_draws_today, third.parity_stopped()), (Decimal("0.71"), True))
+        self.assertIsNone(third.open_draw(Decimal("0.01")))
+        self.assertEqual(len(self.lines(spend.PARITY_STOPPED_EVENT)), 1)
+        # After midnight UTC the quarter is the new day's: in a run that is still going, and in a new one.
+        moment[0] += timedelta(hours=3)
+        for one in (meter, later, third, self.meter("4.00", clock=lambda: moment[0])):
+            self.assertEqual((one.failed_draws_today, one.parity_stopped()), (Decimal("0"), False))
+            slot = one.open_draw(Decimal("0.30"))
+            self.assertIsNotNone(slot)
+            one.close_draw(slot, failed=False, number=1)
+
+    def test_ruling_8_the_daily_cap_stays_one_hard_total(self):
+        from spend import SpendCapReached
+
+        meter = self.meter("4.00")
+        # US$3.80 is spent on other calls: the quarter for failed draws has all its room, the cap has not.
+        self.call(meter, None, "3.80", worst="3.90", purpose="forecaster")
+        slot = meter.open_draw(Decimal("0.30"))
+        self.assertIsNotNone(slot)
+        with self.assertRaises(SpendCapReached):
+            self.call(meter, slot, "0.10")
+        meter.close_draw(slot, failed=True, number=1, error_type="SpendCapReached")
+        self.assertEqual((meter.spent_today, meter.failed_draws_today), (Decimal("3.80"), Decimal("0")))
+        # And failed draws are counted inside the cap, never beside it: what one books is spent like any call.
+        fresh = self.meter("4.00")
+        self.failed_draw(fresh, "0.15", worst="0.20")
+        self.assertEqual((fresh.spent_today, fresh.failed_draws_today, fresh.remaining()), (Decimal("3.95"), Decimal("0.15"), Decimal("0.05")))
+
+    def test_ruling_8_a_failed_draws_line_that_cannot_be_read_counts_against_the_cap(self):
+        write_history([{"event": spend.DRAW_FAILED_EVENT, "utc_day": TODAY, "failed_draw_usd": "SYNTHETIC", "cap_basis_usd": "0"}])
+        meter = self.meter("4.00")
+        self.assertEqual(len(meter.unreadable_lines), 1)
+        self.assertGreater(meter.spent_today, Decimal("0"))
+
+    # ---------------------------------------------------------------- the bot
+
+    def run_questions(self, bot, questions):
+        with self.assertLogs("run_log", level="INFO") as logs:
+            reports = self.forecast(bot, questions)
+        lines = [record.getMessage() for record in logs.records if record.getMessage().startswith("Parity: question")]
+        return reports, lines
+
+    def test_ruling_8_a_draw_that_fails_is_counted_with_what_it_booked(self):
+        # Draw 1's call fails outright (its worst case, US$0.3225 (c)), draw 2 ends at its limit (what it
+        # cost), draw 3 gives an answer that cannot be read (what it cost, and its parsing: the only
+        # parsing calls here), and every other draw fails like draw 1.
+        self.fakes.costs = {"research": "0.08", "summary": "0.0003", "draw": "0.05", "parser": "0.0002", "forecast": "0.04"}
+        self.fakes.draw_answers = {n: RuntimeError("SYNTHETIC outage") for n in range(1, 40)}
+        self.fakes.draw_answers.update({2: yes(20), 3: UNREADABLE})
+        self.fakes.draw_endings = {2: {"finish_reason": "length"}}
+        self.fakes.single_answer = yes(64)
+        bot = self.parity_bot(max_usd="5.00")
+        [report] = self.forecast(bot, [binary(1)])
+        self.assertEqual(report.prediction, 0.64)
+        failed = sorted(self.lines(spend.DRAW_FAILED_EVENT), key=lambda line: line["draw"])
+        # Five draws and three of the retry round: the plan's money ends there.
+        self.assertEqual([line["draw"] for line in failed], list(range(1, 9)))
+        self.assertEqual({(line["question_id"], line["post_id"]) for line in failed}, {(90001, 9001)})
+        self.assertEqual([line["error_type"] for line in failed[:2]], ["RuntimeError", "CutOffAtLimit"])
+        self.assertEqual([line["failed_draw_usd"] for line in failed[:2]], ["0.322476", "0.05"])
+        parsing = [
+            Decimal(line["cap_basis_usd"])
+            for line in self.spend()
+            if line.get("purpose") == parity.FORECASTER_PURPOSE and line["model"] != "anthropic/claude-opus-5.5"
+        ]
+        self.assertTrue(parsing)
+        self.assertEqual(Decimal(failed[2]["failed_draw_usd"]), Decimal("0.05") + sum(parsing))
+        # Together they are all that was booked under the draws' purpose, and all of it inside the day's cap.
+        booked = [Decimal(line["cap_basis_usd"]) for line in self.spend() if line.get("purpose") == parity.FORECASTER_PURPOSE]
+        self.assertEqual(sum(Decimal(line["failed_draw_usd"]) for line in failed), sum(booked))
+        self.assertEqual(bot.meter.failed_draws_today, sum(booked))
+        self.assertEqual(bot.meter.draws_running, Decimal("0"))
+        self.assertEqual(bot.meter.spent_today, self.total(self.spend()))
+        # No line holds a word of an answer or of an error's message.
+        for line in failed:
+            self.assertNotIn("SYNTHETIC", json.dumps(line))
+
+    def test_ruling_8_past_the_quarter_parity_stops_for_the_day_and_questions_get_todays_single_call(self):
+        # A cap of US$4.00: failed draws may book US$1.00. Every draw's call fails and books its worst
+        # case, US$0.3225 (c); a draw is checked at its whole worst case, parsing included, US$0.3851 (c).
+        self.fakes.costs = {"research": "0.08", "summary": "0.0003", "parser": "0.0002", "forecast": "0.04"}
+        self.fakes.draw_answers = {n: RuntimeError("SYNTHETIC outage") for n in range(1, 40)}
+        self.fakes.single_answer = yes(64)
+        bot = self.parity_bot(cap="4.00")
+        reports, lines = self.run_questions(bot, [binary(1), binary(2), binary(3), binary(4)])
+        # Question 1 loses two draws (its own cap has no room for a third). Before question 2, failed
+        # draws have booked US$0.6450 and one more draw could not fit in the US$1.00: parity stops.
+        self.assertEqual(len(self.fakes.of("draw")), 2)
+        self.assertEqual([report.prediction for report in reports], [0.64] * 4)
+        notes = self.notes()
+        self.assertEqual([notes[90000 + n]["posted"]["source"] for n in (1, 2, 3, 4)], ["single call"] * 4)
+        self.assertEqual([notes[90000 + n]["level"] for n in (1, 2, 3, 4)], ["five_and_old", "single", "single", "single"])
+        self.assertEqual(bot.meter.failed_draws_today, 2 * Decimal("0.322476"))
+        self.assertTrue(bot.meter.parity_stopped())
+        stopped = (
+            "0 of 5 draws read: the plan gave none: parity is stopped for the day: failed draws have booked "
+            "US$0.6450 of the US$1.0000 they may, a quarter of the day's cap, and a draw's worst case here is "
+            "US$0.3851; posted: today's single call"
+        )
+        self.assertEqual(lines[1:], [f"Parity: question {90000 + n} (post {9000 + n}): {stopped}" for n in (2, 3, 4)])
+        [line] = self.lines(spend.PARITY_STOPPED_EVENT)
+        self.assertEqual((line["question_id"], line["failed_draws_usd"], line["failed_draw_allowance_usd"]), (90002, "0.644952", "1.0000"))
+        # Today's single call was never paused: no rest, no fallback forecaster, one call a question.
+        self.assertEqual((self.calls_by_purpose()["forecaster"], self.calls_by_purpose()["forecaster_fallback"]), (4, 0))
+        self.assertEqual((bot.meter.rested, self.lines("call_rested")), ({}, []))
+        # The day's cap counted everything, once.
+        self.assertEqual(bot.meter.spent_today, self.total(self.spend()))
+
+        # A later run of the same day reads the stop: no draw, today's single call, posted as today.
+        self.fakes.draw_answers = {}
+        later = self.parity_bot(cap="4.00", publish=True)
+        [report], [line] = self.run_questions(later, [binary(5)])
+        self.assertEqual((len(self.fakes.of("draw")), report.prediction), (2, 0.64))
+        self.assertIn("parity is stopped for the day", line)
+        self.assertEqual(self.metaculus.forecasts(), [{"question": 90005, "probability_yes": 0.64, "source": "api"}])
+        self.assertEqual(len(self.lines(spend.PARITY_STOPPED_EVENT)), 1)
+
+        # The next UTC day parity is back.
+        self.now = lambda: NOW + timedelta(days=1, seconds=self.loop.time())
+        tomorrow = self.parity_bot(cap="4.00")
+        self.forecast(tomorrow, [binary(6)])
+        self.assertEqual(len(self.fakes.of("draw")), 2 + 5)
+        self.assertFalse(tomorrow.meter.parity_stopped())
+
+    def test_ruling_8_a_question_under_way_keeps_the_draws_it_has_when_parity_stops(self):
+        # Failed draws booked US$0.50 earlier today; the quarter of the US$4.00 cap is US$1.00. Draw 1 is
+        # read, draw 2 fails at its worst case (US$0.8851 booked by failed draws), and draw 3 could not
+        # start even alone: parity stops, the one draw read stands, and the single forecast is still made.
+        write_history([{"event": spend.DRAW_FAILED_EVENT, "utc_day": TODAY, "run_mode": "tournament",
+                        "failed_draw_usd": "0.50", "cap_basis_usd": "0", "synthetic_history": True}])
+        self.fakes.costs = {"research": "0.08", "summary": "0.0003", "draw": "0.05", "parser": "0.0002", "forecast": "0.04"}
+        self.fakes.draw_answers = {1: yes(10), 2: RuntimeError("SYNTHETIC outage"), 3: yes(30), 4: yes(40), 5: yes(50)}
+        self.fakes.single_answer = yes(64)
+        self.fakes.seconds = {"draw": 40.0}
+        bot = self.parity_bot(cap="4.00", max_usd="5.00")
+        [report], lines = self.run_questions(bot, [binary(1)])
+        note = self.notes()[90001]
+        self.assertEqual((len(self.fakes.of("draw")), self.fakes.most_draws_at_once), (2, 1))
+        self.assertEqual((note["draws_read"], note["stopped_by"], note["posted"]["source"]), (1, parity.LIMIT_FAILED_DRAWS, "draws"))
+        self.assertEqual([(d["n"], d["outcome"], d.get("error")) for d in note["draws"][2:]],
+                         [(n, "not started", parity.LIMIT_FAILED_DRAWS) for n in (3, 4, 5)])
+        self.assertEqual((report.prediction, note["old"]["made"]), (0.1, True))
+        # The draw that was read counts nothing; the single forecast, kept unposted, is no draw.
+        self.assertEqual(bot.meter.failed_draws_today, Decimal("0.50") + Decimal("0.322476"))
+        self.assertEqual(
+            lines,
+            [
+                "Parity: question 90001 (post 9001): 1 of 5 draws read: 1 failed (1 RuntimeError); "
+                "the failed-draw quarter stopped the draws; posted: the draws' aggregate"
+            ],
+        )
+        self.assertTrue(bot.meter.parity_stopped())
+
+    def test_ruling_8_a_draw_waits_for_another_questions_draw_when_only_running_draws_are_in_the_way(self):
+        # A cap of US$3.00: failed draws may book US$0.75, which holds one draw at its worst case (US$0.3851
+        # (c)) and not two. Two questions run side by side and no draw fails: each still gets its five
+        # draws, one draw at a time between them, and nothing is said about fewer draws.
+        self.fakes.seconds = {"draw": 40.0}
+        self.fakes.draw_answers = {n: yes(10 * (1 + n % 5)) for n in range(1, 11)}
+        bot = self.parity_bot(cap="3.00", at_once=2)
+        self.assertEqual(bot.meter.failed_draw_allowance, Decimal("0.75"))
+        with self.assertLogs("run_log", level="INFO") as logs:
+            reports = self.forecast(bot, [binary(1), binary(2)])
+        self.assertEqual([isinstance(report, BaseException) for report in reports], [False, False])
+        notes = self.notes()
+        self.assertEqual([notes[n]["draws_read"] for n in (90001, 90002)], [5, 5])
+        self.assertEqual([notes[n]["stopped_by"] for n in (90001, 90002)], [None, None])
+        self.assertEqual((len(self.fakes.of("draw")), self.fakes.most_draws_at_once), (10, 1))
+        self.assertEqual([r.getMessage() for r in logs.records if r.getMessage().startswith("Parity: question")], [])
+        self.assertEqual((bot.meter.failed_draws_today, bot.meter.draws_running, bot.meter.parity_stopped()), (Decimal("0"), Decimal("0"), False))
+        # Ten draws of 40 seconds, never two at once: the two questions' draws took turns.
+        self.assertGreaterEqual(self.loop.time(), 400.0)
+
+    def test_ruling_8_a_wait_that_no_draw_ends_gives_up_and_the_question_goes_on(self):
+        class NoRoom:
+            """A meter with running draws in the way that never end."""
+
+            def open_draw(self, worst):
+                return None
+
+            def parity_stopped(self, worst=None):
+                return False
+
+        gate, _ = Ruling6RoomForTheSingleForecastTests.gate(self, "0")
+        made = []
+
+        async def draw(number):
+            made.append(number)
+            return number
+
+        async def go():
+            loop = asyncio.get_running_loop()
+            run = await parity.run_draws(
+                plan=gate.plan, gate=gate, make_draw=draw, refusal_of=lambda error: None, timer=loop.time,
+                room=parity.DrawRoom(NoRoom()),
+            )
+            return run, loop.time()
+
+        run, seconds = run_virtual(go(), self.loop)
+        self.assertEqual((made, run.limited, len(run.draws)), ([], parity.LIMIT_FAILED_DRAWS, 5))
+        self.assertEqual(seconds, parity.DRAW_WAIT_SECONDS)
+
+    def test_ruling_8_a_cancelled_question_leaves_no_draw_counted_as_running(self):
+        meter = self.meter("4.00")
+        gate, _ = Ruling6RoomForTheSingleForecastTests.gate(self, "0", max_usd=Decimal("5.00"))
+        room = parity.DrawRoom(meter)
+        seen = []
+
+        async def draw(number):
+            seen.append(number)
+            await asyncio.sleep(100)
+            return number
+
+        async def go():
+            loop = asyncio.get_running_loop()
+            task = asyncio.ensure_future(parity.run_draws(
+                plan=gate.plan, gate=gate, make_draw=draw, refusal_of=lambda error: None, timer=loop.time, room=room,
+            ))
+            await asyncio.sleep(1)
+            running = meter.draws_running
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            return running
+
+        running = run_virtual(go(), self.loop)
+        # Two draws fit the quarter of US$1.00 at once and were running; none is counted after.
+        self.assertEqual((seen, running), ([1, 2], 2 * gate.plan.draw_worst_usd))
+        self.assertEqual((meter.draws_running, meter.failed_draws_today), (Decimal("0"), Decimal("0")))

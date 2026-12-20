@@ -1171,6 +1171,10 @@ class GlassEarthBot(ForecastBot):
         self._parity_notes: dict[int, dict[str, Any]] = {}
         self._parity_history: parity.History | None = None
         self._parity_done: set[int] = set()
+        # The quarter of the day's cap that failed draws may book (ruling 8 of
+        # 21 Dec 2026): one for the bot, so that questions side by side share
+        # it and a draw can wait for another question's draw to end.
+        self._draw_room = parity.DrawRoom(self.meter)
         if self.parity.on:
             # One try a draw: a draw that fails is dropped, not made again,
             # also after a dropped connection (no retry_waits, whatever
@@ -2085,6 +2089,17 @@ class GlassEarthBot(ForecastBot):
         if degraded:
             # Reading 8: the cap had no room for the usual path, so none for draws.
             return parity.single_plan("the cheaper path keeps today's single call", max_usd=self.parity.max_usd)
+        draw_worst = self._forecast_worst(question, self.parity.model, PARITY_DRAW_MAX_TOKENS)
+        if self.meter.parity_stopped(draw_worst, _question_tag(question)):
+            # Ruling 8 of 21 Dec 2026: failed draws have booked their quarter of
+            # the day's cap (spend.FAILED_DRAW_SHARE), so this question and every
+            # later one today takes today's single call, posted as today.
+            return parity.stopped_plan(
+                failed=self.meter.failed_draws_today,
+                allowance=self.meter.failed_draw_allowance,
+                draw_worst=draw_worst,
+                max_usd=self.parity.max_usd,
+            )
         to_come = parity.questions_to_come(waiting, history.busiest_day, done_today)
         reserve = history.single_call_price_usd * to_come
         high = is_high_value(prize_value_usd(question.tournament_slugs, question.question_weight))
@@ -2096,7 +2111,7 @@ class GlassEarthBot(ForecastBot):
         )
         plan = parity.choose_plan(
             room=room,
-            draw_worst=self._forecast_worst(question, self.parity.model, PARITY_DRAW_MAX_TOKENS),
+            draw_worst=draw_worst,
             old_worst=self._forecast_worst(question, route.model or DEFAULT_FORECASTER, FORECASTER_MAX_TOKENS),
             max_usd=self.parity.max_usd,
             reserve=reserve,
@@ -2181,6 +2196,8 @@ class GlassEarthBot(ForecastBot):
                 timer=timer,
                 # Ruling 6 of 21 Dec 2026: room for it before draws 4 and 5 (parity.Gate).
                 make_old=make_old if plan.old_forecast else None,
+                # Ruling 8: each draw needs its place in the failed draws' quarter.
+                room=self._draw_room,
             )
         stands = run is not None and run.stands
         if run is not None and run.old is not None:

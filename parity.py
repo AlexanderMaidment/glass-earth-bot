@@ -79,7 +79,7 @@ never skips a question (tests/test_parity.py names a test for each):
 2. The per-question cap counts everything booked for the question, its
    research and summary included, and is checked on worst cases.
 3. When a money limit stops the draws (the per-question cap, the plan's
-   extra, the daily cap, or the meter's rest for a failing model), the
+   extra, the daily cap, or the quarter of the cap for failed draws), the
    draws already read are aggregated, even 1 or 2, and no other draw is
    made: the rule's words for the cap are that it "aggregates the draws
    already made", and this spends less than a single call on top. With no
@@ -121,11 +121,10 @@ has tests named for it in tests/test_parity_rulings.py):
 17. Parity on beside an ensemble above one no longer stops the run: parity
     is off for it, every question takes today's path, and a setting_ignored
     alert says why (fit_to_ensemble).
-33. The draws are rested apart (spend.RESTED_APART), by their own last
-    calls and by what their own failed calls have booked (spend.rest_group):
-    a failed draw never pauses today's single call to the same model,
-    however much failed draws have booked, nor a failed single call the
-    draws.
+33. The draws are kept apart (spend.RESTED_APART): a failed draw never
+    pauses today's single call to the same model, however much failed
+    draws have booked, nor a failed single call the draws. (The draws' own
+    rest of this ruling gave way to ruling 8 of 21 Dec 2026, below.)
 35. A question taken up and waiting for room holds no money yet, so the
     reserve counts it with those waiting (main.py, _forecast_one).
 36. Any error parity did not plan for, after the plan is made, leaves the
@@ -165,6 +164,21 @@ for it in tests/test_parity_rulings_dec21.py):
    Now a limit of the question's own (its cap, its plan) stops draws only,
    and the forecast is tried under the gate; only the day's cap leaves it
    out (LIMITS_THAT_DROP_OLD).
+8. The daily cap stays one hard total for everything. Inside it, failed
+   draws may book at most a quarter of the cap (spend.FAILED_DRAW_SHARE):
+   a draw starts only if what failed draws have booked today, the worst
+   cases of the draws now running and its own worst case fit in that
+   quarter (DrawRoom, run_draws). A draw that fits only once others have
+   ended waits for one of them. Once a draw would not fit even with none
+   running, parity stops for the rest of the UTC day: the question at hand
+   goes on with the draws it has (none read: today's single call), and
+   every later question that day gets today's single call, posted as today
+   (stopped_plan; main.py, _parity_plan_for). The run's line says so for
+   each. A failed draw is one that gave no forecast: an error, a timeout,
+   a reply dropped under ruling 5, an answer that could not be read. All
+   it booked counts, its parsing included. This takes the place of the
+   draws' own rest (ruling 33): a draw's model is never rested, and a
+   failed draw still never pauses today's single call.
 """
 
 from __future__ import annotations
@@ -184,7 +198,15 @@ from typing import Any, Awaitable, Callable, Iterable, Mapping, Sequence
 from forecasting_tools import BinaryQuestion, MetaculusQuestion, MultipleChoiceQuestion, PredictedOptionList
 
 from guardrails import binary_bounds, guard_option_list, multiple_choice_floor
-from spend import FORECAST_RUN_MODES, SHADOW_RUN_MODE, ZERO, amount_setting, money_display, money_text
+from spend import (
+    FORECAST_RUN_MODES,
+    SHADOW_RUN_MODE,
+    ZERO,
+    amount_setting,
+    current_draw,
+    money_display,
+    money_text,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -239,6 +261,15 @@ SOURCE_SINGLE = "single call"
 # forecast's worst case, and the note says what was kept for that forecast
 # and whether it was made before draw 4 or 5 (ruling 6).
 NOTE_VERSION = 2
+
+# The limit's name when the quarter of the cap for failed draws stops a
+# question's draws (ruling 8 of 21 Dec 2026; spend.FAILED_DRAW_SHARE).
+LIMIT_FAILED_DRAWS = "failed-draw quarter"
+# The longest a draw waits for another draw to end when only running draws
+# stand between it and the failed draws' quarter. A draw's own call times
+# out after 300 s, so no wait should come near this: past it the question
+# goes on with the draws it has.
+DRAW_WAIT_SECONDS = 1800.0
 
 # Limits of the day's money that stop the draws and leave the unposted single
 # forecast out as well. The question's own limits (its cap, its plan) and the
@@ -623,6 +654,21 @@ def single_plan(why: str, **record: Any) -> Plan:
     return Plan(level=LEVEL_SINGLE, draws=0, old_forecast=False, extra_usd=ZERO, why=why, **record)
 
 
+def stopped_plan(*, failed: Decimal, allowance: Decimal, draw_worst: Decimal, max_usd: Decimal) -> Plan:
+    """
+    Today's single call for a question that comes after parity stopped for
+    the day (ruling 8 of 21 Dec 2026; spend.FAILED_DRAW_SHARE). Its reason
+    holds money only.
+    """
+    return single_plan(
+        f"parity is stopped for the day: failed draws have booked US${money_display(failed)} of the "
+        f"US${money_display(allowance)} they may, a quarter of the day's cap, and a draw's worst case here is "
+        f"US${money_display(draw_worst)}",
+        draw_worst_usd=draw_worst,
+        max_usd=max_usd,
+    )
+
+
 def choose_plan(
     *,
     room: Decimal,
@@ -702,7 +748,8 @@ class DrawRun:
     draws: list[DrawResult] = field(default_factory=list)
     retried: bool = False
     # The money limit that stopped the draws, if one did: "question cap",
-    # "plan", "daily cap" or "model rest".
+    # "plan", "daily cap" or LIMIT_FAILED_DRAWS ("model rest" until ruling 8
+    # of 21 Dec 2026 took the draws' rest away).
     limited: str | None = None
     # Ruling 6 of 21 Dec 2026. What was kept for today's single forecast
     # when only that stood between the limit and one more draw (zero
@@ -728,6 +775,50 @@ class DrawRun:
         """
         read = len(self.read)
         return read >= MIN_DRAWS or (self.limited is not None and read >= 1)
+
+
+class DrawRoom:
+    """
+    The quarter of the day's cap that failed draws may book, as the draws
+    meet it (ruling 8 of 21 Dec 2026; spend.FAILED_DRAW_SHARE): the meter's
+    check before a draw starts, its count when a draw ends, and a wait for
+    a running draw to end. One for the bot, shared by its questions side by
+    side, so a draw of one question can wait for a draw of another.
+    """
+
+    def __init__(self, meter: Any) -> None:
+        self.meter = meter
+        self._waiting: list[asyncio.Future] = []
+
+    def open(self, worst: Decimal) -> Any | None:
+        """A slot for a draw that may start, or None (spend.SpendMeter.open_draw)."""
+        return self.meter.open_draw(worst)
+
+    @property
+    def stopped(self) -> bool:
+        """Whether parity is stopped for the rest of the day."""
+        return self.meter.parity_stopped()
+
+    def close(self, slot: Any, *, failed: bool, number: int, error_type: str | None = None) -> None:
+        """The draw has ended: count it, and let every draw that waits check again."""
+        self.meter.close_draw(slot, failed=failed, number=number, error_type=error_type)
+        waiting, self._waiting = self._waiting, []
+        for future in waiting:
+            if not future.done():
+                future.set_result(None)
+
+    async def a_draw_ended(self) -> bool:
+        """Waits until a draw ends, of any question. False when none ended within DRAW_WAIT_SECONDS."""
+        future = asyncio.get_running_loop().create_future()
+        self._waiting.append(future)
+        try:
+            await asyncio.wait_for(future, timeout=DRAW_WAIT_SECONDS)
+        except asyncio.TimeoutError:
+            return False
+        finally:
+            if future in self._waiting:
+                self._waiting.remove(future)
+        return True
 
 
 class Gate:
@@ -777,6 +868,7 @@ async def run_draws(
     refusal_of: Callable[[BaseException], str | None],
     timer: Callable[[], float],
     make_old: Callable[[], Awaitable[dict[str, Any]]] | None = None,
+    room: DrawRoom | None = None,
 ) -> DrawRun:
     """
     The plan's draws, in order, as many at once as the limits allow on worst
@@ -795,25 +887,49 @@ async def run_draws(
     that forecast now, `make_old` makes it then and there (DrawRun.old). It
     is then booked at what it cost, nothing more is held for it, and draws
     4 and 5 go on if the limits still have room for them.
+
+    Ruling 8 of 21 Dec 2026: with a `room`, each draw also needs its place
+    in the quarter of the day's cap that failed draws may book, on worst
+    cases (DrawRoom, spend.FAILED_DRAW_SHARE). When only draws now running
+    are in the way, the draw waits for one to end: one of this question's
+    first, else one of another question's. When it could not start even
+    with none running, parity has stopped for the day, and the draws end
+    with LIMIT_FAILED_DRAWS. A draw that fails is counted there with all it
+    booked.
     """
     run = DrawRun()
     began = timer()
 
-    async def one(number: int) -> DrawResult:
+    async def one(number: int, slot: Any = None) -> DrawResult:
         started = timer()
+        failed, error_type = True, None
+        if slot is not None:
+            # In this draw's own task: every call it makes is counted to its slot.
+            current_draw.set(slot)
         try:
-            prediction = await make_draw(number)
-        except Exception as error:
-            logger.warning(f"Parity draw {number} dropped: {type(error).__name__}")
-            return DrawResult(
-                number, "failed", type(error).__name__, None, started - began, timer() - started,
-                stop=refusal_of(error),
-            )
-        return DrawResult(number, "ok", None, prediction, started - began, timer() - started)
+            try:
+                prediction = await make_draw(number)
+            except Exception as error:
+                error_type = type(error).__name__
+                logger.warning(f"Parity draw {number} dropped: {error_type}")
+                return DrawResult(
+                    number, "failed", error_type, None, started - began, timer() - started,
+                    stop=refusal_of(error),
+                )
+            failed = False
+            return DrawResult(number, "ok", None, prediction, started - began, timer() - started)
+        except BaseException as error:
+            # Cancelled: what it booked counts as a failed draw's.
+            error_type = type(error).__name__
+            raise
+        finally:
+            if room is not None and slot is not None:
+                room.close(slot, failed=failed, number=number, error_type=error_type)
 
     async def a_round(numbers: list[int], retry: bool = False) -> None:
         pending = list(numbers)
         running: dict[asyncio.Task, int] = {}
+        slots: dict[asyncio.Task, Any] = {}
         try:
             while pending or running:
                 while pending and run.limited is None:
@@ -837,8 +953,26 @@ async def run_draws(
                             run.held_usd = held
                         run.limited = refusal
                         break
+                    slot = None
+                    if room is not None:
+                        slot = room.open(plan.draw_worst_usd)
+                        if slot is None:
+                            # No place in the failed draws' quarter (ruling 8).
+                            if room.stopped:
+                                run.limited = LIMIT_FAILED_DRAWS
+                                break
+                            # Only draws now running are in the way: wait for one of this
+                            # question's (below), else for one of another question's.
+                            if running:
+                                break
+                            if await room.a_draw_ended():
+                                continue
+                            run.limited = LIMIT_FAILED_DRAWS
+                            break
                     number = pending.pop(0)
-                    running[asyncio.ensure_future(one(number))] = number
+                    task = asyncio.ensure_future(one(number, slot))
+                    running[task] = number
+                    slots[task] = slot
                 if not running:
                     break
                 done, _ = await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
@@ -852,6 +986,11 @@ async def run_draws(
             for task in running:
                 task.cancel()
             await asyncio.gather(*running, return_exceptions=True)
+            if room is not None:
+                # A draw cancelled before its task ran never closed its slot.
+                for task, number in running.items():
+                    if slots.get(task) is not None:
+                        room.close(slots[task], failed=True, number=number, error_type="CancelledError")
             raise
         run.draws.extend(DrawResult(number, "not started", run.limited) for number in pending)
 

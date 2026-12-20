@@ -243,10 +243,20 @@ back in two steps (`FAILED_CALL_SHARE` in `spend.py`):
 
 A model that is answering is never rested, so the most failed calls can book
 in a day is half the cap plus one more failed call for each model. With
-parity on (`GLASS_EARTH_PARITY`, off by default), its draws are rested apart
-from every other call: by their own last calls and by what failed draws have
-booked, so failed draws never rest today's single call (Alex's ruling 33 of
-20 Dec 2026). Failed draws may then book another half of the cap. The run
+parity on (`GLASS_EARTH_PARITY`, off by default), its draws are counted apart
+from every other call, so failed draws never rest today's single call (Alex's
+ruling 33 of 20 Dec 2026), and a draw's model is never rested. In its place
+failed draws may book at most **a quarter of the day's cap**
+(`FAILED_DRAW_SHARE` in `spend.py`, Alex's ruling 8 of 21 Dec 2026). A failed
+draw is one that gave no forecast: an error, a timeout, a reply cut off at its
+token limit, an answer that could not be read. All it booked counts, its
+parsing included. A draw starts only if what failed draws have booked that
+day, the worst cases of the draws now running and its own worst case fit in
+that quarter; a draw that fits only once others have ended waits for one of
+them. Once a draw would not fit even with none running, parity stops until
+the next UTC day: the question at hand goes on with the draws it has, and
+every later question that day gets today's single call, posted as today. The
+daily cap stays one hard total for everything. The run
 raises the error-level alert `model_rested` for each model it had to refuse,
 once a day for each of the two steps. The research model has no fallback:
 while it is rested its questions fail, at no cost, and are tried again by the
