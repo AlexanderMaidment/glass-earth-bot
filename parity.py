@@ -47,6 +47,9 @@ more limits apply, both on worst cases:
   back for every question still to come today: those waiting in this batch,
   plus the busiest of the 14 UTC days before today minus the questions done
   today. Extra draws are paid only from what is left above that reserve.
+  A low-value question also leaves the high-value reserve alone
+  (GLASS_EARTH_HIGH_VALUE_RESERVE_USD): both are held back, their sum
+  (ruling 14, room_after_reserves).
   When it runs short the plan drops the unposted single forecast first, then
   makes 3 draws, then today's single call (choose_plan). The plan is made
   when the question starts, from money and counts only: arrival order
@@ -458,6 +461,19 @@ def questions_to_come(open_now: int, busiest_day: int, done_today: int) -> int:
     return max(0, open_now) + max(0, busiest_day - done_today)
 
 
+def room_after_reserves(
+    *, cap: Decimal, committed: Decimal, worst_case: Decimal, reserve: Decimal, kept: Decimal
+) -> Decimal:
+    """
+    What a question's extra draws may use: the daily cap less everything
+    committed, this question on today's path at its worst case, the reserve
+    for the questions still to come today, and what is kept for high-value
+    questions (zero for a high-value question). (rule) Both reserves are
+    held back, their sum, not the larger (ruling 14 of 20 Dec 2026).
+    """
+    return cap - committed - worst_case - reserve - kept
+
+
 # ------------------------------------------------------------------ the plan
 
 
@@ -479,6 +495,8 @@ class Plan:
     reserve_usd: Decimal | None = None
     to_come: int | None = None
     single_call_price_usd: Decimal | None = None
+    # What was kept for high-value questions besides the reserve (ruling 14).
+    kept_usd: Decimal | None = None
 
     def as_note(self) -> dict[str, Any]:
         def text(amount: Decimal | None) -> str | None:
@@ -492,6 +510,7 @@ class Plan:
             "draw_worst_case_usd": text(self.draw_worst_usd),
             "room_usd": text(self.room_usd),
             "reserve_usd": text(self.reserve_usd),
+            "high_value_reserve_usd": text(self.kept_usd),
             "questions_to_come": self.to_come,
             "single_call_price_usd": text(self.single_call_price_usd),
         }
@@ -510,14 +529,16 @@ def choose_plan(
     reserve: Decimal | None = None,
     to_come: int | None = None,
     single_call_price: Decimal | None = None,
+    kept: Decimal | None = None,
 ) -> Plan:
     """
     The most the money allows, in this order: five draws and the unposted
     single forecast, five draws, three draws, today's single call. `room` is
     what is left of the daily cap after everything committed, this question
-    on today's path at its worst case, and the reserve. A level's extra is
-    its calls at their worst case, and never more than the per-question cap,
-    which stops its draws before they could pass it.
+    on today's path at its worst case, and both reserves
+    (room_after_reserves). A level's extra is its calls at their worst
+    case, and never more than the per-question cap, which stops its draws
+    before they could pass it.
     """
     record = dict(
         draw_worst_usd=draw_worst,
@@ -527,6 +548,7 @@ def choose_plan(
         reserve_usd=reserve,
         to_come=to_come,
         single_call_price_usd=single_call_price,
+        kept_usd=kept,
     )
     levels = (
         (LEVEL_FULL, DRAWS, True, DRAWS * draw_worst + old_worst),

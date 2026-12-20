@@ -2067,10 +2067,12 @@ class GlassEarthBot(ForecastBot):
         to_come = parity.questions_to_come(waiting, history.busiest_day, done_today)
         reserve = history.single_call_price_usd * to_come
         high = is_high_value(prize_value_usd(question.tournament_slugs, question.question_weight))
-        keep = ZERO if high else self.meter.reserve
+        kept = ZERO if high else self.meter.reserve
         # What is left after everything committed, this question on today's
-        # path at its worst case, and the larger of the two amounts kept back.
-        room = self.meter.cap - self.meter.committed - worst_case - max(reserve, keep)
+        # path at its worst case, and both amounts kept back (ruling 14).
+        room = parity.room_after_reserves(
+            cap=self.meter.cap, committed=self.meter.committed, worst_case=worst_case, reserve=reserve, kept=kept
+        )
         plan = parity.choose_plan(
             room=room,
             draw_worst=self._forecast_worst(question, self.parity.model, PARITY_DRAW_MAX_TOKENS),
@@ -2079,6 +2081,7 @@ class GlassEarthBot(ForecastBot):
             reserve=reserve,
             to_come=to_come,
             single_call_price=history.single_call_price_usd,
+            kept=kept,
         )
         logger.info(
             f"Parity for {question.page_url}: {plan.level} ({plan.why}); room US${money_display(room)} after a "
