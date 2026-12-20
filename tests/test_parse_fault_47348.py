@@ -153,6 +153,38 @@ class EachReadingOnItsOwn(unittest.TestCase):
         self.assertTrue(read(NAMED_ANOTHER_WAY) != read(AS_NAMED))
 
 
+class AListInPercentagesMostlyOnANameThatIsNoOption(unittest.TestCase):
+    """
+    The checker's question 2: one reading in percentages, with about 99 on a
+    name that is no option and 1 on an option. The name is dropped with its
+    99, and the option's 1 is read as a fraction: Shade A gets 0.96 where the
+    answer gave it 1%. Read alike twice, the readings are one, and through the
+    bot that forecast was posted (measured at 78e26fe and at 12f6c0e). Alex's
+    answer 2 of 20 December 2026 (rule): "Only if that case can post a wrong
+    forecast." It can, so such a reading is refused.
+    """
+
+    def test_it_is_refused(self):
+        for others in (
+            [("Any other shade", 99)],
+            [("Any other shade", 49), ("Another shade", 50)],
+            [("Any other shade", 99), ("Total", 100)],
+        ):
+            for ours in ([("Shade A", 1)], [("Shade A", 0.5), ("Shade B", 0.5)]):
+                with self.subTest(ours=ours, others=others), self.assertLogs("option_parsing", level="WARNING"):
+                    with self.assertRaisesRegex(ValueError, "^A value read is above 1.1, so the list is in percentages"):
+                        option_list_from_raw(OPTIONS, read(rows(ours + others)))
+
+    def test_a_list_in_fractions_with_a_total_row_is_still_read(self):
+        # A total row in fractions, at the sum of the options' values, is
+        # dropped as before: 1.02 is within the sum's tolerance of 1.
+        shares = [0.46, 0.273, 0.145, 0.086, 0.056]
+        with self.assertLogs("option_parsing", level="WARNING"):
+            got = option_list_from_raw(OPTIONS, read(rows(list(zip(OPTIONS, shares)) + [("Total", 1.02)])))
+        for option, share in zip(got.predicted_options, shares):
+            self.assertAlmostEqual(option.probability, share / 1.02, places=9)
+
+
 class AgreedReading(unittest.TestCase):
     """The parser's two readings of one answer: one reading, or a failed try."""
 
@@ -510,6 +542,19 @@ class InsideTheBot(OfflineTestCase):
             ["Adjusted forecast:", "Shade A: 50%", "Shade B: 30%", "Shade C: 19%", "Shade D: 0.5%", "Shade E: 0.4%"],
             [rows(top + [("Shade D", 0.005), ("Shade E", 0.004)]), rows(top + [("Shade D", 0.0), ("Shade E", 0.009)])],
         )
+
+    def test_a_list_in_percentages_mostly_on_a_name_that_is_no_option_is_not_posted(self):
+        # Alex's answer 2 of 20 December 2026: the parser reads the list alike
+        # twice, so the readings are one, and the list is refused when it is
+        # read. Every try fails the same way, and nothing is posted.
+        reading = rows([("Shade A", 1), ("Any other shade", 99)])
+        # INFO: the bot's log is kept out of the output whether the try fails or not.
+        with self.assertLogs("main", level="INFO"):
+            report = self.forecast_with(
+                ["Adjusted forecast:", "Shade A: 1%", "Any other shade: 99%"], [reading], publish=True
+            )
+        self.assertEqual(self.metaculus.forecasts(), [])
+        self.assert_fails_as_question_47348_did(report, "ValueError", "option_list_from_raw")
 
     def test_two_readings_that_differ_get_no_forecast(self):
         # Refused by agreed_reading now, where structure_output refused them
