@@ -27,7 +27,7 @@ with every draw, the plan, the costs and the times (the "parity" field).
 Money. Every call of a draw is booked in the spend log under
 parity_forecaster and every call of the unposted single forecast under
 parity_old_shadow, and the daily cap counts them like any other call. Two
-more limits apply, both on worst cases, so neither can be passed:
+more limits apply, both on worst cases:
 
 - GLASS_EARTH_PARITY_MAX_USD (default 0.80) caps what one question may book
   in all. A draw starts only if the question's bookings so far, the worst
@@ -36,6 +36,12 @@ more limits apply, both on worst cases, so neither can be passed:
   draw at its worst case (opus-5.5 writing its 10,000-token limit) costs
   about US$0.21 (c), so draws that write that much stop at three under the
   default cap, and those three are aggregated (scripts/parity_dry_run.py).
+  A draw's model call has one try, also with GLASS_EARTH_CONNECTION_RETRY
+  on. Not yet held: the unposted single forecast and every parsing call
+  keep today's models with their own second try (and the connection retry
+  when it is on), and the gate's worst cases do not count those extra
+  tries, so a call that fails can take the question past the cap by its
+  worst case for each extra try.
 - The reserve. Before a question, today's single-call price (the mean cost
   of a question over the 7 UTC days before today, at least US$0.15) is held
   back for every question still to come today: those waiting in this batch,
@@ -83,6 +89,9 @@ never skips a question (tests/test_parity.py names a test for each):
 11. A draw is read by today's parsing, unchanged, so a multiple choice
     draw's options are floored at 1% as each is read, before the mean, and
     the mean is floored again.
+12. A plan that cannot be made (the spend log cannot be read, say) leaves
+    the question on today's path, with no draws and no paired record, and
+    the run goes on (main.py, _forecast_one).
 """
 
 from __future__ import annotations
@@ -391,7 +400,8 @@ def read_history(paths: Iterable[Path], day: str) -> History:
     forecast runs (not dry runs): the mean cost of a question over the
     PRICE_DAYS complete UTC days before `day`, at least the floor, and the
     most questions forecast on one of the BUSIEST_DAYS days before it. A line
-    that cannot be read is left out: this only sizes a reserve.
+    that cannot be read is left out: this only sizes a reserve. Bytes that
+    are not UTF-8 spoil their own line only, as the meter reads them.
     """
     today = date.fromisoformat(day)
     first_priced = (today - timedelta(days=PRICE_DAYS)).isoformat()
@@ -405,7 +415,7 @@ def read_history(paths: Iterable[Path], day: str) -> History:
         if path in seen or not path.exists():
             continue
         seen.add(path)
-        with path.open(encoding="utf-8") as lines:
+        with path.open(encoding="utf-8", errors="replace") as lines:
             for text in lines:
                 try:
                     line = json.loads(text)

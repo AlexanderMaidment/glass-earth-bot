@@ -16,6 +16,7 @@ import json
 from collections import Counter
 from decimal import Decimal
 from pathlib import Path
+from unittest import mock
 
 import support  # noqa: F401  First: it blocks the network and keeps litellm on its local price list.
 
@@ -834,6 +835,26 @@ class CostTests(ParityTestCase):
                 self.assertEqual(note["old"], {"made": False, "why": name, "tries": 0})
                 self.assertEqual(self.fakes.of("forecast"), [])
 
+    def test_a_draw_makes_one_try_with_the_connection_retry_on_so_the_per_question_cap_holds(self):
+        # D2: a dropped connection fails the draw, which is dropped; it is never tried again within the draw.
+        self.set_env(GLASS_EARTH_CONNECTION_RETRY="true")
+        self.fakes.costs = {"research": "0.08", "summary": "0.0003"}
+        self.fakes.draw_answers = {n: ConnectionError("SYNTHETIC: the connection dropped") for n in range(1, 40)}
+        self.fakes.single_answer = yes(64)
+        bot = self.parity_bot()
+        self.assertTrue(bot.connection_retry)
+        [report] = self.forecast(bot, [binary(1)])
+        self.assertEqual(report.prediction, 0.64)
+        note = self.notes()[90001]
+        made = [draw for draw in note["draws"] if draw["outcome"] != "not started"]
+        draw_lines = [line for line in self.spend() if line["purpose"] == parity.FORECASTER_PURPOSE]
+        self.assertEqual(len(draw_lines), len(made))
+        self.assertTrue(all(line["outcome"] == "failed (ConnectionError)" for line in draw_lines))
+        drawn = Decimal(note["cost_usd"][parity.FORECASTER_PURPOSE])
+        self.assertLessEqual(drawn, Decimal(note["plan"]["extra_usd"]))
+        self.assertLessEqual(Decimal(note["cost_usd"]["before_the_draws"]) + drawn, Decimal("0.80"))
+        self.assertEqual(note["posted"]["source"], "single call")
+
     def test_a_failed_draw_books_its_worst_case_like_any_failed_call(self):
         self.fakes.draw_answers = {1: RuntimeError("SYNTHETIC outage")}
         bot = self.parity_bot(max_usd="5.00")
@@ -888,6 +909,37 @@ class ReserveTests(ParityTestCase):
         )
         self.forecast(self.parity_bot(cap="50.00"), [binary(1)])
         self.assertEqual(self.notes()[90001]["plan"]["questions_to_come"], 7)
+
+    def test_a_spend_line_that_is_not_utf_8_is_left_out_and_every_question_is_forecast(self):
+        # D1: the meter reads the log with bad bytes replaced; the plan must read it the same way.
+        write_history(history_lines("2026-12-20", 3))
+        with Path("forecasts/spend.jsonl").open("ab") as out:
+            out.write(b"SYNTHETIC \xff\xfe line\n")
+        self.assertEqual(parity.read_history([Path("forecasts/spend.jsonl")], TODAY).busiest_day, 3)
+        bot = self.parity_bot()
+        reports = self.forecast(bot, [binary(1), binary(2)])
+        self.assertTrue(all(not isinstance(report, BaseException) for report in reports), reports)
+        notes = self.notes()
+        # Busiest day 3: 1 waiting + 3, then 0 waiting + (3 - 1 done).
+        self.assertEqual([notes[q]["plan"]["questions_to_come"] for q in (90001, 90002)], [4, 2])
+        self.assertEqual(bot.meter.skips, [])
+
+    def test_reading_12_a_plan_that_cannot_be_made_leaves_the_question_on_todays_path_and_never_skips_it(self):
+        # D1, the reading that spends less and never skips: no draws, no paired record, today's single call.
+        def unreadable(paths, day):
+            raise OSError("SYNTHETIC: the spend log cannot be read")
+
+        self.fakes.single_answer = yes(64)
+        bot = self.parity_bot()
+        with mock.patch.object(parity, "read_history", unreadable):
+            reports = self.forecast(bot, [binary(1), binary(2)])
+        self.assertTrue(all(not isinstance(report, BaseException) for report in reports), reports)
+        self.assertEqual([report.prediction for report in reports], [0.64, 0.64])
+        self.assertEqual(self.fakes.of("draw"), [])
+        self.assertEqual(len(self.fakes.of("forecast")), 2)
+        self.assertEqual(self.notes(), {})
+        self.assertEqual(self.calls_by_purpose()[parity.OLD_FORECAST_PURPOSE], 0)
+        self.assertEqual(bot.meter.skips, [])
 
     def test_draws_for_a_low_value_question_leave_the_high_value_reserve_alone(self):
         # The meter keeps US$2.00 of the US$3.00 cap for high-value questions. For the low-value question

@@ -63,13 +63,16 @@ class FakeAskNews:
         self.calls: list[dict[str, Any]] = []
         # By the search's number (1 is the first made): an error it raises, or its articles.
         self.script: dict[int, Any] = {}
+        # By the search's number: how long it takes, when not `seconds`.
+        self.delays: dict[int, float] = {}
         self.news = self
 
     async def search_news(self, **kwargs: Any) -> Any:
         self.calls.append({**kwargs, "at": self.time()})
         number = len(self.calls)
-        if self.seconds:
-            await asyncio.sleep(self.seconds)
+        seconds = self.delays.get(number, self.seconds)
+        if seconds:
+            await asyncio.sleep(seconds)
         answer = self.script.get(number)
         if isinstance(answer, BaseException):
             raise answer
@@ -305,6 +308,31 @@ class SourceTests(AskNewsTestCase):
         # The next question is not held up by the cancelled one.
         [research] = self.run_all(source.add_to("SYNTHETIC research B.", "SYNTHETIC query B"))
         self.assertIn(HEADING, research)
+
+    def test_a_search_that_never_answers_is_given_up_and_holds_up_no_later_question(self):
+        # D3: the first search would take 116 days. It is given up, and the next question still searches.
+        self.news.delays = {1: 10.0**7}
+        source = self.source(price="0.02")
+
+        async def scenario():
+            first = asyncio.ensure_future(source.add_to("SYNTHETIC research A.", "SYNTHETIC query A"))
+            second = asyncio.ensure_future(source.add_to("SYNTHETIC research B.", "SYNTHETIC query B"))
+            _, pending = await asyncio.wait({first, second}, timeout=600)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            return first, second, pending
+
+        first, second, pending = run_virtual(scenario(), self.loop)
+        self.assertEqual(pending, set())
+        self.assertEqual(first.result(), "SYNTHETIC research A.")
+        self.assertIn(HEADING, second.result())
+        self.assertEqual([c["query"] for c in self.news.calls], ["SYNTHETIC query A"] + ["SYNTHETIC query B"] * 2)
+        self.assertEqual(self.news.calls[1]["at"], asknews_source.SEARCH_TIMEOUT_S + asknews_source.GAP_S)
+        # The search given up is booked at its price as no result, never as a failed call.
+        self.assertEqual([(line["outcome"], line["cap_basis_usd"]) for line in self.lines()][0],
+                         ("no result (TimeoutError)", "0.02"))
+        self.assertEqual(source.meter.in_flight, Decimal("0"))
 
     def test_the_key_is_in_no_repr_no_log_line_and_no_spend_line(self):
         # A failure whose message repeats the key: only its type is logged.

@@ -18,6 +18,8 @@ What it must never do:
   outlasts a question: a refusal ends the searches of that question only,
   and the next question searches again. The one thing shared between
   questions is the gap between calls, which AskNews's rate limit needs.
+  A search not answered within SEARCH_TIMEOUT_S is given up for its
+  question, so no search holds the gap's turn from later questions.
 - Show its key. The key is read from the environment only
   (ASKNEWS_API_KEY, or ASKNEWS_CLIENT_ID with ASKNEWS_SECRET), kept out of
   every repr, and never logged or printed; a failure is logged by its type
@@ -68,6 +70,10 @@ TRIES = 2
 # A question waits at most this long for its turn. With many questions at
 # once the queue for the gap grows; one that would wait longer goes without.
 MAX_WAIT_S = 120.0
+# (e) A search not answered by then is given up for its question, as "no
+# result", so it never holds the gap's turn from later questions. The same
+# limit as a web search (web_tools.SEARCH_TIMEOUT_S).
+SEARCH_TIMEOUT_S = 60.0
 MAX_CHARS = 24000
 HEADING = "## News articles (AskNews)"
 _STATUS_BY_ERROR = {
@@ -223,9 +229,11 @@ class AskNewsSource:
         sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
         gap_s: float = GAP_S,
         max_wait_s: float = MAX_WAIT_S,
+        timeout_s: float = SEARCH_TIMEOUT_S,
     ) -> None:
         if not isinstance(price_usd, Decimal) or not price_usd.is_finite() or price_usd < ZERO:
             raise ValueError("The price of an AskNews search must be a Decimal amount, zero or more")
+        self.timeout_s = timeout_s
         self.meter = meter
         self.price_usd = price_usd
         self._credentials = credentials if credentials is not None else credentials_from_env()
@@ -311,12 +319,15 @@ class AskNewsSource:
                     # Looked up when first needed, not when the source is made.
                     factory = self._sdk_factory or _sdk_for
                     self._sdk, self._sdk_loop = factory(self._credentials), loop
-                response = await self._sdk.news.search_news(
-                    query=query,
-                    n_articles=n_articles,
-                    return_type="dicts",
-                    strategy=strategy,
-                    bad_domain_url=["metaculus.com"],
+                response = await asyncio.wait_for(
+                    self._sdk.news.search_news(
+                        query=query,
+                        n_articles=n_articles,
+                        return_type="dicts",
+                        strategy=strategy,
+                        bad_domain_url=["metaculus.com"],
+                    ),
+                    timeout=self.timeout_s,
                 )
             except BaseException as error:
                 # At its price, as "no result": never a failed call, which the meter could rest the source for.

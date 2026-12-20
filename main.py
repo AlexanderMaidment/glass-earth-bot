@@ -1159,7 +1159,10 @@ class GlassEarthBot(ForecastBot):
         self._parity_done: set[int] = set()
         parity.check_ensemble(self.parity, self.ensemble_size, ENSEMBLE_SIZE_ENV)
         if self.parity.on:
-            # One try a draw: a draw that fails is dropped, not made again.
+            # One try a draw: a draw that fails is dropped, not made again,
+            # also after a dropped connection (no retry_waits, whatever
+            # GLASS_EARTH_CONNECTION_RETRY says): the gate counts one worst
+            # case a draw (parity.Gate).
             self._parity_llm = MeteredLlm(
                 self.parity.model,
                 purpose=parity.FORECASTER_PURPOSE,
@@ -1168,7 +1171,7 @@ class GlassEarthBot(ForecastBot):
                 timeout=300,
                 allowed_tries=1,
                 watch=self.answer_watch,
-                retry_waits=retry_waits,
+                retry_waits=(),
                 **parity.reasoning_request(self.parity.effort),
             )
         self._asknews: asknews_source.AskNewsSource | None = (
@@ -3011,7 +3014,13 @@ class GlassEarthBot(ForecastBot):
         tag = _question_tag(question)
         # Parity (parity.py): what this question gets, decided now. What the
         # plan may add is held of the cap like the rest of the question.
-        plan = self._parity_plan_for(question, route, worst_case, degraded, batch.waiting)
+        try:
+            plan = self._parity_plan_for(question, route, worst_case, degraded, batch.waiting)
+        except Exception as error:
+            # Never skip a question: with no plan it takes today's path, with
+            # no draws and no paired record. The type only, as elsewhere.
+            logger.warning(f"Parity: no plan for {question.page_url} ({type(error).__name__}); today's path takes it")
+            plan = None
         reserved = route.reserved_usd
         if plan is not None and plan.extra_usd > ZERO:
             reserved, worst_case = reserved + plan.extra_usd, worst_case + plan.extra_usd
