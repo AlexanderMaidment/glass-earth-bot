@@ -106,6 +106,10 @@ has tests named for it in tests/test_parity_rulings.py):
     run and every tournament in the spend log (read_history).
 14. A low-value question holds back both reserves, their sum
     (room_after_reserves).
+15. Checked: text length and prize value reach a plan only as money, the
+    worst cases and the high-value reserve. For each question that gets
+    fewer than five draws the run logs its IDs and why (draws_line,
+    why_fewer_draws), in the public console of a live run too.
 17. Parity on beside an ensemble above one no longer stops the run: parity
     is off for it, every question takes today's path, and a setting_ignored
     alert says why (fit_to_ensemble).
@@ -126,6 +130,7 @@ import json
 import logging
 import os
 import statistics
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
@@ -135,7 +140,7 @@ from typing import Any, Awaitable, Callable, Iterable, Mapping, Sequence
 from forecasting_tools import BinaryQuestion, MetaculusQuestion, MultipleChoiceQuestion, PredictedOptionList
 
 from guardrails import binary_bounds, guard_option_list, multiple_choice_floor
-from spend import FORECAST_RUN_MODES, SHADOW_RUN_MODE, ZERO, amount_setting, money_text
+from spend import FORECAST_RUN_MODES, SHADOW_RUN_MODE, ZERO, amount_setting, money_display, money_text
 
 logger = logging.getLogger(__name__)
 
@@ -747,6 +752,59 @@ async def run_draws(
         run.retried = True
         await a_round(list(range(plan.draws + 1, plan.draws + 1 + missing)))
     return run
+
+
+# ------------------------------------------------------------------ the run's line
+
+
+def draws_line(question_id: Any, post_id: Any, text: str) -> str:
+    """
+    The run's line for a question that got fewer than DRAWS draws read
+    (ruling 15): its IDs, then why. The text holds money, counts, limit
+    names and exception types only, never anything of the question or of an
+    answer: run_log.note() shows it in a live run's public console.
+    """
+    return f"Parity: question {question_id} (post {post_id}): {text}"
+
+
+def why_fewer_draws(plan: Plan, run: DrawRun | None) -> str | None:
+    """
+    How many draws were read and why fewer than DRAWS, from the question's
+    plan and draws; None when all DRAWS were read. Text length and prize
+    value reach a plan only as money (worst cases and the high-value
+    reserve), so the money that set the plan is the reason given for it.
+    """
+    read = len(run.read) if run is not None else 0
+    if read >= DRAWS:
+        return None
+    reasons: list[str] = []
+    if plan.draws < DRAWS:
+        reasons.append(f"the plan gave {plan.draws or 'none'}: {plan.why}{_money_behind(plan)}")
+    if run is not None:
+        failed = Counter(draw.error or "unknown" for draw in run.draws if draw.outcome == "failed")
+        if failed:
+            kinds = ", ".join(f"{count} {kind}" for kind, count in sorted(failed.items()))
+            reasons.append(f"{sum(failed.values())} failed ({kinds})")
+        if run.retried:
+            reasons.append("its one retry round was made")
+        if run.limited is not None:
+            reasons.append(f"the {run.limited} stopped the draws")
+    posted = "the draws' aggregate" if run is not None and run.stands else "today's single call"
+    return f"{read} of {DRAWS} draws read: {'; '.join(reasons) or 'no reason recorded'}; posted: {posted}"
+
+
+def _money_behind(plan: Plan) -> str:
+    """The money that set a plan, for its line; empty for a plan not made from money."""
+    if plan.room_usd is None:
+        return ""
+    room = f"room US${money_display(plan.room_usd)}"
+    if plan.reserve_usd is not None:
+        room += f" after a reserve of US${money_display(plan.reserve_usd)} for {plan.to_come} question(s) still to come"
+    if plan.kept_usd is not None:
+        room += f" and US${money_display(plan.kept_usd)} kept for high-value questions"
+    if plan.draw_worst_usd is None:
+        return f" ({room})"
+    return f" ({room}; a draw's worst case US${money_display(plan.draw_worst_usd)})"
 
 
 # ------------------------------------------------------------------ the sealed note

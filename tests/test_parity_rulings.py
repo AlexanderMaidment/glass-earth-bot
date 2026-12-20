@@ -352,6 +352,141 @@ class Ruling17EnsembleTests(ParityTestCase):
         self.assertEqual(said, [f"::warning title=A setting could not be used::Run: a setting could not be used: {CLASH}"])
 
 
+class Ruling15CostOnlyTests(ParityTestCase):
+    """Text length and prize value reach the plan only as money: worst cases and the high-value reserve."""
+
+    def plan_for(self, question, *, cap="3.00", reserve="0"):
+        bot = self.parity_bot(cap=cap, reserve=reserve, max_usd="5.00")
+        return bot._parity_plan_for(question, bot._route_for(question), Decimal("0.30"), False, 0)
+
+    def test_ruling_15_text_length_reaches_the_plan_only_through_its_worst_cases(self):
+        import main
+
+        write_history(history_lines(DAY_BEFORE, 10, "0.20"))
+        short, long = binary(1), binary(1)
+        long.background_info = "SYNTHETIC background. " * 4000
+        bot = self.parity_bot()
+        # A longer text costs more at worst...
+        self.assertGreater(
+            bot._forecast_worst(long, bot.parity.model, main.PARITY_DRAW_MAX_TOKENS),
+            bot._forecast_worst(short, bot.parity.model, main.PARITY_DRAW_MAX_TOKENS),
+        )
+        # ...and with the worst cases held, it changes nothing: (c) room 3.00 - 0.30 - 2.00 = 0.70, three draws.
+        with mock.patch.object(main.GlassEarthBot, "_forecast_worst", return_value=Decimal("0.20")):
+            plans = [self.plan_for(question) for question in (short, long)]
+        self.assertEqual(plans[0], plans[1])
+        self.assertEqual((plans[0].level, plans[0].room_usd), (parity.LEVEL_THREE, Decimal("0.70")))
+
+    def test_ruling_15_prize_value_reaches_the_plan_only_through_the_high_value_reserve(self):
+        import main
+
+        write_history(history_lines(DAY_BEFORE, 10, "0.20"))
+        low, high = binary(1), binary(1, slug="fall-futureeval-2026")
+        with mock.patch.object(main.GlassEarthBot, "_forecast_worst", return_value=Decimal("0.20")):
+            same = [self.plan_for(question) for question in (low, high)]
+            kept = [self.plan_for(question, cap="4.50", reserve="1.50") for question in (low, high)]
+        self.assertEqual(same[0], same[1])
+        # The money kept for high-value questions, and nothing else: (c) 4.50 - 0.30 - 2.00 - 1.50 = 0.70.
+        self.assertEqual((kept[0].room_usd, kept[1].room_usd), (Decimal("0.70"), Decimal("2.20")))
+        self.assertEqual((kept[0].level, kept[1].level), (parity.LEVEL_THREE, parity.LEVEL_FULL))
+
+
+class Ruling15WhyFewerDrawsTests(ParityTestCase):
+    """For each question with fewer than five draws the run logs its IDs and why: never its text or an answer."""
+
+    def forecast_and_read(self, bot, questions):
+        with self.assertLogs("run_log", level="INFO") as logs:
+            reports = self.forecast(bot, questions)
+        lines = [record.getMessage() for record in logs.records if record.getMessage().startswith("Parity: question")]
+        for line in lines:
+            self.assertNotIn("SYNTHETIC", line)
+            self.assertNotIn("http", line)
+        return reports, lines
+
+    def test_ruling_15_five_draws_read_log_nothing(self):
+        _, lines = self.forecast_and_read(self.parity_bot(), [binary(1)])
+        self.assertEqual(lines, [])
+
+    def test_ruling_15_a_three_draw_plan_says_the_money_that_set_it(self):
+        import main
+
+        question = binary(1)
+        worst = self.parity_bot(max_usd="5.00")._worst_case_question_cost(question, main.DEFAULT_FORECASTER)
+        bot = self.parity_bot(max_usd="5.00", cap=str(worst + Decimal("1.00")))
+        _, lines = self.forecast_and_read(bot, [question])
+        self.assertEqual(
+            lines,
+            [
+                "Parity: question 90001 (post 9001): 3 of 5 draws read: the plan gave 3: the reserve left room for "
+                "this much (room US$1.0000 after a reserve of US$0.0000 for 0 question(s) still to come and "
+                "US$0.0000 kept for high-value questions; a draw's worst case US$0.2603); posted: the draws' aggregate"
+            ],
+        )
+
+    def test_ruling_15_no_room_says_so_with_the_money(self):
+        write_history(history_lines(DAY_BEFORE, 20, "0.20"))
+        _, lines = self.forecast_and_read(self.parity_bot(cap="3.00"), [binary(1)])
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("Parity: question 90001 (post 9001): 0 of 5 draws read: the plan gave none: "
+                                            "the reserve left no room for extra draws (room US$-"), lines)
+        self.assertIn("after a reserve of US$4.0000 for 20 question(s) still to come", lines[0])
+        self.assertTrue(lines[0].endswith("; posted: today's single call"), lines)
+
+    def test_ruling_15_failed_draws_say_how_many_and_their_types(self):
+        # Draws 2 to 5 fail, so the retry round makes 6 and 7: one fails, one is read. 2 of 5 read.
+        self.fakes.draw_answers = {1: yes(10), **{n: RuntimeError("SYNTHETIC answer") for n in range(2, 7)}, 7: yes(20)}
+        self.fakes.draw_answers[4] = TimeoutError("SYNTHETIC")
+        _, lines = self.forecast_and_read(self.parity_bot(max_usd="5.00"), [binary(1)])
+        self.assertEqual(
+            lines,
+            [
+                "Parity: question 90001 (post 9001): 2 of 5 draws read: 5 failed (4 RuntimeError, 1 TimeoutError); "
+                "its one retry round was made; posted: today's single call"
+            ],
+        )
+
+    def test_ruling_15_a_limit_that_stops_the_draws_is_named(self):
+        # Failed draws book their worst case (0.26 each (c)): after three, the question cap (0.80) stops the draws.
+        self.fakes.draw_answers = {1: yes(10), 2: RuntimeError("SYNTHETIC"), 3: RuntimeError("SYNTHETIC"),
+                                   4: TimeoutError("SYNTHETIC"), 5: yes(20)}
+        _, lines = self.forecast_and_read(self.parity_bot(), [binary(1)])
+        self.assertEqual(
+            lines,
+            [
+                "Parity: question 90001 (post 9001): 1 of 5 draws read: 3 failed (2 RuntimeError, 1 TimeoutError); "
+                "the question cap stopped the draws; posted: the draws' aggregate"
+            ],
+        )
+
+    def test_ruling_15_a_type_that_keeps_todays_path_says_so(self):
+        from forecasting_tools import NumericQuestion
+
+        numeric = NumericQuestion(
+            question_text="SYNTHETIC: How many?", id_of_post=9101, id_of_question=91001,
+            page_url="https://www.metaculus.com/questions/9101/", upper_bound=10, lower_bound=0,
+            open_upper_bound=False, open_lower_bound=False, background_info="SYNTHETIC background.",
+        )
+        numeric.already_forecasted = False
+        _, lines = self.forecast_and_read(self.parity_bot(), [numeric])
+        self.assertEqual(lines, ["Parity: question 91001 (post 9101): 0 of 5 draws read: its type keeps today's path; posted: today's path"])
+
+    def test_ruling_15_no_plan_and_errors_parity_did_not_plan_for_say_the_error_type(self):
+        for name, expected in (
+            ("choose_plan", "Parity: question 90001 (post 9001): 0 of 5 draws read: no plan (KeyError); posted: today's path"),
+            ("run_draws", "Parity: question 90001 (post 9001): its draws are not used: an error parity did not plan for (KeyError); posted: today's single call"),
+        ):
+            with self.subTest(where=name):
+                self.tearDown()
+                self.setUp()
+                with mock.patch.object(parity, name, side_effect=KeyError("SYNTHETIC")):
+                    _, lines = self.forecast_and_read(self.parity_bot(), [binary(1)])
+                self.assertEqual(lines, [expected])
+
+    def test_ruling_15_parity_off_logs_nothing(self):
+        _, lines = self.forecast_and_read(self.parity_bot(on=False), [binary(1)])
+        self.assertEqual(lines, [])
+
+
 class Ruling14BothReservesTests(ParityTestCase):
     def test_ruling_14_the_room_is_what_is_left_after_both_reserves_added(self):
         # (c) The checker's example: cap 10.00, committed 6.50, worst case 0.20, parity's reserve 2.00 and

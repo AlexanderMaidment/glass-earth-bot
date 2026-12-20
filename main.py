@@ -2070,6 +2070,10 @@ class GlassEarthBot(ForecastBot):
         if isinstance(question_id, int):
             self._parity_done.add(question_id)
         if not parity.takes_parity(question):
+            note(parity.draws_line(
+                question_id, question.id_of_post,
+                f"0 of {parity.DRAWS} draws read: its type keeps today's path; posted: today's path",
+            ))
             return None
         if degraded:
             # Reading 8: the cap had no room for the usual path, so none for draws.
@@ -2094,8 +2098,9 @@ class GlassEarthBot(ForecastBot):
             kept=kept,
         )
         logger.info(
-            f"Parity for {question.page_url}: {plan.level} ({plan.why}); room US${money_display(room)} after a "
-            f"reserve of US${money_display(reserve)} for {to_come} question(s) still to come."
+            f"Parity for question {question_id} (post {question.id_of_post}): {plan.level} ({plan.why}); room "
+            f"US${money_display(room)} after a reserve of US${money_display(reserve)} for {to_come} question(s) "
+            f"still to come and US${money_display(kept)} kept for high-value questions."
         )
         return plan
 
@@ -2125,10 +2130,11 @@ class GlassEarthBot(ForecastBot):
         except Exception as error:
             self._parity_notes.pop(question.id_of_question, None)
             # The type only: the message can hold model output.
-            logger.warning(
-                f"Parity: question {question.id_of_question} (post {question.id_of_post}): no parity forecast "
-                f"({type(error).__name__}); today's single call takes it"
-            )
+            note(parity.draws_line(
+                question.id_of_question, question.id_of_post,
+                f"its draws are not used: an error parity did not plan for ({type(error).__name__}); "
+                "posted: today's single call",
+            ))
             return None
 
     async def _parity_draws_for(
@@ -2178,24 +2184,13 @@ class GlassEarthBot(ForecastBot):
             },
             seconds=timer() - began,
         )
+        # Fewer than five draws read: the run says why, by IDs (ruling 15).
+        why = parity.why_fewer_draws(plan, run)
+        if why is not None:
+            note(parity.draws_line(question_id, question.id_of_post, why))
         if not stands:
-            if run is not None:
-                why = (
-                    f"the {run.limited} stopped the draws with none read"
-                    if run.limited is not None
-                    else f"fewer than {parity.MIN_DRAWS} after the retry round"
-                )
-                logger.warning(
-                    f"Parity: {len(run.read)} of {run.made} draws read for {question.page_url}, {why}; "
-                    "today's single call takes the question"
-                )
             return None
         assert run is not None
-        if run.limited is not None:
-            logger.info(
-                f"Parity: the {run.limited} stopped the draws for {question.page_url}; "
-                f"the {len(run.read)} read are aggregated"
-            )
         predictions = [draw.prediction for draw in run.read]
         # The posted forecast is parity's aggregate of these
         # (_aggregate_predictions). Made once here as well, so that draws it
@@ -3058,7 +3053,10 @@ class GlassEarthBot(ForecastBot):
         except Exception as error:
             # Never skip a question: with no plan it takes today's path, with
             # no draws and no paired record. The type only, as elsewhere.
-            logger.warning(f"Parity: no plan for {question.page_url} ({type(error).__name__}); today's path takes it")
+            note(parity.draws_line(
+                question.id_of_question, question.id_of_post,
+                f"0 of {parity.DRAWS} draws read: no plan ({type(error).__name__}); posted: today's path",
+            ))
             plan = None
         reserved = route.reserved_usd
         if plan is not None and plan.extra_usd > ZERO:
