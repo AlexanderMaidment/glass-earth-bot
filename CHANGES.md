@@ -18,8 +18,12 @@ of one here by hand. Earlier changes are in the git history and LESSONS.md.
   The bot now compares the two readings by the forecast each gives, not as
   written. So one answer read once in percentages and once in fractions, or
   with an option name written two ways, gets its forecast instead of a
-  failed try. Readings that give different forecasts, or that hold a name
-  that is no option, still fail the try. Found while looking into question
+  failed try. Readings that differ still fail the try when they give
+  different forecasts, or when one holds a name that is no option or names
+  an option twice. New: a list read as fractions with a value above 1.1
+  fails the try. Only a percentage is that large: such a list was in
+  percentages with most of it on a name that is no option, and it gave an
+  option far more than the answer did. Found while looking into question
   47348, which got no forecast on 14 December. Prompt text and models
   unchanged.
 - 2026-12-08 (fingerprint 51353f0de46f): Phase 0 guards. Every forecast

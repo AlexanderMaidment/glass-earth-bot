@@ -26,6 +26,14 @@ readings as written, so the try failed, though the bot reads both the same
 known limit. The bot now compares the readings by the forecast each gives
 (option_parsing.agreed_reading), so such an answer gets its forecast. The
 other shapes are answers the bot cannot use, and they are refused as before.
+
+Alex's answers of 20 December 2026 (rule), to the checker's questions, are
+tested here too: two readings are one when the forecast sent is the same
+after the rescale and the 1% floor; a list in percentages mostly on a name
+that is no option, which was read as fractions and posted, is refused; and
+binary, numeric and date parsing are not changed. Readings that differ,
+where one names an option twice, are refused as well: that applies his
+answer 2 to a case he was not asked about.
 Everything here is SYNTHETIC; nothing reaches the network.
 """
 
