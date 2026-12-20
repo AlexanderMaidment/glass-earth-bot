@@ -13,6 +13,11 @@ the fingerprint, then add a line at the top of the list:
 A model chosen by a repository variable is a setting, not code: log a change
 of one here by hand. Earlier changes are in the git history and LESSONS.md.
 
+- 2026-12-21 (fingerprint ddaf292c8c80): P2 numeric and the multiple choice
+  parsing change, joined. Both are described below (10, 11 and 20
+  December); P2 is still off by default. Joining them changed no prompt
+  text and no model id: the fingerprint is new only because it now covers
+  both.
 - 2026-12-20 (fingerprint 6440f385f8c7): Multiple choice parsing. The
   parser still reads each answer twice, from the same prompt, as a check.
   The bot now compares the two readings by the forecast each gives, not as
