@@ -163,7 +163,7 @@ jobs:
           GLASS_EARTH_P2_SHADOW_ALLOWANCE_USD: ${{ vars.GLASS_EARTH_P2_SHADOW_ALLOWANCE_USD }}
           # Parity (parity.py): true gives a binary or multiple choice
           # question five forecasts from GLASS_EARTH_PARITY_MODEL (unset:
-          # anthropic/claude-opus-5.5) at its highest reasoning setting, at
+          # anthropic/claude-opus-5.5) at reasoning effort high, at
           # most GLASS_EARTH_PARITY_MAX_USD a question (unset: 0.80), beside
           # today's single forecast, kept unposted. Unset or false: off.
           GLASS_EARTH_PARITY: ${{ vars.GLASS_EARTH_PARITY }}

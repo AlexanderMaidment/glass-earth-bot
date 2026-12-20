@@ -339,9 +339,13 @@ _forecaster_override: ContextVar[GeneralLlm | None] = ContextVar("forecaster_ove
 # Parity (parity.py): what the question being forecast gets, decided when it
 # starts. None with the switch off and for a question that keeps today's path.
 _parity_plan: ContextVar[parity.Plan | None] = ContextVar("parity_plan", default=None)
-# The most output one parity draw may write. Today's limit for a forecast:
-# whether it is enough at the highest reasoning setting is not measured.
-PARITY_DRAW_MAX_TOKENS = FORECASTER_MAX_TOKENS
+# The most output one parity draw may write, its thinking included. (rule)
+# Alex's ruling 4 of 21 Dec 2026: "Lower the draws' effort to high (what the
+# template's evidence used) and set max_tokens to 16,000." It is the draws'
+# own limit: today's single call keeps FORECASTER_MAX_TOKENS and asks for no
+# reasoning effort. Every worst case of a draw follows from it
+# (_forecast_worst), so the plan, the gate and the measurement use it too.
+PARITY_DRAW_MAX_TOKENS = 16000
 
 
 def _caused_by(error: BaseException, kind: type[BaseException]) -> bool:
@@ -2203,7 +2207,8 @@ class GlassEarthBot(ForecastBot):
     ) -> ReasonedPrediction[PredictionTypes]:
         """
         One draw: today's forecast prompt and today's parsing, answered by the
-        parity model at its highest reasoning setting. Each draw runs in its
+        parity model at the draws' reasoning effort (parity.DRAW_EFFORT) and
+        token limit (PARITY_DRAW_MAX_TOKENS). Each draw runs in its
         own task, so what is set here holds for this draw only. Its calls,
         the parsing included, are booked under parity_forecaster (reading 4).
         """

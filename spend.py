@@ -258,7 +258,7 @@ MODEL_PRICES: dict[str, ModelPrice] = {
         cache_read=Decimal("0.00000025"),
         web_search=Decimal("0.01"),
     ),
-    # The two models below are for parity (parity.HIGHEST_EFFORT) and were
+    # The two models below are for parity (parity.DRAW_EFFORT) and were
     # read from the same public list on 2026-12-19T21:44:49Z, 479 models
     # listed, later than PRICES_RETRIEVED_AT_UTC above, which still dates the
     # rest. anthropic/claude-opus-5.5 listed 0.000004 and 0.00002 then too.

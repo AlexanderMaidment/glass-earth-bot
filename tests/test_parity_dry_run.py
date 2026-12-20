@@ -84,7 +84,8 @@ class DryRunTests(unittest.TestCase):
         inputs = dry.measure(self.spend)
         self.assertEqual(dry.call_cost(OPUS, 3000, 1300), Decimal("0.038"))
         self.assertEqual(dry.draw_cost(inputs, OPUS, dry.SCENARIOS[0]), Decimal("0.038"))
-        self.assertEqual(dry.draw_cost(inputs, OPUS, dry.SCENARIOS[1]), Decimal("0.212"))
+        # 3,000 tokens in and the draws' 16,000-token limit out, at US$4 and US$20 a million.
+        self.assertEqual(dry.draw_cost(inputs, OPUS, dry.SCENARIOS[1]), Decimal("0.332"))
 
     def test_a_day_with_room_gives_every_question_five_draws_and_a_day_without_gives_none(self):
         inputs = dry.measure(self.spend)
@@ -108,10 +109,10 @@ class DryRunTests(unittest.TestCase):
             self.assertEqual(script.main(["--spend", str(self.spend), "--questions", "2", "--caps", "50.00", "--at-once", "1"]), 0)
         text = shown.getvalue()
         self.assertIn("the 7 complete UTC days before 2026-12-20", text)
-        self.assertIn("anthropic/claude-opus-5.5 max", text)
+        self.assertIn("anthropic/claude-opus-5.5 high", text)
         self.assertIn("A 2-question MiniBench day", text)
-        # Today's bot, then parity with draws at today's tokens, then at their output limit: at US$0.21 a
-        # draw the per-question cap of US$0.80 stops each question at three draws, which are aggregated.
+        # Today's bot, then parity with draws at today's tokens, then at their output limit: at US$0.33 a
+        # draw the per-question cap of US$0.80 stops each question at two draws, which are aggregated.
         self.assertRegex(text, r"parity off\s+0 of 2 ")
         self.assertRegex(text, r"today's tokens\s+2 of 2 ")
         self.assertRegex(text, r"output limit\s+0 of 2 ")

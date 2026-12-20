@@ -31,7 +31,7 @@ from support import OfflineTestCase, load_fixture
 from virtual_time import VirtualTimeLoop, run_virtual
 
 OPUS = "openrouter/anthropic/claude-opus-5.5"
-MAX_EFFORT = {"reasoning": {"effort": "max"}}
+DRAW_EFFORT = {"reasoning": {"effort": "high"}}
 
 
 class SettingsTests(OfflineTestCase):
@@ -45,21 +45,22 @@ class SettingsTests(OfflineTestCase):
             with self.assertRaises(parity.ParitySettingError):
                 parity.settings_from_env({parity.PARITY_ENV: raw})
 
-    def test_the_model_is_a_setting_and_defaults_to_opus_at_its_highest_setting(self):
+    def test_the_model_is_a_setting_and_defaults_to_opus_at_effort_high(self):
+        # Ruling 4 of 21 Dec 2026: the draws' effort is high, for every model the setting may name.
         on = {parity.PARITY_ENV: "true"}
         default = parity.settings_from_env(on)
-        self.assertEqual((default.model, default.effort), (OPUS, "max"))
+        self.assertEqual((default.model, default.effort), (OPUS, "high"))
         for name in ("anthropic/claude-fable-5.2", "openrouter/openai/gpt-6.3-astra", "anthropic/claude-opus-5.5"):
             chosen = parity.settings_from_env({**on, parity.MODEL_ENV: name})
             self.assertEqual(chosen.model, "openrouter/" + name.removeprefix("openrouter/"))
-            self.assertEqual(chosen.effort, "max")
+            self.assertEqual(chosen.effort, "high")
         with self.assertRaises(parity.ParitySettingError):
             parity.settings_from_env({**on, parity.MODEL_ENV: "openai/gpt-6-luna"})
 
     def test_every_parity_model_has_a_price_so_its_calls_can_be_metered(self):
         from spend import price_for
 
-        for name in parity.HIGHEST_EFFORT:
+        for name in parity.DRAW_EFFORT:
             self.assertGreater(price_for("openrouter/" + name).completion, Decimal("0"))
 
     def test_the_parity_models_prices_are_the_ones_read_from_openrouters_list(self):
@@ -72,7 +73,7 @@ class SettingsTests(OfflineTestCase):
             "anthropic/claude-fable-5.2": (Decimal("0.000008"), Decimal("0.00004"), None, None, None),
             "openai/gpt-6.3-astra": (Decimal("0.000008"), Decimal("0.00004"), 272000, Decimal("0.000016"), Decimal("0.00006")),
         }
-        self.assertEqual(set(listed), set(parity.HIGHEST_EFFORT))
+        self.assertEqual(set(listed), set(parity.DRAW_EFFORT))
         for name, values in listed.items():
             price = price_for("openrouter/" + name)
             self.assertEqual(
@@ -93,8 +94,8 @@ class SettingsTests(OfflineTestCase):
         left = {parity.MODEL_ENV: "no such model", parity.MAX_USD_ENV: "nonsense"}
         self.assertEqual(parity.settings_from_env(left), parity.ParitySettings())
 
-    def test_the_highest_setting_goes_in_the_request_body_where_litellm_does_not_lower_it(self):
-        self.assertEqual(parity.reasoning_request("max"), {"extra_body": MAX_EFFORT})
+    def test_the_effort_goes_in_the_request_body_which_litellm_sends_as_it_is(self):
+        self.assertEqual(parity.reasoning_request("high"), {"extra_body": DRAW_EFFORT})
 
     def test_parity_needs_an_ensemble_of_one(self):
         # Ruling 17 (tests/test_parity_rulings.py): with another size, parity is off and an alert says why.
@@ -451,7 +452,9 @@ class PlanTests(OfflineTestCase):
 
 
 class DrawTests(ParityTestCase):
-    def test_five_separate_calls_from_the_same_research_each_at_the_highest_reasoning_setting(self):
+    def test_five_separate_calls_from_the_same_research_each_at_effort_high_and_16000_tokens(self):
+        # Ruling 4 of 21 Dec 2026: only the draws change. Today's single forecast keeps its 10,000
+        # tokens and asks for no reasoning effort.
         bot = self.parity_bot()
         [report] = self.forecast(bot, [binary(1)])
         self.assertFalse(isinstance(report, BaseException))
@@ -460,12 +463,13 @@ class DrawTests(ParityTestCase):
         self.assertEqual(len(self.fakes.of("research")), 1)
         for draw in draws:
             self.assertEqual(draw["model"], OPUS)
-            self.assertEqual(draw["kwargs"]["extra_body"], MAX_EFFORT)
-            self.assertEqual(draw["kwargs"]["max_tokens"], 10000)
+            self.assertEqual(draw["kwargs"]["extra_body"], DRAW_EFFORT)
+            self.assertEqual(draw["kwargs"]["max_tokens"], 16000)
         # One research text: every draw, and today's single forecast, reads the same prompt.
         [old] = self.fakes.of("forecast")
         self.assertEqual({draw["prompt"] for draw in draws}, {old["prompt"]})
         self.assertNotIn("extra_body", old["kwargs"])
+        self.assertEqual(old["kwargs"]["max_tokens"], 10000)
 
     def test_the_model_setting_changes_the_draws_model_and_not_todays_forecast(self):
         bot = self.parity_bot(model="anthropic/claude-fable-5.2", max_usd="5.00")
@@ -568,8 +572,8 @@ class DrawTests(ParityTestCase):
 
         question = binary(1)
         worst = self.parity_bot(max_usd="5.00")._worst_case_question_cost(question, main.DEFAULT_FORECASTER)
-        # Room above the reserve for three draws at their worst case (0.78) and not for five (1.30).
-        bot = self.parity_bot(max_usd="5.00", cap=str(worst + Decimal("1.00")))
+        # Room above the reserve for three draws at their worst case (1.16) and not for five (1.93).
+        bot = self.parity_bot(max_usd="5.00", cap=str(worst + Decimal("1.50")))
         self.fakes.draw_answers = {1: yes(10), 2: yes(50), 3: yes(30)}
         self.fakes.single_answer = yes(64)
         [report] = self.forecast(bot, [question])
@@ -588,7 +592,7 @@ class DrawTests(ParityTestCase):
 
         question = binary(1)
         worst = self.parity_bot(max_usd="5.00")._worst_case_question_cost(question, main.DEFAULT_FORECASTER)
-        bot = self.parity_bot(max_usd="5.00", cap=str(worst + Decimal("1.00")))
+        bot = self.parity_bot(max_usd="5.00", cap=str(worst + Decimal("1.50")))
         self.fakes.draw_answers = {1: yes(10), 2: UNREADABLE, 3: yes(30), 4: yes(50)}
         self.fakes.single_answer = yes(64)
         [report] = self.forecast(bot, [question])
@@ -675,27 +679,27 @@ class PairedRecordTests(ParityTestCase):
         note = record["parity"]
         self.assertEqual(record["final_forecast"], {"probability_yes": 0.3})
         self.assertEqual((note["version"], note["level"], note["model"], note["effort"]),
-                         (1, "five_and_old", "anthropic/claude-opus-5.5", "max"))
+                         (1, "five_and_old", "anthropic/claude-opus-5.5", "high"))
         self.assertEqual([d["forecast"]["probability_yes"] for d in note["draws"]], [0.1, 0.9, 0.4, 0.2, 0.3])
         self.assertEqual([d["n"] for d in note["draws"]], [1, 2, 3, 4, 5])
         self.assertTrue(all(d["seconds"] == 40.0 for d in note["draws"]))
-        # A draw's worst case is about 26 cents: beside 8 cents of research, two fit under the
-        # 80 cent cap at once, then two, then one.
-        self.assertEqual(note["plan"]["draw_worst_case_usd"], "0.2603404")
-        self.assertEqual([d["started_s"] for d in note["draws"]], [0.0, 0.0, 40.0, 40.0, 80.0])
+        # (c) A draw's worst case is about 39 cents at its 16,000 tokens: beside 8 cents of research,
+        # one fits under the 80 cent cap at a time.
+        self.assertEqual(note["plan"]["draw_worst_case_usd"], "0.3851404")
+        self.assertEqual([d["started_s"] for d in note["draws"]], [0.0, 40.0, 80.0, 120.0, 160.0])
         self.assertEqual((note["draws_read"], note["retried"], note["stopped_by"]), (5, False, None))
         self.assertEqual(note["posted"], {"source": "draws", "forecast": {"probability_yes": 0.3}})
         self.assertEqual(note["old"]["made"], True)
         self.assertEqual(note["old"]["forecast"], {"probability_yes": 0.55})
         self.assertEqual((note["old"]["model"], note["old"]["tries"], note["old"]["seconds"]),
                          ("anthropic/claude-opus-5.5", 1, 25.0))
-        self.assertEqual(note["seconds"], 145.0)
+        self.assertEqual(note["seconds"], 225.0)
         self.assertEqual(note["cost_usd"], {"before_the_draws": "0.0803", "parity_forecaster": "0.2020", "parity_old_shadow": "0.0394"})
         self.assertEqual(Decimal(record["cost_usd"]), Decimal("0.3217"))
         self.assertEqual(note["plan"]["question_cap_usd"], "0.80")
         self.assertEqual(record["forecaster_model"], "anthropic/claude-opus-5.5")
         self.assertEqual(len(record["model_forecasts"]), 5)
-        self.assertIn("the median of 5 of 5 forecasts from anthropic/claude-opus-5.5 at reasoning effort max", record["combined_by"])
+        self.assertIn("the median of 5 of 5 forecasts from anthropic/claude-opus-5.5 at reasoning effort high", record["combined_by"])
         self.assertIn("held between 1% and 99%", record["combined_by"])
 
     def test_the_old_forecast_is_never_posted(self):
@@ -741,7 +745,7 @@ class PairedRecordTests(ParityTestCase):
     def test_draws_a_limit_left_unstarted_are_not_named_as_without_a_forecast(self):
         # The per-question cap stops the draws after three, all read. Draws 4 and 5 were never asked,
         # so no model failed to give a forecast.
-        self.fakes.costs = {"research": "0.08", "draw": "0.21"}
+        self.fakes.costs = {"research": "0.08", "draw": "0.16"}
         self.fakes.draw_answers = {1: yes(10), 2: yes(20), 3: yes(60)}
         bot = self.parity_bot(publish=True)
         self.forecast(bot, [binary(1)])
@@ -841,7 +845,8 @@ class CostTests(ParityTestCase):
         self.assertEqual(bot.meter.committed, bot.meter.spent_today)
 
     def test_the_per_question_cap_stops_further_draws_and_aggregates_those_made(self):
-        self.fakes.costs = {"research": "0.08", "draw": "0.21"}
+        # Beside 0.08 of research, three draws at 0.16 book 0.56: a fourth at its worst case (0.39) would pass 0.80.
+        self.fakes.costs = {"research": "0.08", "draw": "0.16"}
         self.fakes.draw_answers = {1: yes(10), 2: yes(20), 3: yes(60)}
         bot = self.parity_bot()
         [report] = self.forecast(bot, [binary(1)])
@@ -857,16 +862,16 @@ class CostTests(ParityTestCase):
         self.assertLessEqual(bot.meter.question_cost(90001).cap_basis, Decimal("0.80"))
 
     def test_the_old_forecast_starts_only_if_its_worst_case_fits_under_the_per_question_cap(self):
-        # Five draws are read at 0.1054 each beside 0.0803 of research and summary: 0.6073 is booked. The old
-        # forecast's worst case (0.2603) does not fit under the 0.80 cap beside that, so it is not made.
-        self.fakes.costs = {"research": "0.08", "summary": "0.0003", "draw": "0.105", "parser": "0.0002"}
-        bot = self.parity_bot()
+        # Five draws are read at 0.1304 each beside 0.0803 of research and summary: 0.7323 is booked. The old
+        # forecast's worst case (0.2603) does not fit under a 0.99 cap beside that, so it is not made.
+        self.fakes.costs = {"research": "0.08", "summary": "0.0003", "draw": "0.13", "parser": "0.0002"}
+        bot = self.parity_bot(max_usd="0.99")
         [report] = self.forecast(bot, [binary(1)])
         self.assertFalse(isinstance(report, BaseException))
         note = self.notes()[90001]
         self.assertEqual((note["level"], note["draws_read"], note["stopped_by"]), (parity.LEVEL_FULL, 5, None))
-        self.assertEqual(note["plan"]["draw_worst_case_usd"], "0.2603404")
-        self.assertEqual(bot.meter.question_cost(90001).cap_basis, Decimal("0.6073"))
+        self.assertEqual(note["plan"]["draw_worst_case_usd"], "0.3851404")
+        self.assertEqual(bot.meter.question_cost(90001).cap_basis, Decimal("0.7323"))
         self.assertEqual(note["old"], {"made": False, "why": "question cap", "tries": 0})
         self.assertEqual(self.fakes.of("forecast"), [])
 
@@ -896,9 +901,9 @@ class CostTests(ParityTestCase):
     def test_reading_3_when_the_cap_stops_the_draws_those_already_read_are_aggregated_even_one_or_two(self):
         self.fakes.costs = {"research": "0.08", "draw": "0.21"}
         self.fakes.draw_answers = {1: yes(64)}
-        bot = self.parity_bot(max_usd="0.40")
+        bot = self.parity_bot(max_usd="0.50")
         [report] = self.forecast(bot, [binary(1)])
-        # One draw fits under 40 cents; it is the forecast, and no single call is paid for on top.
+        # One draw fits under 50 cents; it is the forecast, and no single call is paid for on top.
         self.assertEqual(report.prediction, 0.64)
         self.assertEqual(len(self.fakes.of("draw")), 1)
         self.assertEqual(self.fakes.of("forecast"), [])
@@ -907,13 +912,13 @@ class CostTests(ParityTestCase):
         self.assertEqual(self.calls_by_purpose()["forecaster"], 0)
         [line] = self.read_jsonl("forecasts/dry_run/ledger.jsonl")
         self.assertIn("the median of 1 of 1 forecasts", line["combined_by"])
-        self.assertLessEqual(bot.meter.question_cost(90001).cap_basis, Decimal("0.40"))
+        self.assertLessEqual(bot.meter.question_cost(90001).cap_basis, Decimal("0.50"))
 
     def test_reading_3_a_cap_that_stops_the_draws_with_none_read_gives_todays_single_call(self):
         self.fakes.costs = {"research": "0.08", "draw": "0.21"}
         self.fakes.draw_answers = {1: UNREADABLE}
         self.fakes.single_answer = yes(64)
-        bot = self.parity_bot(max_usd="0.40")
+        bot = self.parity_bot(max_usd="0.50")
         [report] = self.forecast(bot, [binary(1)])
         self.assertEqual(report.prediction, 0.64)
         self.assertEqual(len(self.fakes.of("draw")), 1)
@@ -923,14 +928,14 @@ class CostTests(ParityTestCase):
         self.assertEqual(bot.meter.skips, [])
 
     def test_reading_10_the_fall_back_single_call_is_made_even_at_the_per_question_cap(self):
-        self.fakes.costs = {"research": "0.08", "draw": "0.21", "forecast": "0.21"}
+        self.fakes.costs = {"research": "0.08", "draw": "0.21", "forecast": "0.25"}
         self.fakes.draw_answers = {1: UNREADABLE}
         self.fakes.single_answer = yes(64)
-        bot = self.parity_bot(max_usd="0.40")
+        bot = self.parity_bot(max_usd="0.50")
         [report] = self.forecast(bot, [binary(1)])
         self.assertEqual(report.prediction, 0.64)
-        # 0.08 + 0.21 + 0.21: past the 40 cent cap by the single call, which is never skipped.
-        self.assertGreater(bot.meter.question_cost(90001).cap_basis, Decimal("0.40"))
+        # 0.08 + 0.21 + 0.25: past the 50 cent cap by the single call, which is never skipped.
+        self.assertGreater(bot.meter.question_cost(90001).cap_basis, Decimal("0.50"))
         self.assertEqual(bot.meter.skips, [])
 
     def test_a_refusal_by_the_meter_ends_the_draws_and_those_read_are_aggregated(self):
@@ -940,7 +945,7 @@ class CostTests(ParityTestCase):
             with self.subTest(limit=name):
                 self.tearDown()
                 self.setUp()
-                # Beside 8 cents of research two draws run at once: the first is read, the second is refused.
+                # Beside 8 cents of research the draws run one at a time: the first is read, the second is refused.
                 self.fakes.costs = {"research": "0.08"}
                 self.fakes.draw_answers = {1: yes(64), 2: refusal}
                 bot = self.parity_bot()

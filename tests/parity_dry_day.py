@@ -14,9 +14,9 @@ Inputs, each labelled in the table:
   single-call price and the busiest of the 14 days.
 - (c) A draw's cost: the parity model's listed price (spend.MODEL_PRICES,
   from OpenRouter's public list) times today's forecast call's mean tokens.
-- (e) A draw at the highest reasoning setting writes as many tokens as
-  today's forecast call does. The second scenario takes the draw's output
-  limit instead, its worst case. Every question of the day is binary, from
+- (e) A draw at its reasoning effort (parity.DRAW_EFFORT) writes as many
+  tokens as today's forecast call does. The second scenario takes the draw's
+  output limit instead (main.PARITY_DRAW_MAX_TOKENS), its worst case. Every question of the day is binary, from
   MiniBench, at full value (GLASS_EARTH_MINIBENCH_FULL_VALUE, as live).
 """
 
@@ -271,11 +271,11 @@ def table(
         out.append(f"  {label:<18} {inputs.model[kind]:<34} US${inputs.cost[kind]:.4f} (m, 7-day mean)")
     from main import PARITY_DRAW_MAX_TOKENS
 
-    for model in parity.HIGHEST_EFFORT:
+    for model in parity.DRAW_EFFORT:
         price = price_for(model)
         draws = [draw_cost(inputs, "openrouter/" + model, scenario) for scenario in SCENARIOS]
         out.append(
-            f"  draw               {model + ' ' + parity.HIGHEST_EFFORT[model]:<34} US${draws[0]:.4f} (c) at today's "
+            f"  draw               {model + ' ' + parity.DRAW_EFFORT[model]:<34} US${draws[0]:.4f} (c) at today's "
             f"{prompt} in, {completion} out (e); US${draws[1]:.4f} (c) at {PARITY_DRAW_MAX_TOKENS} out. "
             f"Listed US${(price.prompt * 1000000).normalize():f} / US${(price.completion * 1000000).normalize():f} "
             "per million tokens in / out (m)."
@@ -301,7 +301,7 @@ def table(
         full = found[parity.LEVEL_FULL][1]
         ours = draw_cost(inputs, "openrouter/" + model, SCENARIOS[0])
         out += ["", f"{parity.LEVEL_FULL} with each parity model, draws at today's tokens (c):"]
-        for other in parity.HIGHEST_EFFORT:
+        for other in parity.DRAW_EFFORT:
             cost = full + parity.DRAWS * (draw_cost(inputs, "openrouter/" + other, SCENARIOS[0]) - ours)
             out.append(f"  {other:<28} US${cost:.4f} a question, US${cost * questions:.2f} a {questions}-question day")
     out += [

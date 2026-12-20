@@ -6,7 +6,8 @@ text and combines them: the median for a yes/no question, the mean for a
 multiple choice one. Today's bot makes one forecast. With the switch on, a
 binary or multiple choice question on the usual route gets five separate
 forecasts ("draws") from the same research text, each from the parity model
-(GLASS_EARTH_PARITY_MODEL) at its highest reasoning setting:
+(GLASS_EARTH_PARITY_MODEL) at reasoning effort high, writing at most 16,000
+tokens (ruling 4 of 21 Dec 2026, below):
 
 - Binary: the median of the draws that were read, held between 1% and 99%.
 - Multiple choice: the mean of the draws' option vectors, rescaled to sum to
@@ -33,9 +34,10 @@ more limits apply, both on worst cases:
   in all. A draw starts only if the question's bookings so far, the worst
   cases of its draws still running and this draw's worst case fit under it.
   When it stops further draws, the draws already made are aggregated. A
-  draw at its worst case (opus-5.5 writing its 10,000-token limit) costs
-  about US$0.21 (c), so draws that write that much stop at three under the
-  default cap, and those three are aggregated (scripts/parity_dry_run.py).
+  draw at its worst case (opus-5.5 writing its 16,000-token limit, with its
+  parsing) is counted at about US$0.39 (c), so under the default cap the
+  draws run one at a time, and draws that write that much stop at two
+  (scripts/parity_dry_run.py).
   A draw's model call has one try, also with GLASS_EARTH_CONNECTION_RETRY
   on. Not yet held: the unposted single forecast and every parsing call
   keep today's models with their own second try (and the connection retry
@@ -60,7 +62,7 @@ more limits apply, both on worst cases:
 
 LATER (not built: P2 is not on main). Once the P2 numeric engine is on main,
 numeric and discrete questions take parity as five P2 runs from the same
-research text at the parity model's highest setting, their CDFs averaged
+research text at the parity model's draw settings, their CDFs averaged
 point by point (P2 pools its members by their mean), with the same 3 of 5
 rule, one retry round and fall-back, booked under parity_forecaster. The
 change is then: takes_parity accepts those types, the draw calls P2's member
@@ -123,6 +125,15 @@ has tests named for it in tests/test_parity_rulings.py):
 36. Any error parity did not plan for, after the plan is made, leaves the
     question to today's single call with no paired record: every question
     gets a forecast (main.py, _parity_predictions).
+
+Alex's rulings of 21 Dec 2026, by their numbers in his answers of that day
+(research/bot/MONDAY_RULINGS_2026-12-21.md in the desk; each has tests named
+for it in tests/test_parity_rulings_dec21.py):
+
+4. The draws ask for reasoning effort high and may write 16,000 tokens
+   (DRAW_EFFORT, main.PARITY_DRAW_MAX_TOKENS). Only the draws change:
+   today's single call keeps its 10,000 tokens and asks for no reasoning
+   effort. Every worst case of a draw follows from the 16,000.
 """
 
 from __future__ import annotations
@@ -166,16 +177,22 @@ SINGLE_CALL_FLOOR_USD = Decimal("0.15")
 PRICE_DAYS = 7
 BUSIEST_DAYS = 14
 
-# The models the setting may name, each with its highest reasoning setting,
-# as OpenRouter's public model list gives them (GET
+# The models the setting may name, each with the reasoning effort its draws
+# ask for. (rule) Alex's ruling 4 of 21 Dec 2026: "Lower the draws' effort to
+# high (what the template's evidence used) and set max_tokens to 16,000."
+# The token limit is main.PARITY_DRAW_MAX_TOKENS. The models are as
+# OpenRouter's public model list gives them (GET
 # https://openrouter.ai/api/v1/models, no key), read 2026-12-19T21:44:49Z
 # (m). All three list reasoning efforts max, xhigh, high, medium, low. Their
 # prices are in spend.MODEL_PRICES. gpt-6.3-astra is the strongest OpenAI
 # model on that list with high reasoning (its flagship, created 2026-12-11).
-HIGHEST_EFFORT: dict[str, str] = {
-    "anthropic/claude-opus-5.5": "max",
-    "anthropic/claude-fable-5.2": "max",
-    "openai/gpt-6.3-astra": "max",
+# Before the ruling each model was asked for max: on 20 Dec 2026 every one
+# of 5 paid draws on one question then ended at the 10,000-token limit the
+# draws had (m, research/bot/PARITY_MEASURE_2026-12-20.md in the desk).
+DRAW_EFFORT: dict[str, str] = {
+    "anthropic/claude-opus-5.5": "high",
+    "anthropic/claude-fable-5.2": "high",
+    "openai/gpt-6.3-astra": "high",
 }
 DEFAULT_MODEL = "anthropic/claude-opus-5.5"
 
@@ -203,9 +220,9 @@ class ParitySettingError(ValueError):
 @dataclass(frozen=True)
 class ParitySettings:
     on: bool = False
-    # The model as litellm names it, and its highest reasoning setting.
+    # The model as litellm names it, and the reasoning effort of its draws.
     model: str = "openrouter/" + DEFAULT_MODEL
-    effort: str = HIGHEST_EFFORT[DEFAULT_MODEL]
+    effort: str = DRAW_EFFORT[DEFAULT_MODEL]
     max_usd: Decimal = DEFAULT_MAX_USD
 
     @property
@@ -239,15 +256,15 @@ def parity_on_from_env(environ: Mapping[str, str] | None = None) -> bool:
 
 
 def parity_model_from_env(environ: Mapping[str, str] | None = None) -> str:
-    """GLASS_EARTH_PARITY_MODEL: one of HIGHEST_EFFORT's models, with or without "openrouter/"; unset is the default."""
+    """GLASS_EARTH_PARITY_MODEL: one of DRAW_EFFORT's models, with or without "openrouter/"; unset is the default."""
     raw = (os.environ if environ is None else environ).get(MODEL_ENV)
     if _unset(raw):
         return DEFAULT_MODEL
     assert raw is not None
     name = raw.strip().removeprefix("openrouter/")
-    if name not in HIGHEST_EFFORT:
+    if name not in DRAW_EFFORT:
         raise ParitySettingError(
-            f"{MODEL_ENV} must be one of {', '.join(sorted(HIGHEST_EFFORT))}, but it is {raw!r}. "
+            f"{MODEL_ENV} must be one of {', '.join(sorted(DRAW_EFFORT))}, but it is {raw!r}. "
             f"Leave it unset for {DEFAULT_MODEL}."
         )
     return name
@@ -279,7 +296,7 @@ def settings_from_env(environ: Mapping[str, str] | None = None) -> ParitySetting
     return ParitySettings(
         on=True,
         model="openrouter/" + model,
-        effort=HIGHEST_EFFORT[model],
+        effort=DRAW_EFFORT[model],
         max_usd=parity_max_usd_from_env(environ),
     )
 
@@ -306,9 +323,9 @@ def fit_to_ensemble(
 def reasoning_request(effort: str) -> dict[str, Any]:
     """
     The request fields that ask OpenRouter for this reasoning effort. They go
-    in extra_body, which litellm sends as it is: litellm 1.105.1 rewrites
-    reasoning_effort="max" to "xhigh" for OpenRouter, a lower setting on
-    OpenRouter's list today.
+    in extra_body, which litellm sends as it is, so the effort asked for is
+    the effort sent (litellm 1.105.1 rewrites its own reasoning_effort for
+    OpenRouter: "max" becomes "xhigh").
     """
     return {"extra_body": {"reasoning": {"effort": effort}}}
 

@@ -323,7 +323,7 @@ class TheDrawsTest(MeasureTestCase):
         kwargs = live._parity_llm.litellm_kwargs
         self.assertEqual(
             (kwargs["model"], kwargs["max_tokens"], kwargs["timeout"], kwargs["extra_body"]),
-            (DRAW_MODEL, 10000, 300, {"reasoning": {"effort": "max"}}),
+            (DRAW_MODEL, 16000, 300, {"reasoning": {"effort": "high"}}),
         )
         self.assertEqual((live._parity_llm.allowed_tries, live._parity_llm.retry_waits), (1, ()))
         self.assertEqual(spend.rest_key(mine.parity.model, mine._parity_llm.purpose), f"{DRAW_KEY} (parity_forecaster)")
@@ -337,8 +337,8 @@ class TheDrawsTest(MeasureTestCase):
         # The parsing of a draw goes to the bot's parser and is booked as the draw.
         self.assertEqual({request["kwargs"]["model"] for request in self.fake.of("parse")}, {"openrouter/openai/gpt-6-luna"})
         self.assertEqual(self.result()["request"], {
-            "max_tokens": 10000, "timeout_s": 300, "tries": 1, "retry_waits_s": [],
-            "extra_body": {"reasoning": {"effort": "max"}},
+            "max_tokens": 16000, "timeout_s": 300, "tries": 1, "retry_waits_s": [],
+            "extra_body": {"reasoning": {"effort": "high"}},
         })
 
     def test_the_booking_lines(self):
@@ -465,8 +465,8 @@ class TheLimitsTest(MeasureTestCase):
         self.assertIn("Stopped before draw 3: 20 draws are booked under parity_measure, the limit is 20.", self.stdout)
 
     def test_the_money_stop_before_each_draw(self):
-        # One earlier draw booked US$4.50 the day before: the limit counts every day.
-        write_log([booked_line(day="2026-12-19", cost="4.50")])
+        # One earlier draw booked US$4.30 the day before: the limit counts every day.
+        write_log([booked_line(day="2026-12-19", cost="4.30")])
         self.fake.plan = {number: {"cost": "0.2000"} for number in range(1, 21)}
         self.fake.parse_cost = "0.0010"
         self.assertEqual(self.run_measure(), 1)
@@ -477,7 +477,7 @@ class TheLimitsTest(MeasureTestCase):
         for row in rows:
             self.assertLessEqual(Decimal(row["booked_under_label_before_usd"]) + Decimal(row["worst_case_usd"]), Decimal("5.00"))
         booked = total(self.read_jsonl("run/spend.jsonl"), run_mode=LABEL)
-        self.assertEqual(booked, Decimal("4.50") + 2 * (Decimal("0.2000") + 2 * Decimal("0.0010")))
+        self.assertEqual(booked, Decimal("4.30") + 2 * (Decimal("0.2000") + 2 * Decimal("0.0010")))
         next_worst = Decimal(next(item["worst_case_usd"] for item in result["inputs"] if item["question_id"] == 6001))
         self.assertGreater(booked + next_worst, Decimal("5.00"))
         self.assertLessEqual(booked, Decimal("5.00"))

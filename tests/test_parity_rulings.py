@@ -505,14 +505,14 @@ class Ruling15WhyFewerDrawsTests(ParityTestCase):
 
         question = binary(1)
         worst = self.parity_bot(max_usd="5.00")._worst_case_question_cost(question, main.DEFAULT_FORECASTER)
-        bot = self.parity_bot(max_usd="5.00", cap=str(worst + Decimal("1.00")))
+        bot = self.parity_bot(max_usd="5.00", cap=str(worst + Decimal("1.50")))
         _, lines = self.forecast_and_read(bot, [question])
         self.assertEqual(
             lines,
             [
                 "Parity: question 90001 (post 9001): 3 of 5 draws read: the plan gave 3: the reserve left room for "
-                "this much (room US$1.0000 after a reserve of US$0.0000 for 0 question(s) still to come and "
-                "US$0.0000 kept for high-value questions; a draw's worst case US$0.2603); posted: the draws' aggregate"
+                "this much (room US$1.5000 after a reserve of US$0.0000 for 0 question(s) still to come and "
+                "US$0.0000 kept for high-value questions; a draw's worst case US$0.3851); posted: the draws' aggregate"
             ],
         )
 
@@ -539,14 +539,13 @@ class Ruling15WhyFewerDrawsTests(ParityTestCase):
         )
 
     def test_ruling_15_a_limit_that_stops_the_draws_is_named(self):
-        # Failed draws book their worst case (0.26 each (c)): after three, the question cap (0.80) stops the draws.
-        self.fakes.draw_answers = {1: yes(10), 2: RuntimeError("SYNTHETIC"), 3: RuntimeError("SYNTHETIC"),
-                                   4: TimeoutError("SYNTHETIC"), 5: yes(20)}
+        # Failed draws book their worst case (0.39 each (c)): after two, the question cap (0.80) stops the draws.
+        self.fakes.draw_answers = {1: yes(10), 2: RuntimeError("SYNTHETIC"), 3: TimeoutError("SYNTHETIC"), 4: yes(20)}
         _, lines = self.forecast_and_read(self.parity_bot(), [binary(1)])
         self.assertEqual(
             lines,
             [
-                "Parity: question 90001 (post 9001): 1 of 5 draws read: 3 failed (2 RuntimeError, 1 TimeoutError); "
+                "Parity: question 90001 (post 9001): 1 of 5 draws read: 2 failed (1 RuntimeError, 1 TimeoutError); "
                 "the question cap stopped the draws; posted: the draws' aggregate"
             ],
         )
