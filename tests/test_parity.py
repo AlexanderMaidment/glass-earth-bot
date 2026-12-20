@@ -425,7 +425,7 @@ class PlanTests(OfflineTestCase):
         history = parity.read_history([Path("forecasts/spend.jsonl")], TODAY)
         self.assertEqual((history.busiest_day, len(history.done_today)), (5, 9))
 
-    def test_the_history_counts_forecast_runs_only_and_leaves_the_draws_out_of_the_single_call_price(self):
+    def test_the_price_counts_forecast_runs_only_and_leaves_the_draws_out_and_the_busiest_day_counts_every_run(self):
         write_history(
             history_lines("2026-12-20", 2, "0.20")
             + history_lines("2026-12-20", 2, "0.50", purpose=parity.FORECASTER_PURPOSE)  # the same two questions' draws
@@ -438,7 +438,8 @@ class PlanTests(OfflineTestCase):
             out.write("not json\n")
         history = parity.read_history([Path("forecasts/spend.jsonl")], TODAY)
         self.assertEqual((history.single_call_price_usd, history.priced_questions), (Decimal("0.20"), 2))
-        self.assertEqual(history.busiest_day, 2)
+        # Ruling 11: the test area's 5 count for the busiest day; the dry run's 5 do not.
+        self.assertEqual(history.busiest_day, 7)
 
     def test_reading_9_no_history_gives_the_floor_and_no_busiest_day(self):
         history = parity.read_history([Path("forecasts/none.jsonl")], TODAY)

@@ -12,11 +12,73 @@ Fakes only: no network, no real clock, no money.
 from __future__ import annotations
 
 from decimal import Decimal
+from pathlib import Path
 
 import support  # noqa: F401  First: it blocks the network and keeps litellm on its local price list.
 
 import parity
-from parity_fakes import ParityTestCase, binary, history_lines, write_history
+from parity_fakes import TODAY, ParityTestCase, binary, history_lines, write_history
+
+DAY_BEFORE = "2026-12-20"
+
+
+def history() -> parity.History:
+    return parity.read_history([Path("forecasts/spend.jsonl")], TODAY)
+
+
+class Ruling11AllowanceTests(ParityTestCase):
+    def test_ruling_11_the_allowance_counts_every_run_and_every_tournament_in_the_spend_log(self):
+        write_history(
+            # Two tournament runs on one day, with questions of several tournaments (IDs only). 1003 and 1004
+            # were forecast in both runs and count once.
+            history_lines(DAY_BEFORE, 5, first_id=1000, run_url="SYNTHETIC run 1")
+            + history_lines(DAY_BEFORE, 5, first_id=1003, run_url="SYNTHETIC run 2")
+            # The Metaculus Cup run and the test-area run book in the same log.
+            + history_lines(DAY_BEFORE, 3, first_id=2000, run_mode="metaculus_cup")
+            + history_lines(DAY_BEFORE, 2, first_id=3000, run_mode="test_questions")
+            # Today: a tournament run, the Cup and the test area.
+            + history_lines(TODAY, 2, first_id=7000)
+            + history_lines(TODAY, 1, first_id=7002, run_mode="metaculus_cup")
+            + history_lines(TODAY, 1, first_id=7003, run_mode="test_questions")
+        )
+        # (c) 8 tournament questions (1000 to 1007), 3 of the Cup and 2 of the test area.
+        self.assertEqual(history().busiest_day, 13)
+        self.assertEqual(history().done_today, frozenset({7000, 7001, 7002, 7003}))
+
+    def test_ruling_11_dry_runs_the_shadow_and_calls_that_forecast_nothing_stay_out(self):
+        write_history(
+            history_lines(DAY_BEFORE, 2, first_id=1000)
+            + history_lines(DAY_BEFORE, 5, first_id=5000, dry_run=True)
+            + history_lines(DAY_BEFORE, 5, first_id=6000, run_mode="shadow")
+            + history_lines(DAY_BEFORE, 4, first_id=8000, run_mode="learning_loop", purpose="learning_review")
+            + history_lines(TODAY, 3, first_id=9100, dry_run=True)
+            + history_lines(TODAY, 3, first_id=9200, run_mode="shadow")
+        )
+        self.assertEqual((history().busiest_day, history().done_today), (2, frozenset()))
+
+    def test_ruling_11_the_single_call_price_still_comes_from_the_tournament_runs(self):
+        # Ruling 10 keeps the reserve formula: only the counts take in every run.
+        write_history(
+            history_lines(DAY_BEFORE, 2, "0.20")
+            + history_lines(DAY_BEFORE, 3, "0.90", first_id=2000, run_mode="metaculus_cup")
+        )
+        self.assertEqual((history().single_call_price_usd, history().priced_questions), (Decimal("0.20"), 2))
+        self.assertEqual(history().busiest_day, 5)
+
+    def test_ruling_11_a_plan_counts_the_cup_and_test_area_runs_in_every_kind_of_run(self):
+        for run_mode in ("tournament", "metaculus_cup"):
+            with self.subTest(run_mode=run_mode):
+                self.tearDown()
+                self.setUp()
+                write_history(
+                    history_lines(DAY_BEFORE, 6)
+                    + history_lines(DAY_BEFORE, 6, first_id=2000, run_mode="metaculus_cup")
+                    + history_lines(TODAY, 3, first_id=4000, run_mode="metaculus_cup")
+                    + history_lines(TODAY, 1, first_id=4100, run_mode="test_questions")
+                )
+                self.forecast(self.parity_bot(cap="50.00", run_mode=run_mode), [binary(1)])
+                # (c) 0 waiting, plus 12 on the busiest day less 4 done today.
+                self.assertEqual(self.notes()[90001]["plan"]["questions_to_come"], 8)
 
 
 class Ruling14BothReservesTests(ParityTestCase):

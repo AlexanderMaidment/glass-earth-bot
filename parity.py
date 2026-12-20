@@ -46,7 +46,9 @@ more limits apply, both on worst cases:
   of a question over the 7 UTC days before today, at least US$0.15) is held
   back for every question still to come today: those waiting in this batch,
   plus the busiest of the 14 UTC days before today minus the questions done
-  today. Extra draws are paid only from what is left above that reserve.
+  today. Those two counts take in every run and every tournament in the
+  spend log (ruling 11, read_history). Extra draws are paid only from what
+  is left above that reserve.
   A low-value question also leaves the high-value reserve alone
   (GLASS_EARTH_HIGH_VALUE_RESERVE_USD): both are held back, their sum
   (ruling 14, room_after_reserves).
@@ -113,7 +115,7 @@ from typing import Any, Awaitable, Callable, Iterable, Mapping, Sequence
 from forecasting_tools import BinaryQuestion, MetaculusQuestion, MultipleChoiceQuestion, PredictedOptionList
 
 from guardrails import binary_bounds, guard_option_list, multiple_choice_floor
-from spend import FORECAST_RUN_MODES, ZERO, amount_setting, money_text
+from spend import FORECAST_RUN_MODES, SHADOW_RUN_MODE, ZERO, amount_setting, money_text
 
 logger = logging.getLogger(__name__)
 
@@ -399,12 +401,15 @@ def _amount(line: Mapping[str, Any]) -> Decimal:
 
 def read_history(paths: Iterable[Path], day: str) -> History:
     """
-    The single-call price and the busiest day from the spend log's lines of
-    forecast runs (not dry runs): the mean cost of a question over the
-    PRICE_DAYS complete UTC days before `day`, at least the floor, and the
-    most questions forecast on one of the BUSIEST_DAYS days before it. A line
-    that cannot be read is left out: this only sizes a reserve. Bytes that
-    are not UTF-8 spoil their own line only, as the meter reads them.
+    The single-call price and the allowance from the spend log. The price
+    is the mean cost of a question in the forecast runs over the PRICE_DAYS
+    complete UTC days before `day`, at least the floor. The allowance's two
+    counts, the most questions forecast on one of the BUSIEST_DAYS days
+    before it and those done on it, take in every run and every tournament
+    in the log (ruling 11): the tournament runs, the Metaculus Cup and the
+    test area alike. Dry runs and the shadow post nothing and stay out. A
+    line that cannot be read is left out: this only sizes a reserve. Bytes
+    that are not UTF-8 spoil their own line only, as the meter reads them.
     """
     today = date.fromisoformat(day)
     first_priced = (today - timedelta(days=PRICE_DAYS)).isoformat()
@@ -427,7 +432,8 @@ def read_history(paths: Iterable[Path], day: str) -> History:
                 if not isinstance(line, dict) or line.get("event") != "model_call" or line.get("dry_run"):
                     continue
                 line_day, question_id = line.get("utc_day"), line.get("question_id")
-                if line.get("run_mode") not in FORECAST_RUN_MODES or not isinstance(line_day, str):
+                run_mode = line.get("run_mode")
+                if run_mode == SHADOW_RUN_MODE or not isinstance(line_day, str):
                     continue
                 if isinstance(question_id, bool) or not isinstance(question_id, int):
                     continue
@@ -436,6 +442,8 @@ def read_history(paths: Iterable[Path], day: str) -> History:
                 key, purpose = (line_day, question_id), line.get("purpose")
                 if purpose in _QUESTION_PURPOSES:
                     forecast.add(key)
+                if run_mode not in FORECAST_RUN_MODES:
+                    continue
                 if purpose in _SINGLE_FORECAST_PURPOSES:
                     single.add(key)
                 if purpose != FORECASTER_PURPOSE:
