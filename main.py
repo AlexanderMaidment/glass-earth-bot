@@ -709,7 +709,8 @@ class _Batch:
     # Side by side only: said to whenever a question ends.
     changed: asyncio.Condition | None = None
     ended: int = 0
-    # Questions of this batch not yet taken up (parity's reserve counts them).
+    # Questions of this batch that hold no money yet: not taken up, or taken
+    # up and waiting for room (parity's reserve counts them, ruling 35).
     waiting: int = 0
 
     async def question_ended(self) -> None:
@@ -2046,7 +2047,8 @@ class GlassEarthBot(ForecastBot):
         What parity gives this question, from money and counts only, so that
         arrival order decides and never the question's content. None with
         the switch off and for a type that keeps today's path. `waiting` is
-        how many questions of the batch are still to be taken up.
+        how many other questions of the batch hold no money yet: not taken
+        up, or waiting for room (ruling 35).
         """
         if not self.parity.on:
             return None
@@ -2995,7 +2997,6 @@ class GlassEarthBot(ForecastBot):
         none running, it is degraded or skipped as before.
         """
         publishing = self.publish_reports_to_metaculus
-        batch.waiting -= 1
         try:
             start = await self._start_or_skip(question, reason, batch)
         except Exception as e:
@@ -3011,6 +3012,11 @@ class GlassEarthBot(ForecastBot):
                 raise
             batch.reports.append(e)
             return
+        finally:
+            # Decided now. While it waited for room (wait_for_a_question_to_end)
+            # it held no money and still counted here, so parity's reserve kept
+            # its single call for it (ruling 35).
+            batch.waiting -= 1
         if start is None:
             return
         route, worst_case, degraded = start

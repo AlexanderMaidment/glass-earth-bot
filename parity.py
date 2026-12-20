@@ -44,8 +44,9 @@ more limits apply, both on worst cases:
   worst case for each extra try.
 - The reserve. Before a question, today's single-call price (the mean cost
   of a question over the 7 UTC days before today, at least US$0.15) is held
-  back for every question still to come today: those waiting in this batch,
-  plus the busiest of the 14 UTC days before today minus the questions done
+  back for every question still to come today: those waiting in this batch
+  (with those taken up and waiting for room, which hold no money yet: ruling
+  35), plus the busiest of the 14 UTC days before today minus the questions done
   today. Those two counts take in every run and every tournament in the
   spend log (ruling 11, read_history). Extra draws are paid only from what
   is left above that reserve.

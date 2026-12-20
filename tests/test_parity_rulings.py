@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 from pathlib import Path
+from unittest import mock
 
 import support  # noqa: F401  First: it blocks the network and keeps litellm on its local price list.
 
@@ -79,6 +80,44 @@ class Ruling11AllowanceTests(ParityTestCase):
                 self.forecast(self.parity_bot(cap="50.00", run_mode=run_mode), [binary(1)])
                 # (c) 0 waiting, plus 12 on the busiest day less 4 done today.
                 self.assertEqual(self.notes()[90001]["plan"]["questions_to_come"], 8)
+
+
+class Ruling35WaitingForRoomTests(ParityTestCase):
+    def test_ruling_35_a_question_waiting_for_room_counts_in_the_reserve(self):
+        # Two at once. Question 2 does not fit beside a running question, so it waits for room
+        # (wait_for_a_question_to_end) while 1 runs, and again while 3 runs. Question 3's plan is made
+        # while 2 waits: 2 holds no money yet, so the reserve must still count its single call.
+        import main
+
+        real_fits = main.GlassEarthBot._fits_whole
+        real_plan = main.GlassEarthBot._parity_plan_for
+        planned = []
+
+        def fits(bot, question, route, worst_case=None):
+            if question.id_of_question == 90002 and bot.meter.questions_running():
+                return False
+            return real_fits(bot, question, route, worst_case)
+
+        def plan_for(bot, question, route, worst_case, degraded, waiting):
+            planned.append(question.id_of_question)
+            return real_plan(bot, question, route, worst_case, degraded, waiting)
+
+        self.fakes.seconds = {"research": 10.0}
+        bot = self.parity_bot(cap="50.00", at_once=2)
+        with mock.patch.object(main.GlassEarthBot, "_fits_whole", fits), \
+                mock.patch.object(main.GlassEarthBot, "_parity_plan_for", plan_for):
+            reports = self.forecast(bot, [binary(1), binary(2), binary(3)])
+        self.assertTrue(all(not isinstance(report, BaseException) for report in reports), reports)
+        self.assertEqual(planned, [90001, 90003, 90002])
+        notes = self.notes()
+        # (c) 1: 2 and 3 still to come. 3: 2 waiting for room. 2: none.
+        self.assertEqual([notes[q]["plan"]["questions_to_come"] for q in (90001, 90003, 90002)], [2, 1, 0])
+        self.assertEqual(bot.meter.skips, [])
+
+    def test_ruling_35_one_at_a_time_counts_as_before(self):
+        self.forecast(self.parity_bot(cap="50.00"), [binary(n) for n in range(1, 4)])
+        notes = self.notes()
+        self.assertEqual([notes[90000 + n]["plan"]["questions_to_come"] for n in range(1, 4)], [2, 1, 0])
 
 
 class Ruling14BothReservesTests(ParityTestCase):
