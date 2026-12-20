@@ -113,9 +113,11 @@ has tests named for it in tests/test_parity_rulings.py):
 17. Parity on beside an ensemble above one no longer stops the run: parity
     is off for it, every question takes today's path, and a setting_ignored
     alert says why (fit_to_ensemble).
-33. The draws are rested apart (spend.RESTED_APART): a failed draw never
-    pauses today's single call to the same model, nor a failed single call
-    the draws.
+33. The draws are rested apart (spend.RESTED_APART), by their own last
+    calls and by what their own failed calls have booked (spend.rest_group):
+    a failed draw never pauses today's single call to the same model,
+    however much failed draws have booked, nor a failed single call the
+    draws.
 35. A question taken up and waiting for room holds no money yet, so the
     reserve counts it with those waiting (main.py, _forecast_one).
 36. Any error parity did not plan for, after the plan is made, leaves the

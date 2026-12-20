@@ -167,7 +167,8 @@ class ModelRested(RuntimeError):
 #   next UTC day.
 # A model that is answering is never rested. So the most failed calls can book
 # in a day is FAILED_CALL_LIMIT_SHARE of the cap plus one more failed call for
-# each model.
+# each model, for each rest group (RESTED_APART below): with parity on, its
+# draws may book that much again.
 FAILED_CALL_SHARE = Decimal("0.25")
 FAILED_CALL_LIMIT_SHARE = Decimal("0.50")
 REST_MINUTES = 60
@@ -176,10 +177,15 @@ RESTED_FOR_NOW = "for now"
 RESTED_FOR_THE_DAY = "for the day"
 # Purposes whose calls are rested apart from every other call to the same
 # model (rest_key): parity's draws (parity.FORECASTER_PURPOSE), with the
-# parsing calls booked as a draw. A failed draw then never pauses today's
-# single forecast call to that model, and a failed single call never pauses
-# the draws (Alex's ruling 33 of 20 Dec 2026). Their failed calls still count
-# in what failed calls have booked today, as every failed call does.
+# parsing calls booked as a draw. Each such purpose is a rest group of its
+# own, and every other call is the other group (rest_group). A group's
+# models are rested by their own last calls and by what that group's failed
+# calls have booked today against the two shares above, never by another
+# group's. So a failed draw never pauses today's single forecast call to the
+# same model, however much failed draws have booked, and a failed single call
+# never pauses the draws (Alex's ruling 33 of 20 Dec 2026: "a failed draw
+# never pauses the live single call"). failed_today still counts every
+# failed call.
 RESTED_APART = frozenset({"parity_forecaster"})
 
 
@@ -346,9 +352,26 @@ def rest_key(model: str, purpose: object = None) -> str:
     return _rest_name(f"{key}:online" if is_web_search_model(model) else key, purpose)
 
 
+def rest_group(purpose: object = None) -> str | None:
+    """
+    The rest group of a call (RESTED_APART): its purpose when that purpose
+    rests apart, or None, the group of every other call.
+    """
+    return purpose if isinstance(purpose, str) and purpose in RESTED_APART else None
+
+
 def _rest_name(key: str, purpose: object) -> str:
     """A rest key with the purpose added when it rests apart (RESTED_APART)."""
-    return f"{key} ({purpose})" if isinstance(purpose, str) and purpose in RESTED_APART else key
+    group = rest_group(purpose)
+    return key if group is None else f"{key} ({group})"
+
+
+def _failed_calls_text(purpose: object) -> str:
+    """Whose failed calls rest a call for this purpose, in words (SpendMeter.failed_today_in)."""
+    group = rest_group(purpose)
+    if group is not None:
+        return f"failed {group} calls"
+    return "failed calls" + (f" other than {', '.join(sorted(RESTED_APART))}" if RESTED_APART else "")
 
 
 def estimate_tokens(text: str) -> int:
@@ -795,8 +818,10 @@ class SpendMeter:
         self._calls_in_flight: dict[str, int] = {}
         self.spent_before_run = self._read_spent_today()
         self.spent_this_run = ZERO
-        # What failed calls have booked in this run (see FAILED_CALL_SHARE).
+        # What failed calls have booked in this run (see FAILED_CALL_SHARE),
+        # in all and by rest group (rest_group).
         self.failed_this_run = ZERO
+        self._failed_this_run_by_group: dict[str | None, Decimal] = {}
         self.in_flight = ZERO
         self.by_question: dict[int | None, QuestionCost] = {}
         self.skips: list[dict[str, Any]] = []
@@ -874,6 +899,8 @@ class SpendMeter:
         # The dearest worst case of one call on record, on any day.
         dearest_call = ZERO
         self.failed_before_run = ZERO
+        # The same by rest group (rest_group): what rests a group's models.
+        self._failed_before_run_by_group: dict[str | None, Decimal] = {}
         # Per model: (when its last call today was recorded, whether it failed).
         last_call: dict[str, tuple[datetime, bool]] = {}
         started = self.clock()
@@ -928,6 +955,10 @@ class SpendMeter:
                 if day == self.day and is_call:
                     if failed:
                         self.failed_before_run += booked
+                        group = rest_group(purpose)
+                        self._failed_before_run_by_group[group] = (
+                            self._failed_before_run_by_group.get(group, ZERO) + booked
+                        )
                     if isinstance(model, str):
                         key = _rest_name(f"{model}:online" if web_search else model, purpose)
                         # A time that cannot be read counts as now: the rest then lasts its whole length.
@@ -973,6 +1004,7 @@ class SpendMeter:
             self.spent_before_run = self._read_spent_today()
             self.spent_this_run = ZERO
             self.failed_this_run = ZERO
+            self._failed_this_run_by_group = {}
 
     # ------------------------------------------------------------ totals
 
@@ -1011,6 +1043,16 @@ class SpendMeter:
         """What failed calls have booked against today's cap."""
         return self.failed_before_run + self.failed_this_run
 
+    def failed_today_in(self, purpose: str | None = None) -> Decimal:
+        """
+        What the failed calls of this purpose's rest group (rest_group) have
+        booked against today's cap: for a purpose in RESTED_APART its own
+        failed calls, for any other purpose every failed call outside
+        RESTED_APART. This is what rests the group's models (rest_state).
+        """
+        group = rest_group(purpose)
+        return self._failed_before_run_by_group.get(group, ZERO) + self._failed_this_run_by_group.get(group, ZERO)
+
     @property
     def failed_call_allowance(self) -> Decimal:
         """What failed calls may book of today's cap before a failing model is rested (FAILED_CALL_SHARE)."""
@@ -1031,13 +1073,16 @@ class SpendMeter:
         would be refused and it gets one call again REST_MINUTES after its
         last failed call; RESTED_FOR_THE_DAY when it is refused until the
         next UTC day (see FAILED_CALL_SHARE). A call for a purpose in
-        RESTED_APART goes by that purpose's own calls to the model.
+        RESTED_APART goes by that purpose's own calls to the model, and by
+        what that purpose's failed calls have booked; any other call by the
+        other calls and their failed calls (failed_today_in).
         """
         key = rest_key(model, purpose)
         failed_at = self._last_failed_at.get(key)
-        if failed_at is None or self.failed_today < self.failed_call_allowance:
+        failed = self.failed_today_in(purpose)
+        if failed_at is None or failed < self.failed_call_allowance:
             return None
-        if self.failed_today >= self.failed_call_limit:
+        if failed >= self.failed_call_limit:
             return RESTED_FOR_THE_DAY
         rested_long_enough = self.clock() - failed_at >= timedelta(minutes=REST_MINUTES)
         if rested_long_enough and not self._calls_in_flight.get(key):
@@ -1208,8 +1253,8 @@ class SpendMeter:
             )
             raise ModelRested(
                 f"Refused a {purpose} call to {rest_key(model, purpose)}: its last call today failed, and "
-                f"failed calls have booked US${money_display(self.failed_today)} of today's "
-                f"US${money_display(self.cap)} cap. It is rested {until}."
+                f"{_failed_calls_text(purpose)} have booked US${money_display(self.failed_today_in(purpose))} "
+                f"of today's US${money_display(self.cap)} cap. It is rested {until}."
             )
         if self.max_questions_at_once <= 1:
             # One question at a time: the check as it always was.
@@ -1323,12 +1368,14 @@ class SpendMeter:
         totals.calls += 1
         totals.cap_basis += cap_basis
         key = price_key(reservation.model)
-        # For FAILED_CALL_SHARE: what failed calls have booked, and whether
-        # this model's last call failed.
+        # For FAILED_CALL_SHARE: what failed calls have booked, in all and by
+        # rest group, and whether this model's last call failed.
         rested_as = rest_key(reservation.model, reservation.purpose)
         self._calls_in_flight[rested_as] = max(0, self._calls_in_flight.get(rested_as, 0) - 1)
         if outcome.startswith("failed"):
             self.failed_this_run += cap_basis
+            group = rest_group(reservation.purpose)
+            self._failed_this_run_by_group[group] = self._failed_this_run_by_group.get(group, ZERO) + cap_basis
             self._last_failed_at[rested_as] = self.clock()
         else:
             self._last_failed_at.pop(rested_as, None)

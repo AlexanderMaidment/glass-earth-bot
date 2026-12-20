@@ -242,7 +242,11 @@ back in two steps (`FAILED_CALL_SHARE` in `spend.py`):
   the next UTC day.
 
 A model that is answering is never rested, so the most failed calls can book
-in a day is half the cap plus one more failed call for each model. The run
+in a day is half the cap plus one more failed call for each model. With
+parity on (`GLASS_EARTH_PARITY`, off by default), its draws are rested apart
+from every other call: by their own last calls and by what failed draws have
+booked, so failed draws never rest today's single call (Alex's ruling 33 of
+20 Dec 2026). Failed draws may then book another half of the cap. The run
 raises the error-level alert `model_rested` for each model it had to refuse,
 once a day for each of the two steps. The research model has no fallback:
 while it is rested its questions fail, at no cost, and are tried again by the

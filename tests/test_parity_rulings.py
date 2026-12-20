@@ -271,6 +271,66 @@ class Ruling33OwnRestTests(ParityTestCase):
         self.assertTrue(meter.is_failing(LUNA))
         self.assertFalse(meter.is_failing(LUNA, parity.FORECASTER_PURPOSE))
 
+    def test_ruling_33_failed_draws_then_one_failed_single_call_leave_the_single_call_free(self):
+        # (rule) "a failed draw never pauses the live single call". Failed draws book US$1.00, a quarter of
+        # the US$4.00 cap, then one single call fails: the single call is as free as after that one failure
+        # alone. Failed calls are counted by rest group (spend.rest_group), in the run and from the log.
+        meter = self.meter("4.00")
+        for _ in range(4):
+            self.book_failed(meter, OPUS, parity.FORECASTER_PURPOSE)
+        self.book_failed(meter, OPUS, "forecaster", "0.01")
+        self.assertFalse(self.refused(meter, OPUS, "forecaster"))
+        self.assertTrue(self.refused(meter, OPUS, parity.FORECASTER_PURPOSE))
+        self.assertEqual(meter.failed_today, Decimal("1.01"))
+        self.assertEqual(
+            (meter.failed_today_in(parity.FORECASTER_PURPOSE), meter.failed_today_in("forecaster"), meter.failed_today_in()),
+            (Decimal("1.00"), Decimal("0.01"), Decimal("0.01")),
+        )
+        fresh = self.meter("4.00")
+        self.assertFalse(self.refused(fresh, OPUS, "forecaster"))
+        self.assertTrue(self.refused(fresh, OPUS, parity.FORECASTER_PURPOSE))
+        self.assertEqual(
+            (fresh.failed_today, fresh.failed_today_in(parity.FORECASTER_PURPOSE), fresh.failed_today_in("forecaster")),
+            (Decimal("1.01"), Decimal("1.00"), Decimal("0.01")),
+        )
+
+    def test_ruling_33_failed_single_calls_then_one_failed_draw_leave_the_draws_free(self):
+        meter = self.meter("4.00")
+        for _ in range(4):
+            self.book_failed(meter, OPUS, "forecaster")
+        self.book_failed(meter, OPUS, parity.FORECASTER_PURPOSE, "0.01")
+        self.assertFalse(self.refused(meter, OPUS, parity.FORECASTER_PURPOSE))
+        self.assertTrue(self.refused(meter, OPUS, "forecaster"))
+        fresh = self.meter("4.00")
+        self.assertFalse(self.refused(fresh, OPUS, parity.FORECASTER_PURPOSE))
+        self.assertTrue(self.refused(fresh, OPUS, "forecaster"))
+
+    def test_ruling_33_each_rest_group_is_rested_for_the_day_by_its_own_failed_calls_only(self):
+        # Single calls book a quarter of the cap, a draw half: the draws are rested until the next UTC day
+        # (FAILED_CALL_LIMIT_SHARE), and the single call for now, as by its own quarter alone.
+        meter = self.meter("4.00")
+        for _ in range(4):
+            self.book_failed(meter, OPUS, "forecaster")
+        self.book_failed(meter, OPUS, parity.FORECASTER_PURPOSE, "2.00")
+        self.assertEqual(meter.rest_state(OPUS, "forecaster"), spend.RESTED_FOR_NOW)
+        self.assertEqual(meter.rest_state(OPUS, parity.FORECASTER_PURPOSE), spend.RESTED_FOR_THE_DAY)
+        with self.assertRaisesRegex(ModelRested, r"failed parity_forecaster calls have booked US\$2\.0000 "):
+            meter.ensure_affordable(Decimal("0.25"), OPUS, parity.FORECASTER_PURPOSE)
+        with self.assertRaisesRegex(ModelRested, r"failed calls other than parity_forecaster have booked US\$1\.0000 "):
+            meter.ensure_affordable(Decimal("0.25"), OPUS, "forecaster")
+
+    def test_ruling_33_the_next_utc_day_starts_each_rest_group_afresh(self):
+        moment = [NOW.replace(hour=23, minute=30)]
+        meter = self.make_meter(cap="4.00", reserve="0", clock=lambda: moment[0])
+        for _ in range(4):
+            self.book_failed(meter, OPUS, parity.FORECASTER_PURPOSE)
+        self.assertTrue(self.refused(meter, OPUS, parity.FORECASTER_PURPOSE))
+        # 00:30 UTC the next day, in the same run: one failed draw is all the day has.
+        moment[0] += timedelta(hours=1)
+        self.book_failed(meter, OPUS, parity.FORECASTER_PURPOSE)
+        self.assertFalse(self.refused(meter, OPUS, parity.FORECASTER_PURPOSE))
+        self.assertEqual((meter.failed_today, meter.failed_today_in(parity.FORECASTER_PURPOSE)), (Decimal("0.25"), Decimal("0.25")))
+
     def test_ruling_33_the_next_run_reads_the_draws_rest_apart_from_the_spend_log(self):
         meter = self.meter("4.00")
         for _ in range(4):
@@ -281,18 +341,22 @@ class Ruling33OwnRestTests(ParityTestCase):
         self.assertTrue(self.refused(fresh, OPUS, parity.FORECASTER_PURPOSE))
 
     def test_ruling_33_draws_that_fail_leave_the_live_single_call_to_the_same_model_free(self):
-        # Failed calls of another model have booked US$15.00 of the US$50.00 cap today, past a quarter.
-        # Every draw fails. The draws are then rested (the retry round is refused), and today's single
-        # call to the same model, opus-5.5, still goes through: no rest, no fallback forecaster.
+        # Failed draws to opus-5.5 have booked US$12.00 of the US$50.00 cap today, just under a quarter,
+        # and today's single call to opus-5.5 failed half an hour ago (US$0.25). Every draw fails: the
+        # draws' own failed calls pass a quarter, so the draws are rested (the retry round is refused).
+        # Today's single call still goes through: no rest, no fallback forecaster. With one count for
+        # every failed call it was rested here too, and the question went to the fallback forecaster.
+        failed = {
+            "event": "model_call", "utc_day": TODAY, "run_mode": "tournament", "dry_run": False,
+            "question_id": 5000, "model": "anthropic/claude-opus-5.5", "web_search": False,
+            "outcome": "failed (SyntheticOutage)", "cost_usd": "Unknown", "synthetic_history": True,
+        }
         write_history(
             [
-                {
-                    "event": "model_call", "utc_day": TODAY, "run_mode": "tournament", "dry_run": False,
-                    "question_id": 5000, "purpose": "researcher", "model": "anthropic/claude-fable-5.2",
-                    "web_search": False, "outcome": "failed (SyntheticOutage)", "cost_usd": "Unknown",
-                    "worst_case_usd": "15.00", "cap_basis_usd": "15.00", "recorded_at_utc": "2026-12-21T08:00:00Z",
-                    "synthetic_history": True,
-                }
+                {**failed, "purpose": parity.FORECASTER_PURPOSE, "worst_case_usd": "12.00", "cap_basis_usd": "12.00",
+                 "recorded_at_utc": "2026-12-21T07:00:00Z"},
+                {**failed, "purpose": "forecaster", "worst_case_usd": "0.25", "cap_basis_usd": "0.25",
+                 "recorded_at_utc": "2026-12-21T08:30:00Z"},
             ]
         )
         self.fakes.draw_answers = {n: RuntimeError("SYNTHETIC outage") for n in range(1, 20)}

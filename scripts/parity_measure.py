@@ -34,9 +34,9 @@ Hard limits, in code (rule):
 - the meter refuses any call that could take what is booked under LABEL,
   with what is in flight, past the limit (MeasureMeter). Its daily cap is the
   limit too, and it counts every line of the UTC day in that log. With that
-  cap the draws are rested when their last call failed and failed calls have
-  booked 25% of it, as the bot rests a model (spend.FAILED_CALL_SHARE); a
-  rest stops the run.
+  cap the draws are rested when their last call failed and failed draws have
+  booked 25% of it, as the bot rests its draws (spend.FAILED_CALL_SHARE,
+  spend.rest_group); a rest stops the run.
 
 Without --paid every model is a fake (tests/support.py: no network, no
 money) and the spend log goes beside --out. With --paid the calls are real:
