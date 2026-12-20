@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Any, Callable, Literal, Sequence
+from typing import Any, Awaitable, Callable, Literal, Sequence
 
 import dotenv
 
@@ -98,6 +98,7 @@ from ledger import (
 from metered_llm import CONNECTION_RETRY_WAITS, AnswerWatch, MeteredLlm
 from option_parsing import (
     RawPredictedOptionList,
+    agreed_reading,
     option_list_from_raw,
     refuse_flat_options,
 )
@@ -2518,8 +2519,15 @@ class GlassEarthBot(ForecastBot):
         tries once more when the first fails (L4), so a parse failure asks the
         forecaster again only when both labs fail.
         """
+        return await self._parse_with(lambda model: structure_output(*args, model=model, **kwargs))
+
+    async def _parse_with(self, parse: Callable[[GeneralLlm], Awaitable[Any]]) -> Any:
+        """
+        parse(model) with the parser, and with the second lab on (L4), with
+        its parser too when the first fails.
+        """
         try:
-            return await structure_output(*args, model=self.get_llm("parser", "llm"), **kwargs)
+            return await parse(self.get_llm("parser", "llm"))
         except Exception as error:
             second = self._second_parser
             if second is None or _caused_by(error, SpendCapReached):
@@ -2532,7 +2540,7 @@ class GlassEarthBot(ForecastBot):
                 url=tag.url if tag is not None else None,
                 detail=f"parsing failed ({type(error).__name__}); {second.model} stands in",
             )
-            return await structure_output(*args, model=second, **kwargs)
+            return await parse(second)
 
     async def run_research(self, question: MetaculusQuestion) -> str:
         async with self._concurrency_limiter:
@@ -2750,17 +2758,31 @@ class GlassEarthBot(ForecastBot):
         # the names and the sum itself (option_parsing.py). Asking it for a
         # PredictedOptionList instead fails every try when the final lines sum
         # to, say, 98%, and the question then gets no forecast at all.
-        raw_option_list: RawPredictedOptionList = await self._structured(
-            text_to_structure=reasoning,
-            output_type=RawPredictedOptionList,
-            num_validation_samples=self._structure_output_validation_samples,
-            additional_instructions=parsing_instructions,
-        )
-        # Nothing parsable, samples that disagree, names or a sum beyond
-        # repair, or every option the same: the try fails (a ValueError), and
-        # the question is asked again or goes to the fallback forecaster.
-        # After the last try it gets no forecast and an alert: no default
-        # answer is ever sent (L3).
+        # The parser reads the answer _structure_output_validation_samples
+        # times (2), from the same prompt, and the bot compares the readings
+        # by the forecast each gives (agreed_reading). structure_output
+        # compares them as written, so one answer read once in percentages and
+        # once in fractions failed the try: one of three possible causes of
+        # question 47348's failed tries on 14 December 2026 (which one is not
+        # known). With the second lab on, its parser reads again when these fail.
+        async def read_and_compare(model: GeneralLlm) -> RawPredictedOptionList:
+            readings = [
+                await structure_output(
+                    text_to_structure=reasoning,
+                    output_type=RawPredictedOptionList,
+                    model=model,
+                    additional_instructions=parsing_instructions,
+                )
+                for _ in range(self._structure_output_validation_samples)
+            ]
+            return agreed_reading(question.options, readings)
+
+        raw_option_list: RawPredictedOptionList = await self._parse_with(read_and_compare)
+        # Nothing parsable, readings that give different forecasts, names or
+        # a sum beyond repair, or every option the same: the try fails (a
+        # ValueError), and the question is asked again or goes to the fallback
+        # forecaster. After the last try it gets no forecast and an alert: no
+        # default answer is ever sent (L3).
         predicted_option_list = refuse_flat_options(
             option_list_from_raw(question.options, raw_option_list)
         )

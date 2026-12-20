@@ -10,6 +10,11 @@ same way, the ValueError ends the question, and it gets no forecast at all
 (Metaculus question 46579, 8 November 2026). So the parser is asked for the
 unchecked list below, and the bot checks the names and the sum itself.
 
+The parser reads each answer twice, as a check, and the bot compares the two
+readings by the forecast each gives (agreed_reading), not as written: one
+answer read once in percentages and once in fractions, or with an option name
+written two ways, is one reading, not a failed try.
+
 No default answer is built here (L3). A list that cannot be read is a
 failed try: the question is asked again, then the fallback forecaster
 answers, and with nothing usable after that the question gets no forecast
@@ -41,6 +46,12 @@ SUM_TOLERANCE = 0.10
 # Probabilities closer than this count as the same, for the flat-answer check.
 FLAT_TOLERANCE = 1e-6
 
+# Forecasts closer than this, option by option, are the same forecast, for
+# the parser's two readings of one answer. Read, a list in percentages and
+# the same list in fractions differ by floating point rounding alone: 27.3 /
+# 100 is 0.27299999999999996.
+SAME_FORECAST_TOLERANCE = 1e-9
+
 
 class FlatAnswer(ValueError):
     """
@@ -66,22 +77,12 @@ def option_key(name: str) -> str:
     return re.sub(r"[^0-9a-z]+", "", name.casefold())
 
 
-def option_list_from_raw(
+def _values_by_option(
     options: Sequence[str], raw: RawPredictedOptionList
-) -> PredictedOptionList:
+) -> tuple[dict[str, float], list[str]]:
     """
-    The question's options, in its order, with the probabilities the parser
-    read for them, floored and rescaled by the multiple choice guardrail.
-
-    A parsed name matches an option exactly, or by option_key, so "blue",
-    "Blue." and " BLUE " all name the option "Blue"; when two options share a
-    key, only exact names match. A name given more than once keeps its last
-    value, since the final answer comes last. Options the parser left out get
-    0, which the guardrail raises to its floor. Values summing to about 100
-    are percentages and are divided by 100.
-
-    Raises ValueError when no parsed name is one of the options, or when the
-    matched probabilities sum outside 1 +/- SUM_TOLERANCE.
+    The probabilities read, by the option each name matches (see
+    option_list_from_raw), and the names read that match no option.
     """
     exact = {option: option for option in options}
     keys = [option_key(option) for option in options]
@@ -99,12 +100,46 @@ def option_list_from_raw(
             unmatched.append(item.option_name)
             continue
         values[option] = item.probability
+    return values, unmatched
+
+
+def option_list_from_raw(
+    options: Sequence[str], raw: RawPredictedOptionList
+) -> PredictedOptionList:
+    """
+    The question's options, in its order, with the probabilities the parser
+    read for them, floored and rescaled by the multiple choice guardrail.
+
+    A parsed name matches an option exactly, or by option_key, so "blue",
+    "Blue." and " BLUE " all name the option "Blue"; when two options share a
+    key, only exact names match. A name given more than once keeps its last
+    value, since the final answer comes last. Options the parser left out get
+    0, which the guardrail raises to its floor. Values summing to about 100
+    are percentages and are divided by 100.
+
+    Values read as fractions can hold no value above 1 + SUM_TOLERANCE: only a
+    percentage is that large. Such a list is in percentages with most of it on
+    names that are no option, as [Shade A 1, Other 99], and read as fractions
+    the options would get far more than the answer gave them (Alex's answer 2
+    of 20 December 2026). Or it names an option twice, first in percentages
+    and last in fractions, as [Shade A 30, Shade B 70, Shade A 0.4, Shade B
+    0.6], and does not show which notation holds the final answer: read by
+    its last values, it gives the base rates when they come last. That is
+    refused too (the FUP review of 20 December 2026: his answer 2 applied to a
+    form he was not asked about).
+
+    Raises ValueError when no parsed name is one of the options, when the
+    matched probabilities sum outside 1 +/- SUM_TOLERANCE, or when they are
+    read as fractions and a value read is above 1 + SUM_TOLERANCE.
+    """
+    values, unmatched = _values_by_option(options, raw)
     if unmatched:
         logger.warning(f"Parsed names that are not options, dropped: {unmatched}")
     if not values:
         raise ValueError("None of the parsed names is one of the question's options")
     total = sum(values.values())
-    if abs(total - 100) <= 100 * SUM_TOLERANCE:
+    in_percentages = abs(total - 100) <= 100 * SUM_TOLERANCE
+    if in_percentages:
         values = {option: value / 100 for option, value in values.items()}
         total /= 100
     if abs(total - 1) > SUM_TOLERANCE:
@@ -112,10 +147,81 @@ def option_list_from_raw(
             f"The parsed probabilities sum to {total:.4f}, "
             f"more than {SUM_TOLERANCE} away from 1"
         )
+    if not in_percentages and any(item.probability > 1 + SUM_TOLERANCE for item in raw.predicted_options):
+        raise ValueError(
+            f"A value read is above {1 + SUM_TOLERANCE:g}, so the list is in percentages, but the "
+            f"options' values sum to {total:.4f}: read as fractions, the options would get far "
+            "more than the answer gave them"
+        )
     missing = [option for option in options if option not in values]
     if missing:
         logger.warning(f"Options the parser left out, given 0 before the floor: {missing}")
     return guard_option_list(options, [values.get(option, 0.0) for option in options])
+
+
+def agreed_reading(
+    options: Sequence[str], readings: Sequence[RawPredictedOptionList]
+) -> RawPredictedOptionList:
+    """
+    The first of the parser's readings of one answer, when the readings agree.
+
+    The parser reads each answer twice, as a check. forecasting-tools'
+    structure_output compares the readings as written and fails the try when
+    they differ. But the bot reads a list in percentages or in fractions, and a
+    name without case, spaces or punctuation (option_list_from_raw). So one
+    answer read once as 46 and once as 0.46, or once as "Blue" and once as
+    "blue.", failed every such try, though both readings give the same
+    forecast: the known limit of the parser fix of 9 November 2026. That check
+    is one of three places that can raise the plain ValueError with which
+    question 47348 failed all its tries on 14 December 2026; a public log shows
+    only an error's type, so which one it was there is not known.
+
+    Here the readings agree when they are equal as written, as before; or
+    when every name in each of them is one of the options and each gives the
+    same forecast. A name that is no option is not trusted to agree: it can
+    hold most of a list in percentages, and option_list_from_raw then reads the
+    options' small share as fractions. Nor is a reading that names an option
+    more than once: it can hold the final answer and the base rates under the
+    same names, and its last values, the ones read, are the final answer only
+    when the parser listed them last. Raises ValueError when the readings do
+    not agree, so the try fails as before. Readings equal as written are not
+    read here: the caller reads the first, and refuses it as before when it
+    cannot be read.
+    """
+    first = readings[0]
+    if all(reading == first for reading in readings[1:]):
+        return first
+    forecasts = []
+    for reading in readings:
+        values, unmatched = _values_by_option(options, reading)
+        if unmatched or not values:
+            raise ValueError(
+                "The parser's readings differ, and one holds no option or a name "
+                f"that is no option: {[r.model_dump() for r in readings]}"
+            )
+        if len(values) < len(reading.predicted_options):
+            # Every name is an option here, so fewer options than names means
+            # one option named twice (Alex's answer 2 of 20 December 2026,
+            # applied to a case he was not asked about).
+            raise ValueError(
+                "The parser's readings differ, and one names an option more than once: "
+                f"{[r.model_dump() for r in readings]}"
+            )
+        try:
+            forecasts.append(option_list_from_raw(options, reading))
+        except ValueError as error:
+            raise ValueError(f"The parser's readings differ, and one cannot be read: {error}") from error
+    for forecast in forecasts[1:]:
+        if any(
+            abs(one.probability - other.probability) > SAME_FORECAST_TOLERANCE
+            for one, other in zip(forecasts[0].predicted_options, forecast.predicted_options)
+        ):
+            raise ValueError(
+                "The parser's readings give different forecasts: "
+                f"{[r.model_dump() for r in readings]}"
+            )
+    logger.info("The parser's readings differ as written and give the same forecast: read as one")
+    return first
 
 
 def refuse_flat_options(option_list: PredictedOptionList) -> PredictedOptionList:
