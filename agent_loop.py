@@ -66,6 +66,7 @@ from forecasting_tools import (
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 
 import main
+import parity
 import routing
 from ledger import payload_for
 from metered_llm import MeteredLlm, is_dropped_connection
@@ -1596,6 +1597,9 @@ class ShadowForecaster(main.GlassEarthBot):
             clock=clock,
             parallel_questions=parallel,
             max_failed_runs=None,
+            # Parity off and no AskNews source (parity.py, asknews_source.py), whatever the environment says.
+            parity_settings=parity.ParitySettings(),
+            asknews=None,
             publish_reports_to_metaculus=False,
             metaculus_client=NoPostClient(),
         )
