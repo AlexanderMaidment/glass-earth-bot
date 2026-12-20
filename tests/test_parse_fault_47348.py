@@ -60,6 +60,8 @@ IN_PERCENTAGES, IN_FRACTIONS = SHAPES["one_answer_in_two_notations"]["parser_rea
 AS_NAMED, NAMED_ANOTHER_WAY = SHAPES["one_answer_with_names_written_two_ways"]["parser_readings"]
 # What those readings say, in the options' order.
 SHARES = [0.46, 0.273, 0.145, 0.086, 0.036]
+# SYNTHETIC base rates, stated before the final answer, in the options' order.
+BASE_RATES = [0.3, 0.3, 0.2, 0.1, 0.1]
 # The tries one forecast gets: its own model's, then the fallback forecaster's.
 # On 14 December that was 3, and 11 model calls for a question whose every
 # try failed after its two parser calls.
@@ -359,6 +361,28 @@ class AgreedReading(unittest.TestCase):
                 self.assert_refused(in_percentages, other)
                 self.assert_refused(other, in_percentages)
 
+    def test_readings_that_differ_where_one_names_an_option_twice_are_refused(self):
+        # The checker's note: one reading gives the final answer and then the
+        # base rates under the same names, the other the base rates only. Read
+        # by its last values the first gives the base rates, so the two gave
+        # one forecast, and the base rates were posted (measured at 12f6c0e;
+        # at 78e26fe structure_output refused the pair). This applies Alex's
+        # answer 2 of 20 December 2026 to a case he was not asked about.
+        final, base = list(zip(OPTIONS, SHARES)), list(zip(OPTIONS, BASE_RATES))
+        pairs = {
+            "the final answer, then the base rates": (rows(final + base), rows(base)),
+            # In the text's order the last values are the final answer, but a
+            # reading that lists both does not show which it lists last.
+            "the base rates, then the final answer": (rows(base + final), rows(final)),
+        }
+        for what, (twice, once) in pairs.items():
+            for readings in ((twice, once), (once, twice)):
+                with self.subTest(what=what, first=values_of(read(readings[0]))):
+                    with self.assertRaisesRegex(
+                        ValueError, "^The parser's readings differ, and one names an option more than once"
+                    ):
+                        self.agreed(*readings)
+
     def test_readings_a_little_apart_are_refused(self):
         # The same forecast is the same to 1e-9, option by option
         # (SAME_FORECAST_TOLERANCE). Here Shade B gains what Shade C loses,
@@ -556,6 +580,22 @@ class InsideTheBot(OfflineTestCase):
             )
         self.assertEqual(self.metaculus.forecasts(), [])
         self.assert_fails_as_question_47348_did(report, "ValueError", "option_list_from_raw")
+
+    def test_the_final_answer_then_the_base_rates_against_the_base_rates_alone_is_not_posted(self):
+        # The checker's note, through the bot with publish on: every try's two
+        # readings are refused, and nothing is posted. This applies Alex's
+        # answer 2 of 20 December 2026 to a case he was not asked about.
+        final, base = list(zip(OPTIONS, SHARES)), list(zip(OPTIONS, BASE_RATES))
+        answer = [
+            "Reference class and base rate: SYNTHETIC. Base rates: Shade A 30%, Shade B 30%, "
+            "Shade C 20%, Shade D 10%, Shade E 10%.",
+            "Current evidence: SYNTHETIC.",
+            "Adjusted forecast:",
+        ] + [f"{name}: {share:.1%}" for name, share in final]
+        with self.assertLogs("main", level="INFO"):
+            report = self.forecast_with(answer, [rows(final + base), rows(base)], publish=True)
+        self.assertEqual(self.metaculus.forecasts(), [])
+        self.assert_fails_as_question_47348_did(report, "ValueError", "agreed_reading")
 
     def test_two_readings_that_differ_get_no_forecast(self):
         # Refused by agreed_reading now, where structure_output refused them
