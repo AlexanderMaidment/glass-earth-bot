@@ -345,9 +345,10 @@ class AgreedReading(unittest.TestCase):
 
     def test_percentages_mostly_on_a_name_that_is_no_option_are_refused(self):
         # Read on its own, a list in percentages with 99 on a name that is no
-        # option and 1 on an option is read as fractions, so the option gets
-        # the whole forecast (option_list_from_raw, unchanged; measured at
-        # 78e26fe). Two readings of such an answer never agree here, in two
+        # option and 1 on an option was read as fractions, so the option got
+        # the whole forecast (measured at 78e26fe). option_list_from_raw now
+        # refuses it (AListInPercentagesMostlyOnANameThatIsNoOption). Two
+        # readings of such an answer never agree here either, in two
         # notations or with a name written another way.
         in_percentages = rows([("Shade A", 1), ("Shade Z", 99)])
         for other in (

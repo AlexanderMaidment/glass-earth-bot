@@ -117,8 +117,15 @@ def option_list_from_raw(
     0, which the guardrail raises to its floor. Values summing to about 100
     are percentages and are divided by 100.
 
-    Raises ValueError when no parsed name is one of the options, or when the
-    matched probabilities sum outside 1 +/- SUM_TOLERANCE.
+    Values read as fractions can hold no value above 1 + SUM_TOLERANCE: only a
+    percentage is that large. Such a list is in percentages with most of it on
+    names that are no option, as [Shade A 1, Other 99], and read as fractions
+    the options would get far more than the answer gave them (Alex's answer 2
+    of 20 December 2026).
+
+    Raises ValueError when no parsed name is one of the options, when the
+    matched probabilities sum outside 1 +/- SUM_TOLERANCE, or when they are
+    read as fractions and a value read is above 1 + SUM_TOLERANCE.
     """
     values, unmatched = _values_by_option(options, raw)
     if unmatched:
@@ -126,13 +133,20 @@ def option_list_from_raw(
     if not values:
         raise ValueError("None of the parsed names is one of the question's options")
     total = sum(values.values())
-    if abs(total - 100) <= 100 * SUM_TOLERANCE:
+    in_percentages = abs(total - 100) <= 100 * SUM_TOLERANCE
+    if in_percentages:
         values = {option: value / 100 for option, value in values.items()}
         total /= 100
     if abs(total - 1) > SUM_TOLERANCE:
         raise ValueError(
             f"The parsed probabilities sum to {total:.4f}, "
             f"more than {SUM_TOLERANCE} away from 1"
+        )
+    if not in_percentages and any(item.probability > 1 + SUM_TOLERANCE for item in raw.predicted_options):
+        raise ValueError(
+            f"A value read is above {1 + SUM_TOLERANCE:g}, so the list is in percentages, but the "
+            f"options' values sum to {total:.4f}: read as fractions, the options would get far "
+            "more than the answer gave them"
         )
     missing = [option for option in options if option not in values]
     if missing:
