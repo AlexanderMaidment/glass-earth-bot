@@ -321,6 +321,75 @@ class SourceTests(AskNewsTestCase):
             self.assertNotIn(secret, seen)
         self.assertIn("RuntimeError", seen)
 
+    def test_the_api_key_is_in_no_repr_no_log_line_and_no_spend_line(self):
+        api_key = "synthetic-asknews-api-key-77c1"
+        self.assertNotIn(api_key, repr(Credentials(api_key=api_key)))
+        # A run's source, its key from the environment, and a failure whose message repeats the key.
+        self.set_env(GLASS_EARTH_ASKNEWS="true", ASKNEWS_API_KEY=api_key)
+        real, asknews_source._sdk_for = asknews_source._sdk_for, self.factory
+        self.addCleanup(setattr, asknews_source, "_sdk_for", real)
+        self.news.script = {1: RuntimeError(f"SYNTHETIC failure with {api_key}")}
+        settings = asknews_source.settings_from_env()
+        source = asknews_source.build(settings, self.make_meter(cap="5.00", reserve="0"))
+        with self.assertLogs(level=logging.DEBUG) as logs:
+            self.run_all(source.add_to("SYNTHETIC research.", "SYNTHETIC query"))
+        [given] = self.given
+        self.assertEqual(given.api_key, api_key)
+        seen = "\n".join(
+            [*logs.output, repr(source), repr(source._credentials), str(source._credentials), repr(vars(source)), settings.describe()]
+            + [str(line) for line in self.read_jsonl("forecasts/spend.jsonl")]
+        )
+        self.assertNotIn(api_key, seen)
+        self.assertIn("RuntimeError", seen)
+
+    def test_a_failure_after_the_searches_is_logged_by_its_type_only(self):
+        class Unprintable:
+            def __str__(self) -> str:
+                raise RuntimeError(f"SYNTHETIC field holding {SECRET}")
+
+        self.news.script = {1: [article(1, 1, summary=Unprintable())]}
+        with self.assertLogs("asknews_source", level=logging.WARNING) as logs:
+            [research] = self.run_all(self.source().add_to("SYNTHETIC research.", "SYNTHETIC query"))
+        self.assertEqual(research, "SYNTHETIC research.")
+        self.assertEqual(len(self.news.calls), 2)
+        self.assertNotIn(SECRET, "\n".join(logs.output))
+        self.assertIn("(RuntimeError)", "\n".join(logs.output))
+
+    def test_the_most_tokens_cover_the_longest_articles_add_to_can_add(self):
+        from spend import estimate_tokens
+
+        first = article(1, 1)
+        head = f"**{first['eng_title']}** (2026-12-20, {first['article_url']})\n"
+        self.news.script = {1: [article(1, 1, summary="x" * (asknews_source.MAX_CHARS - len(head)))], 2: []}
+        [research] = self.run_all(self.source().add_to("", "SYNTHETIC query"))
+        # The articles reach their limit, so this is the longest text add_to adds.
+        self.assertEqual(len(research.removeprefix(f"\n\n{HEADING}\n")), asknews_source.MAX_CHARS)
+        for before in ("", "S", "SY"):
+            added = estimate_tokens(before + research) - estimate_tokens(before)
+            self.assertLessEqual(added, asknews_source.most_tokens(), repr(before))
+
+    def test_a_question_with_exactly_the_longest_wait_ahead_of_it_still_searches(self):
+        # 10 searches ahead at 12 seconds each is 120 seconds: the limit, not past it.
+        source = self.source()
+        self.assertEqual((source.gap_s, source.max_wait_s), (12.0, 120.0))
+        source._queued = 10
+        [research] = self.run_all(source.add_to("SYNTHETIC research A.", "SYNTHETIC query A"))
+        self.assertIn(HEADING, research)
+        self.assertEqual(len(self.news.calls), 2)
+        # One more ahead is past the limit: that question goes without.
+        source._queued = 11
+        [later] = self.run_all(source.add_to("SYNTHETIC research B.", "SYNTHETIC query B"))
+        self.assertEqual(later, "SYNTHETIC research B.")
+        self.assertEqual(len(self.news.calls), 2)
+
+    def test_a_call_at_a_set_price_is_never_booked_as_failed(self):
+        meter = self.make_meter(cap="5.00", reserve="0")
+        reservation = meter.reserve_call(Decimal("0.02"), MODEL, PURPOSE)
+        with self.assertRaises(ValueError):
+            meter.settle_at_price(reservation, Decimal("0.02"), outcome="failed (RuntimeError)")
+        self.assertEqual(self.lines(), [])
+        self.assertFalse(meter.is_failing(MODEL))
+
     def test_each_search_is_booked_under_asknews_and_the_daily_cap_counts_it(self):
         source = self.source(price="0.02")
         self.run_all(source.add_to("SYNTHETIC research.", "SYNTHETIC query"))
