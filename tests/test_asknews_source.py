@@ -166,6 +166,14 @@ class SettingsTests(AskNewsTestCase):
         # With the switch off the price is not read, so a value left there cannot stop a run.
         self.assertFalse(asknews_source.settings_from_env({"GLASS_EARTH_ASKNEWS_USD_PER_CALL": "nonsense"}).on)
 
+    def test_a_price_set_to_zero_is_taken_as_zero(self):
+        # Zero or more: an explicit zero never stops a run.
+        on = {"GLASS_EARTH_ASKNEWS": "true", "ASKNEWS_API_KEY": SECRET}
+        for raw in ("0", "0.00"):
+            with self.subTest(raw=raw):
+                settings = asknews_source.settings_from_env({**on, "GLASS_EARTH_ASKNEWS_USD_PER_CALL": raw})
+                self.assertEqual((settings.on, settings.price_usd), (True, Decimal("0")))
+
     def test_an_unusable_setting_stops_the_run_before_anything_is_fetched_or_spent(self):
         import main
 
@@ -234,6 +242,22 @@ class SourceTests(AskNewsTestCase):
         self.assertLessEqual(len(added) / 3, asknews_source.most_tokens())
         self.assertGreater(research.count("SYNTHETIC headline 2."), 3)
 
+    def test_an_address_on_metaculus_is_left_out_whatever_its_case(self):
+        articles = [
+            {"article_url": "https://www.Metaculus.com/questions/1/", "eng_title": "T", "summary": "s"},
+            {"article_url": "https://METACULUS.COM/questions/2/", "eng_title": "T", "summary": "s"},
+        ]
+        self.assertEqual(asknews_source.format_articles(articles), "")
+
+    def test_the_articles_and_the_lines_between_them_stay_within_the_limit(self):
+        # Each article's text is 25 characters, and a blank line (2 characters) parts it from the next.
+        articles = [{"article_url": f"u{k}", "eng_title": "T", "summary": "ab", "pub_date": "2026-12-20"} for k in range(1, 9)]
+        self.assertEqual(len(asknews_source.format_articles(articles[:1])), 25)
+        text = asknews_source.format_articles(articles, limit=100)
+        # Three fit with the two blank lines between them (79 characters); a fourth would make 106.
+        self.assertLessEqual(len(text), 100)
+        self.assertEqual(len(text), 79)
+
     def test_no_articles_leaves_the_research_as_it_was(self):
         self.news.script = {1: [], 2: []}
         [research] = self.run_all(self.source().add_to("SYNTHETIC research.", "SYNTHETIC query"))
@@ -275,6 +299,15 @@ class SourceTests(AskNewsTestCase):
         self.assertEqual(len(self.news.calls), 3)
         self.assertIn("SYNTHETIC headline 2.1", research)
         self.assertIn("SYNTHETIC headline 3.1", research)
+
+    def test_a_rate_limit_wrapped_in_another_error_still_gets_its_second_try(self):
+        wrapped = RuntimeError("SYNTHETIC: the search failed")
+        wrapped.__cause__ = RateLimitExceededError("SYNTHETIC 429")
+        self.news.script = {1: wrapped}
+        [research] = self.run_all(self.source().add_to("SYNTHETIC research.", "SYNTHETIC query"))
+        self.assertEqual(len(self.news.calls), 3)
+        self.assertIn(HEADING, research)
+        self.assertIn("SYNTHETIC headline 2.1", research)
 
     def test_any_failure_leaves_the_question_its_research_and_never_raises(self):
         for failure in (RuntimeError("SYNTHETIC outage"), TimeoutError(), ValueError("SYNTHETIC bad answer")):
@@ -496,6 +529,15 @@ class SourceTests(AskNewsTestCase):
         self.assertLessEqual(self.news.calls[2]["at"], 12.0)
         # A client for each loop: one loop's connections are never used in another.
         self.assertEqual(len(self.given), 2)
+
+    def test_questions_side_by_side_in_a_later_event_loop_all_get_their_articles(self):
+        # U1. A run forecasts each tournament in its own event loop. Two questions side by side in the first
+        # loop, then two in the next: the next loop has its own lock for the gap, so no search fails there.
+        source = self.source()
+        first = self.run_all(*(source.add_to(f"SYNTHETIC research {n}.", f"SYNTHETIC query {n}") for n in ("A", "B")))
+        later = self.run_all(*(source.add_to(f"SYNTHETIC research {n}.", f"SYNTHETIC query {n}") for n in ("C", "D")))
+        self.assertEqual([HEADING in research for research in first + later], [True] * 4)
+        self.assertEqual(len(self.news.calls), 8)
 
 
 class BotTests(ParityTestCase):

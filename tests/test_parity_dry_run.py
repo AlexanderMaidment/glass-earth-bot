@@ -63,6 +63,23 @@ class DryRunTests(unittest.TestCase):
         # 0.1207 a question is under the floor; the busiest day had 40.
         self.assertEqual((inputs.history.single_call_price_usd, inputs.history.busiest_day), (Decimal("0.15"), 40))
 
+    def test_the_seven_days_begin_on_the_seventh_day_before_the_day_modelled(self):
+        # Reading 6, as the bot reads the log: 2026-12-13 is the first of the 7 complete UTC days before 2026-12-20.
+        with self.spend.open("a", encoding="utf-8") as out:
+            for n in range(2):
+                line = {
+                    "event": "model_call", "utc_day": "2026-12-13", "run_mode": "tournament", "dry_run": False,
+                    "question_id": 5000 + n, "purpose": "researcher", "model": "openai/gpt-6.1-terra", "outcome": "ok",
+                    "cost_usd": "0.38", "cap_basis_usd": "0.38", "prompt_tokens": 100, "completion_tokens": 10,
+                }
+                out.write(json.dumps(line) + "\n")
+        inputs = dry.measure(self.spend)
+        self.assertEqual((inputs.day, inputs.first_day), ("2026-12-20", "2026-12-13"))
+        # The 58 questions' five calls each, and the two research calls of 2026-12-13.
+        self.assertEqual(inputs.calls_read, 58 * 5 + 2)
+        # 58 research calls at 0.08 and 2 at 0.38: a mean of 0.09.
+        self.assertEqual(inputs.cost["research"], Decimal("0.09"))
+
     def test_a_draw_costs_its_listed_price_at_todays_tokens_or_its_output_limit(self):
         inputs = dry.measure(self.spend)
         self.assertEqual(dry.call_cost(OPUS, 3000, 1300), Decimal("0.038"))

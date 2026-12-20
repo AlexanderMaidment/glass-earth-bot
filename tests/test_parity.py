@@ -14,7 +14,8 @@ import contextvars
 import io
 import json
 from collections import Counter
-from decimal import Decimal
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from unittest import mock
 
@@ -60,6 +61,25 @@ class SettingsTests(OfflineTestCase):
 
         for name in parity.HIGHEST_EFFORT:
             self.assertGreater(price_for("openrouter/" + name).completion, Decimal("0"))
+
+    def test_the_parity_models_prices_are_the_ones_read_from_openrouters_list(self):
+        # (m) OpenRouter's public model list as spend.MODEL_PRICES records it, US$ a token in and out, and
+        # gpt-6.3-astra's dearer rate from 272,000 prompt tokens. A wrong price misstates every worst case.
+        from spend import price_for
+
+        listed = {
+            "anthropic/claude-opus-5.5": (Decimal("0.000004"), Decimal("0.00002"), None, None, None),
+            "anthropic/claude-fable-5.2": (Decimal("0.000008"), Decimal("0.00004"), None, None, None),
+            "openai/gpt-6.3-astra": (Decimal("0.000008"), Decimal("0.00004"), 272000, Decimal("0.000016"), Decimal("0.00006")),
+        }
+        self.assertEqual(set(listed), set(parity.HIGHEST_EFFORT))
+        for name, values in listed.items():
+            price = price_for("openrouter/" + name)
+            self.assertEqual(
+                (price.prompt, price.completion, price.long_prompt_from_tokens, price.long_prompt, price.long_completion),
+                values,
+                name,
+            )
 
     def test_the_per_question_cap_defaults_to_80_cents(self):
         on = {parity.PARITY_ENV: "true"}
@@ -365,6 +385,24 @@ class PlanTests(OfflineTestCase):
         history = parity.read_history([Path("forecasts/spend.jsonl")], TODAY)
         self.assertEqual((history.single_call_price_usd, history.priced_questions), (Decimal("0.15"), 4))
 
+    def test_the_single_call_price_reads_what_the_cap_counted_before_what_was_paid(self):
+        # A line whose two amounts differ is priced at cap_basis_usd, what the daily cap counted, the reading
+        # that holds more back. The meter itself writes the two equal, or cost_usd "Unknown" for a failed call.
+        write_history(history_lines("2026-12-20", 1, "0.10", cap_basis_usd="0.30"))
+        history = parity.read_history([Path("forecasts/spend.jsonl")], TODAY)
+        self.assertEqual((history.single_call_price_usd, history.priced_questions), (Decimal("0.30"), 1))
+
+    def test_a_question_forecast_by_the_fallback_forecaster_alone_counts_as_forecast_and_as_done(self):
+        write_history(
+            history_lines("2026-12-20", 1, "0.20", first_id=1000, purpose="forecaster_fallback")
+            + history_lines("2026-12-20", 1, "0.20", first_id=1001)
+            + history_lines(TODAY, 1, "0.20", first_id=1002, purpose="forecaster_fallback")
+        )
+        history = parity.read_history([Path("forecasts/spend.jsonl")], TODAY)
+        self.assertEqual(
+            (history.busiest_day, history.priced_questions, history.done_today), (2, 2, frozenset({1002}))
+        )
+
     def test_reading_6_the_days_are_complete_utc_days_before_today(self):
         write_history(
             history_lines("2026-12-13", 9, "0.90")  # 8 days before: counted for the busiest day, not for the price
@@ -539,6 +577,25 @@ class DrawTests(ParityTestCase):
         self.assertEqual(note["old"], {"made": False, "why": "dropped by the plan"})
         self.assertEqual(self.fakes.of("forecast"), [])
 
+    def test_a_three_draw_plan_gets_its_one_retry_round_and_posts_the_median_of_three(self):
+        # U3: the rule's one retry holds for a three-draw plan too. Draw 2 cannot be read, so draw 4 is
+        # made, and the median of the three read is posted, not today's single call after three paid draws.
+        import main
+
+        question = binary(1)
+        worst = self.parity_bot(max_usd="5.00")._worst_case_question_cost(question, main.DEFAULT_FORECASTER)
+        bot = self.parity_bot(max_usd="5.00", cap=str(worst + Decimal("1.00")))
+        self.fakes.draw_answers = {1: yes(10), 2: UNREADABLE, 3: yes(30), 4: yes(50)}
+        self.fakes.single_answer = yes(64)
+        [report] = self.forecast(bot, [question])
+        note = self.notes()[90001]
+        self.assertEqual((note["level"], note["retried"], note["draws_read"]), (parity.LEVEL_THREE, True, 3))
+        self.assertEqual([d["outcome"] for d in note["draws"]], ["ok", "failed", "ok", "ok"])
+        self.assertEqual(len(self.fakes.of("draw")), 4)
+        self.assertEqual(note["posted"], {"source": "draws", "forecast": {"probability_yes": 0.3}})
+        self.assertEqual(report.prediction, 0.3)
+        self.assertEqual(self.fakes.of("forecast"), [])
+
 
 class SwitchPointTests(ParityTestCase):
     def test_numeric_and_discrete_keep_todays_path_with_parity_on(self):
@@ -574,6 +631,20 @@ class SwitchPointTests(ParityTestCase):
         route = bot._route_for(question)
         plan = bot._parity_plan_for(question, route, Decimal("0.30"), True, 0)
         self.assertEqual((plan.level, plan.draws, plan.extra_usd), (parity.LEVEL_SINGLE, 0, Decimal("0")))
+
+    def test_the_unposted_forecasts_worst_case_is_priced_at_its_own_model_not_the_parity_model(self):
+        import main
+
+        bot = self.parity_bot(model="anthropic/claude-fable-5.2")
+        question = binary(1)
+        route = bot._route_for(question)
+        plan = bot._parity_plan_for(question, route, Decimal("0.30"), False, 0)
+        own = route.model or main.DEFAULT_FORECASTER
+        self.assertNotEqual(own, bot.parity.model)
+        self.assertEqual(plan.old_worst_usd, bot._forecast_worst(question, own, main.FORECASTER_MAX_TOKENS))
+        self.assertEqual(plan.draw_worst_usd, bot._forecast_worst(question, bot.parity.model, main.PARITY_DRAW_MAX_TOKENS))
+        # fable-5.2 is listed at twice opus-5.5's price, so the draws' worst case is the dearer one.
+        self.assertLess(plan.old_worst_usd, plan.draw_worst_usd)
 
     def test_with_the_switch_off_no_plan_is_made_and_no_draw_model_is_built(self):
         bot = self.parity_bot(on=False)
@@ -660,6 +731,17 @@ class PairedRecordTests(ParityTestCase):
                          [f"anthropic/claude-opus-5.5 (parity draw {n})" for n in (1, 3, 4, 5)])
         self.assertIn("the median of 4 of 5 forecasts", record["combined_by"])
 
+    def test_draws_a_limit_left_unstarted_are_not_named_as_without_a_forecast(self):
+        # The per-question cap stops the draws after three, all read. Draws 4 and 5 were never asked,
+        # so no model failed to give a forecast.
+        self.fakes.costs = {"research": "0.08", "draw": "0.21"}
+        self.fakes.draw_answers = {1: yes(10), 2: yes(20), 3: yes(60)}
+        bot = self.parity_bot(publish=True)
+        self.forecast(bot, [binary(1)])
+        [record] = self.sealed_records()
+        self.assertEqual([d["outcome"] for d in record["parity"]["draws"]], ["ok", "ok", "ok", "not started", "not started"])
+        self.assertEqual(record["models_without_forecast"], [])
+
     def test_a_draw_whose_call_raises_is_noted_by_its_error_type_only(self):
         self.fakes.draw_answers = {1: yes(10), 2: RuntimeError("SYNTHETIC model words"), 3: yes(20), 4: yes(30), 5: yes(40)}
         bot = self.parity_bot(publish=True, max_usd="5.00")
@@ -679,6 +761,34 @@ class PairedRecordTests(ParityTestCase):
         self.assertEqual((old["made"], old["tries"]), (False, 3))  # today's two tries, then the fallback forecaster
         self.assertTrue(old["why"].startswith("failed ("))
         self.assertEqual(bot.alerts.counts().get("retry_used", 0), 0)
+
+    def test_a_meter_refusal_of_the_unposted_forecast_ends_its_tries(self):
+        # The daily cap or the meter's rest refuses the unposted single forecast: no later try (today's
+        # second try, the fallback forecaster) is asked for a forecast that is never posted.
+        from spend import ModelRested
+
+        for make, name in (
+            (lambda: SpendCapReached("SYNTHETIC refusal"), "daily cap"),
+            (lambda: ModelRested("SYNTHETIC rest"), "model rest"),
+        ):
+            with self.subTest(limit=name):
+                self.tearDown()
+                self.setUp()
+                bot = self.parity_bot(max_usd="5.00")
+                real = bot.meter._ensure_affordable
+
+                def refusing(amount, model, purpose, _real=real, _make=make):
+                    if purpose == parity.OLD_FORECAST_PURPOSE:
+                        raise _make()
+                    return _real(amount, model, purpose)
+
+                bot.meter._ensure_affordable = refusing
+                [report] = self.forecast(bot, [binary(1)])
+                self.assertFalse(isinstance(report, BaseException))
+                note = self.notes()[90001]
+                self.assertEqual(note["old"], {"made": False, "why": name, "tries": 1})
+                self.assertEqual(note["posted"]["source"], "draws")
+                self.assertEqual(self.calls_by_purpose()[parity.OLD_FORECAST_PURPOSE], 0)
 
 
 class CostTests(ParityTestCase):
@@ -940,6 +1050,41 @@ class ReserveTests(ParityTestCase):
         self.assertEqual(self.notes(), {})
         self.assertEqual(self.calls_by_purpose()[parity.OLD_FORECAST_PURPOSE], 0)
         self.assertEqual(bot.meter.skips, [])
+
+    def test_reading_12_holds_for_any_error_in_making_the_plan(self):
+        # U2: not only an unreadable spend log. Whatever error making the plan raises, the question takes
+        # today's path and the next question is forecast too.
+        for error in (RuntimeError, ValueError, KeyError, InvalidOperation):
+            with self.subTest(error=error.__name__):
+                self.tearDown()
+                self.setUp()
+
+                def failing(paths, day, _error=error):
+                    raise _error("SYNTHETIC: the plan cannot be made")
+
+                self.fakes.single_answer = yes(64)
+                bot = self.parity_bot()
+                with mock.patch.object(parity, "read_history", failing):
+                    reports = self.forecast(bot, [binary(1), binary(2)])
+                self.assertTrue(all(not isinstance(report, BaseException) for report in reports), reports)
+                self.assertEqual([report.prediction for report in reports], [0.64, 0.64])
+                self.assertEqual(self.fakes.of("draw"), [])
+                self.assertEqual(self.notes(), {})
+                self.assertEqual(bot.meter.skips, [])
+
+    def test_a_run_that_passes_midnight_utc_reads_the_new_days_history(self):
+        # The run starts at 23:59 UTC on 2026-12-21. The first question's draws take 70 seconds each, so
+        # the second starts on 2026-12-22. Busiest day before it: 10 (2026-12-20), none done that day yet,
+        # so 0 waiting + 10. The first question: 1 waiting + (10 - 4 done on 2026-12-21).
+        start = datetime(2026, 12, 21, 23, 59, tzinfo=timezone.utc)
+        self.now = lambda: start + timedelta(seconds=self.loop.time())
+        write_history(history_lines("2026-12-20", 10) + history_lines(TODAY, 4, first_id=3000))
+        self.fakes.seconds = {"draw": 70.0}
+        bot = self.parity_bot(cap="50.00")
+        self.forecast(bot, [binary(1), binary(2)])
+        self.assertEqual(bot.meter.day, "2026-12-22")
+        notes = self.notes()
+        self.assertEqual([notes[q]["plan"]["questions_to_come"] for q in (90001, 90002)], [7, 10])
 
     def test_draws_for_a_low_value_question_leave_the_high_value_reserve_alone(self):
         # The meter keeps US$2.00 of the US$3.00 cap for high-value questions. For the low-value question
