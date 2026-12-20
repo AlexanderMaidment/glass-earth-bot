@@ -12,6 +12,7 @@ Fakes only: no network, no real clock, no money.
 from __future__ import annotations
 
 from collections import Counter
+from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 from unittest import mock
@@ -20,7 +21,7 @@ import support  # noqa: F401  First: it blocks the network and keeps litellm on 
 
 import parity
 import spend
-from parity_fakes import TODAY, ParityTestCase, binary, history_lines, write_history, yes
+from parity_fakes import NOW, TODAY, ParityTestCase, binary, history_lines, write_history, yes
 from spend import ModelRested
 
 DAY_BEFORE = "2026-12-20"
@@ -198,7 +199,7 @@ class Ruling33OwnRestTests(ParityTestCase):
         return self.make_meter(cap=cap, reserve="0", clock=self.now)
 
     @staticmethod
-    def fail(meter, model, purpose, worst_case="0.25"):
+    def book_failed(meter, model, purpose, worst_case="0.25"):
         meter.settle_failed(meter.reserve_call(Decimal(worst_case), model, purpose), "SyntheticOutage")
 
     @staticmethod
@@ -218,12 +219,12 @@ class Ruling33OwnRestTests(ParityTestCase):
         meter = self.meter("4.00")
         # Failed draws book a quarter of the cap (FAILED_CALL_SHARE): the model's last call failed.
         for _ in range(4):
-            self.fail(meter, OPUS, parity.FORECASTER_PURPOSE)
+            self.book_failed(meter, OPUS, parity.FORECASTER_PURPOSE)
         self.assertEqual(meter.failed_today, Decimal("1.00"))
         self.assertFalse(self.refused(meter, OPUS, "forecaster"))
         self.assertTrue(self.refused(meter, OPUS, parity.FORECASTER_PURPOSE))
         # A draw's parsing calls are booked as the draw (reading 4) and rested with it.
-        self.fail(meter, LUNA, parity.FORECASTER_PURPOSE, "0.01")
+        self.book_failed(meter, LUNA, parity.FORECASTER_PURPOSE, "0.01")
         self.assertFalse(self.refused(meter, LUNA, "parser", "0.01"))
         self.assertTrue(self.refused(meter, LUNA, parity.FORECASTER_PURPOSE, "0.01"))
         self.assertEqual(
@@ -238,14 +239,30 @@ class Ruling33OwnRestTests(ParityTestCase):
     def test_ruling_33_failed_single_calls_leave_the_draws_free(self):
         meter = self.meter("4.00")
         for _ in range(4):
-            self.fail(meter, OPUS, "forecaster")
+            self.book_failed(meter, OPUS, "forecaster")
         self.assertTrue(self.refused(meter, OPUS, "forecaster"))
         self.assertFalse(self.refused(meter, OPUS, parity.FORECASTER_PURPOSE))
+
+    def test_ruling_33_a_draw_in_flight_never_holds_back_the_single_calls_retry(self):
+        # Kills mutant M18: reserve_call counting a draw in flight under the single call's rest key.
+        moment = [NOW]
+        meter = self.make_meter(cap="4.00", reserve="0", clock=lambda: moment[0])
+        for _ in range(4):
+            self.book_failed(meter, OPUS, "forecaster")
+        self.assertEqual(meter.rest_state(OPUS, "forecaster"), spend.RESTED_FOR_NOW)
+        # An hour after its last failed call the single call gets one call again.
+        moment[0] = NOW + timedelta(minutes=spend.REST_MINUTES + 1)
+        self.assertIsNone(meter.rest_state(OPUS, "forecaster"))
+        draw = meter.reserve_call(Decimal("0.25"), OPUS, parity.FORECASTER_PURPOSE)
+        # A draw in flight is the draws' own: the single call still gets its one call.
+        self.assertIsNone(meter.rest_state(OPUS, "forecaster"))
+        meter.settle_failed(draw, "SyntheticOutage")
+        self.assertIsNone(meter.rest_state(OPUS, "forecaster"))
 
     def test_ruling_33_the_next_run_reads_the_draws_rest_apart_from_the_spend_log(self):
         meter = self.meter("4.00")
         for _ in range(4):
-            self.fail(meter, OPUS, parity.FORECASTER_PURPOSE)
+            self.book_failed(meter, OPUS, parity.FORECASTER_PURPOSE)
         fresh = self.meter("4.00")
         self.assertEqual(fresh.failed_today, Decimal("1.00"))
         self.assertFalse(self.refused(fresh, OPUS, "forecaster"))
