@@ -23,7 +23,7 @@ What glass-earth-bot learns from the questions it has forecast, once they resolv
 
 ## Calibration so far
 
-From the 150 resolved questions reported so far.
+From the 153 resolved questions reported so far.
 
 Yes/no questions, by our forecast of Yes. Each bin holds forecasts from its lower edge up to, not including, its upper edge; the last one includes 100%.
 
@@ -45,14 +45,26 @@ By question type:
 | Type | Count | Mean Brier | Mean log score | Mean above uniform |
 | --- | --- | --- | --- | --- |
 | Yes/no | 48 | 0.205 | -0.594 | 0.099 |
-| Multiple choice | 21 | n/a | -1.147 | 0.468 |
-| Numeric | 44 | n/a | -4.744 | 0.436 |
+| Multiple choice | 22 | n/a | -1.140 | 0.474 |
+| Numeric | 46 | n/a | -4.746 | 0.444 |
 | Discrete | 37 | n/a | -3.661 | 0.427 |
 | Date | 0 | n/a | n/a | n/a |
 
 ## Mornings
 
 Newest first.
+
+### 20 December 2026
+
+3 newly resolved questions.
+
+| Question | Type | Outcome | Our forecast | Brier | Log score | Above uniform | Metaculus baseline | Metaculus peer |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| [Question 46210](https://www.metaculus.com/questions/46008/) | Numeric | 2.285 | 0.736% in the outcome's bin | n/a | -4.911 | 0.493 | 26.1 | 4.3 |
+| [Question 46204](https://www.metaculus.com/questions/46007/) | Numeric | -3.46 | 0.948% in the outcome's bin | n/a | -4.658 | 0.746 | 38.8 | -2.6 |
+| [Question 47292](https://www.metaculus.com/questions/47041/) | Multiple choice | option 2 of 5 | 37% on the outcome | n/a | -0.994 | 0.615 | 38.0 | -7.2 |
+
+No misses: every forecast did at least as well as a uniform one.
 
 ### 19 December 2026
 
