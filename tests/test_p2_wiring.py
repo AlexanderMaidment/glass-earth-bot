@@ -695,6 +695,27 @@ class LedgerTests(P2Case):
         for words in (TITLE, UNIT, "SYNTHETIC", "contradicts", "Percentile"):
             self.assertNotIn(words, text)
 
+    def test_a_finished_question_leaves_no_p2_note_in_the_bot(self):
+        """
+        P2's notes are dropped at the end of each question, so none can reach a later forecast of the same
+        question in the run (P2's trial merge, survivor T50 of 21 December 2026): one used, one fallen back.
+        """
+        for name, script in (("used", Script()), ("fell back", Script(first=UNITS, again=UNITS))):
+            with self.subTest(name):
+                bot = self.bot("true", ensemble=3)
+                kept = []
+                real = bot._p2_keep_note
+
+                def keep(question, note, real=real, kept=kept):
+                    kept.append(question.id_of_question)
+                    real(question, note)
+
+                bot._p2_keep_note = keep
+                self.run_one("true", script, bot=bot)
+                self.assertEqual(sorted(set(kept)), [91001])
+                self.assertIn("p2", self.sealed_records()[-1])
+                self.assertEqual(bot._p2_notes, {})
+
     def test_an_off_record_has_no_p2_field(self):
         self.run_one(None, Script(first=None))
         record = self.sealed_records()[-1]

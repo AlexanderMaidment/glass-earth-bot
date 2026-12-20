@@ -146,6 +146,30 @@ class ChangeLogTests(unittest.TestCase):
         ):
             self.assertIn(name, names)
 
+    def test_the_dated_lines_keep_their_history_newest_first(self):
+        """
+        The dated lines as written, top to bottom: (date, fingerprint). A new line goes on top, so the lines
+        below it stay as pinned here: none dropped, doubled or moved (P2's trial merge, survivors R10, R12, R15
+        and R16 of 21 December 2026). The dates never rise from top to bottom.
+        """
+        dated = []
+        for line in CHANGES.splitlines():
+            match = check_changes.DATED_LINE.match(line.strip())
+            if match:
+                dated.append((match.group(1), match.group(2)))
+        history = [
+            ("2026-12-21", "ddaf292c8c80"),
+            ("2026-12-20", "6440f385f8c7"),
+            ("2026-12-11", "14a73f5c6e06"),
+            ("2026-12-10", "14a73f5c6e06"),
+            ("2026-12-08", "51353f0de46f"),
+        ]
+        self.assertGreaterEqual(len(dated), len(history), dated)
+        self.assertEqual(dated[len(dated) - len(history):], history)
+        self.assertEqual(len(set(dated)), len(dated), "a dated line is there twice")
+        dates = [day for day, _ in dated]
+        self.assertEqual(dates, sorted(dates, reverse=True), "the dated lines are newest first")
+
     def test_the_script_and_the_workflow_run_the_check(self):
         result = subprocess.run(
             [sys.executable, "-I", str(ROOT / "scripts" / "check_changes.py")],

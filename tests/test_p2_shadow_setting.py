@@ -155,6 +155,26 @@ class AllowanceSettingTests(OfflineTestCase):
         self.assertIsNotNone(cleared)
         self.assertIn(f'"{NAME}"', cleared.group(1))
 
+    def test_the_tests_start_with_every_p2_setting_unset(self):
+        """
+        Each of P2's three settings is cleared by tests/support.py, so a value set in the shell never reaches a
+        test (P2's trial merge, survivor T104 of 21 December 2026). Every GLASS_EARTH_P2_ name the code reads is
+        one of the three.
+        """
+        names = {p2_numeric.P2_ENV, p2_numeric.P2_FLOOR_ENV, spend.SHADOW_ALLOWANCE_ENV}
+        self.assertEqual(names, {"GLASS_EARTH_P2_NUMERIC", "GLASS_EARTH_P2_EVEN_FLOOR", NAME})
+        source = (REPO / "tests" / "support.py").read_text(encoding="utf-8")
+        cleared = re.search(r"for _name in \((.*?)\):\s*\n\s*os\.environ\.pop\(_name, None\)", source, re.S)
+        self.assertIsNotNone(cleared)
+        for name in sorted(names):
+            with self.subTest(name=name):
+                self.assertIn(f'"{name}"', cleared.group(1))
+                self.assertNotIn(name, os.environ)
+        read = set()
+        for module in ("main.py", "p2_numeric.py", "spend.py", "numeric.py", "guardrails.py", "ledger.py"):
+            read |= set(re.findall(r"GLASS_EARTH_P2_[A-Z_]+", (REPO / module).read_text(encoding="utf-8")))
+        self.assertEqual(read - names, set())
+
 
 class DocsTests(unittest.TestCase):
     """GLASS_EARTH.md and CHANGES.md: what the shadow may spend, where its lines and notes go, and the day's most."""
