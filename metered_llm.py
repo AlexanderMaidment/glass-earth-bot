@@ -102,10 +102,19 @@ DROPPED_REPLIES: tuple[type[RuntimeError], ...] = (CutOffAtLimit, NoAnswerText)
 
 
 def dropped_reply(error: BaseException) -> str | None:
-    """The type of a reply dropped whole, when it is this error or caused it (DROPPED_REPLIES); else None."""
+    """
+    The type of a reply dropped whole, when it is this error or caused it
+    (DROPPED_REPLIES), also inside an exception group, as main._caused_by
+    looks; else None.
+    """
     for item in _chain(error):
         if isinstance(item, DROPPED_REPLIES):
             return type(item).__name__
+        if isinstance(item, BaseExceptionGroup):
+            for inner in item.exceptions:
+                found = dropped_reply(inner)
+                if found is not None:
+                    return found
     return None
 
 
@@ -248,11 +257,13 @@ class MeteredLlm(GeneralLlm):
 
         # forecasting-tools' own tries, as RetryableModel._retry_according_to_model_allowed_tries sets
         # them in forecasting-tools 0.3.5, with one change: a reply dropped whole is not asked again.
+        # Like tenacity's default there, only an Exception is tried again: a cancelled call
+        # (asyncio.CancelledError, a BaseException) ends at once and is not made again.
         @tenacity.retry(
             wait=tenacity.wait_random_exponential(exp_base=2, multiplier=10, min=5, max=60),
             reraise=True,
             stop=tenacity.stop_after_attempt(self.allowed_tries),
-            retry=tenacity.retry_if_not_exception_type(DROPPED_REPLIES),
+            retry=tenacity.retry_if_exception_type(Exception) & tenacity.retry_if_not_exception_type(DROPPED_REPLIES),
         )
         async def a_try() -> Any:
             return await self._mockable_direct_call_to_model(prompt)

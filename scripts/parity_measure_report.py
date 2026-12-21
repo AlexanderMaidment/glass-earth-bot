@@ -412,6 +412,13 @@ def gate_lines(
     # For the rows at one cost a draw: the fixture whose draw is dearest at its worst case.
     dearest = max(worst, key=lambda question_id: worst[question_id][0])
     out: list[str] = []
+    if gate.get("high_value_question_cap_usd") is not None:
+        # Answer 6 of 21 Dec 2026, evening: a high-value question has its own cap. These rows use the low one.
+        high = _money(gate["high_value_question_cap_usd"], "the gate's high_value_question_cap_usd")
+        out.append(
+            f"The rows below model a low-value question's cap, {usd(cap)} (rule). A high-value question's cap, "
+            f"{usd(high)} (rule), is not modelled here."
+        )
 
     def both(draw_worst: Decimal, single_worst: Decimal, before: Decimal, supply: Callable[[], Iterable[tuple[Decimal, bool]]]) -> list[str]:
         made = []

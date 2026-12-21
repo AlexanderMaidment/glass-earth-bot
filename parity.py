@@ -49,9 +49,12 @@ more limits apply, both on worst cases:
   worst case for each extra try.
 - GLASS_EARTH_PARITY_HIGH_VALUE_MAX_USD (default 1.60) is that cap for a
   question the bot calls high value (routing.is_high_value; answer 6 of 21
-  Dec 2026, evening, below), whatever model its calls use. Under it the
-  draws of a question at the worst cases above make the pair and run draws
-  4 and 5. Every other limit holds for it as for any question.
+  Dec 2026, evening, below), whatever model its calls use. Under it a
+  question whose draws cost what 20 Dec's measured mean did (US$0.1482 a
+  draw (m)) makes the pair and runs draws 4 and 5; if each draw booked its
+  whole worst case above, it would hold three draws, and the pair only
+  while its single forecast is Opus's: the high-value model's does not fit
+  then (c). Every other limit holds for it as for any question.
 - The reserve. Before a question, today's single-call price (the mean cost
   of a question over the 7 UTC days before today, at least US$0.15) is held
   back for every question still to come today: those waiting in this batch

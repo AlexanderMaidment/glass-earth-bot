@@ -984,6 +984,17 @@ def marks_of(*percents: float) -> list[str]:
     return marks
 
 
+# The ledger's line shows the first 12 hex digits of each seal, a salted hash, so it can hold any
+# four digits by chance (about 1 suite run in 107 hit a value mark there (c), PAR4 checker, 21 Dec
+# 2026). It holds no forecast value, so the scans below leave it out.
+SEAL_SHOWN = re.compile(r"\(seal [0-9a-f]{12}\)")
+
+
+def without_seals(text: str) -> str:
+    """The text with each seal shown in it replaced by "(seal)"."""
+    return SEAL_SHOWN.sub("(seal)", text)
+
+
 def numbers_shown(line: str) -> list[str]:
     """
     What could be a probability or a percentage in a line: a number with a decimal point, or a percent sign.
@@ -1043,6 +1054,7 @@ class Ruling10NoValueShownTests(ParityTestCase):
 
     def assert_no_value(self, lines, marks):
         for name, line in lines:
+            line = without_seals(line)
             for mark in marks:
                 self.assertNotIn(mark, line, f"{name}: {line[:200]}")
 
@@ -1066,6 +1078,10 @@ class Ruling10NoValueShownTests(ParityTestCase):
         )
         self.assertEqual(numbers_shown(ok), [])
         self.assertEqual(numbers_shown(parity.ParitySettings(on=True).describe()), [])
+        # The seal shown in the ledger's line is left out of the scans, and nothing else is.
+        seal = "Ledger: sealed question 90001 (seal 2468a1b2c3d4); posted 2468"
+        self.assertEqual(without_seals(seal), "Ledger: sealed question 90001 (seal); posted 2468")
+        self.assertEqual(without_seals("(seal 2468) (seal 2468A1B2C3D4)"), "(seal 2468) (seal 2468A1B2C3D4)")
 
     def test_ruling_10_no_line_of_a_question_with_five_draws_shows_a_value(self):
         bot = self.parity_bot(publish=True)
@@ -1427,9 +1443,10 @@ class Ruling10LiveConsoleTests(unittest.TestCase):
         report_logger = "forecasting_tools.forecast_bots.forecast_bot"
         for name, text in records:
             if name != report_logger:
+                text = without_seals(text)
                 for mark in marks:
                     self.assertNotIn(mark, text, f"{name}: {text[:200]}")
         reports = [text for name, text in records if name == report_logger and "parity draw" in text]
         self.assertTrue(reports)
         for mark in marks_of(self.driver.PARITY_SINGLE_PERCENT):
-            self.assertNotIn(mark, self.log_text)
+            self.assertNotIn(mark, without_seals(self.log_text))

@@ -235,6 +235,26 @@ class TheFiguresTest(ReportTestCase):
         self.assertIn("    question 6002, draws 2, 4, 6, 8, 10 of the run:", lines)
         self.assertIn("    question 6002, draws 12, 14, 16, 18 of the run:", lines)
 
+    def test_it_says_which_cap_its_rows_model(self):
+        # Answer 6 of 21 Dec 2026, evening: a high-value question has its own cap. The rows use the low one
+        # and say so; the high-value cap is named, not modelled (the PAR4 checker's finding, 21 Dec).
+        self.mixed_run()
+        said = (
+            "The rows below model a low-value question's cap, US$0.8000 (rule). A high-value question's cap, "
+            "US$1.6000 (rule), is not modelled here."
+        )
+        lines = self.said()
+        [head] = [number for number, line in enumerate(lines) if line.startswith("Draws a question gets under the bot's gate")]
+        self.assertEqual(lines[head - 1], said)
+        self.assertEqual(lines.count(said), 1)
+        # A result written before answer 6 has no high-value cap, and the report says nothing of one.
+        result = self.result()
+        del result["gate"]["high_value_question_cap_usd"]
+        Path("run/out.json").write_text(json.dumps(result), encoding="utf-8")
+        lines = self.said()
+        self.assertFalse([line for line in lines if "high-value" in line], lines)
+        self.assertTrue([line for line in lines if line.startswith("Draws a question gets under the bot's gate")])
+
     def test_what_is_booked_before_the_draws_and_the_single_forecast_s_cost_can_be_given(self):
         self.fake.plan = {number: {"cost": "0.0980"} for number in range(1, 21)}
         self.fake.parse_cost = "0.0010"
