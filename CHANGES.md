@@ -33,7 +33,8 @@ of one here by hand. Earlier changes are in the git history and LESSONS.md.
   read. With fewer than 3 read after one more round, the question gets
   today's single forecast, unless a money limit stopped the draws: then
   the 1 or 2 read are used. A forecast cut off at its token limit is
-  dropped. Today's single forecast is made as well from the same research,
+  dropped. So is one whose reply was refused or ended in an error, even if
+  it holds text (added 22 December). Today's single forecast is made as well from the same research,
   never posted, and sealed beside the posted one, so the two can be
   compared. Money: at most US$0.80 a question (GLASS_EARTH_PARITY_MAX_USD)
   and US$1.60 a high-value one (GLASS_EARTH_PARITY_HIGH_VALUE_MAX_USD),

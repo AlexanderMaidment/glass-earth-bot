@@ -249,7 +249,8 @@ ruling 33 of 20 Dec 2026), and a draw's model is never rested. In its place
 failed draws may book at most **a quarter of the day's cap**
 (`FAILED_DRAW_SHARE` in `spend.py`, Alex's ruling 8 of 21 Dec 2026). A failed
 draw is one that gave no forecast: an error, a timeout, a reply cut off at its
-token limit, an answer that could not be read. All it booked counts, its
+token limit, an answer that could not be read, a reply that was refused or
+ended in an error, even if it holds text. All it booked counts, its
 parsing included. A draw starts only if what failed draws have booked that
 day, the worst cases of the draws now running and its own worst case fit in
 that quarter; a draw that fits only once others have ended waits for one of
