@@ -24,9 +24,13 @@ Inputs, each labelled in the table:
 mixed_days is the same day with GLASS_EARTH_PARITY_NUMERIC on and a mix of
 question types (mixed_questions): 54% numeric and discrete, 46 to 38 (the mix
 asked for on 21 Dec 2026), the rest half yes/no and half multiple choice (e).
-Its draws cost the amount it is given, whatever their type; today's calls cost
-the log's means, which do not tell the types apart. Every answer can be read,
-so no re-ask and no failed draw is in it.
+Its draws cost the amounts it is given: one for a yes/no or multiple choice
+draw (its parsing comes on top, at the log's mean), one for a numeric or
+discrete draw and one for a re-ask; today's calls cost the log's means, which
+do not tell the types apart. A given share of the numeric and discrete draws'
+first answers has a fault in its lines (numeric.LINE_KINDS), spread evenly
+over the day: each is asked about once where the re-ask's worst case has room,
+and read either way. No draw fails.
 """
 
 from __future__ import annotations
@@ -43,7 +47,7 @@ from typing import Any
 import support  # noqa: F401  First: it blocks the network and keeps litellm on its local price list.
 
 import parity
-from parity_fakes import ParityTestCase, binary, choice, discrete_q, numeric_q
+from parity_fakes import ParityModels, ParityTestCase, _call, binary, choice, discrete_q, is_p2_prompt, numeric_q
 from spend import FORECAST_RUN_MODES, ZERO, money_text, price_for
 
 # Today's calls by spend-log purpose, and the fakes' name for each kind.
@@ -189,6 +193,10 @@ class DayResult:
     per_level: dict[str, tuple[Counter, Decimal]]
     # The mixed day: for each of KIND_NAMES, its questions by outcome (OUTCOMES).
     kinds: dict[str, Counter] = field(default_factory=dict)
+    # Numeric and discrete draws: their first asks, the first answers with a fault to ask about, and the re-asks made.
+    numeric_draws: int = 0
+    reasks_due: int = 0
+    reasks: int = 0
 
 
 def outcome_of(note: dict[str, Any]) -> str:
@@ -213,6 +221,35 @@ def mixed_questions(count: int) -> list[tuple[str, Any]]:
     return [(name, question) for _, name, question in sorted(placed, key=lambda item: item[:2])]
 
 
+class _RangedDraws:
+    """The fakes' numeric and discrete draws: their costs, and a share of first answers with a fault in the lines."""
+
+    REASK = "There is a problem with your answer:"
+
+    def __init__(self, fakes: ParityModels, draw_usd: Decimal, reask_usd: Decimal, share: Decimal) -> None:
+        self.fakes, self.draw_usd, self.reask_usd, self.share = fakes, draw_usd, reask_usd, share
+        self.first = self.due = self.again = 0
+        fakes.models.forecast_answer = self.answer
+
+    def answer(self, model: str, prompt: str, n: int) -> str:
+        text = self.fakes._forecast_answer(model, prompt, n)
+        kind, number = _call.get()
+        if kind != "draw" or not is_p2_prompt(prompt):
+            return text
+        if self.REASK in prompt:
+            self.again += 1
+            self.fakes.draw_costs[number] = str(self.reask_usd)
+            return text
+        self.first += 1
+        self.fakes.draw_costs[number] = str(self.draw_usd)
+        if int(self.first * self.share) == self.due:
+            return text
+        self.due += 1
+        lines = text.splitlines()
+        # Percentiles: no line for the chance above the range. A list of outcomes: its last line twice.
+        return "\n".join(lines[:-1] if lines[-1].startswith("Probability ") else [*lines, lines[-1]])
+
+
 def run_day(
     inputs: Inputs,
     *,
@@ -228,13 +265,21 @@ def run_day(
     mixed: bool = False,
     numeric_on: bool = False,
     draw_usd: Decimal | None = None,
+    numeric_draw_usd: Decimal | None = None,
+    reask_usd: Decimal | None = None,
+    reask_share: Decimal = ZERO,
 ) -> DayResult:
     """
     The bot on fakes for one day of `questions` MiniBench questions under a
     daily cap: binary ones, or with `mixed` the mix above. With `on` false it
     is today's bot, parity off. `numeric_on` is GLASS_EARTH_PARITY_NUMERIC,
-    and `draw_usd` a draw's cost in place of the scenario's.
+    and `draw_usd` a draw's cost in place of the scenario's. A numeric or
+    discrete draw costs `numeric_draw_usd` (unset: as any draw), its re-ask
+    `reask_usd` (unset: as that draw), and `reask_share` of those draws' first
+    answers, 0 to 1, have a fault to ask about.
     """
+    if not ZERO <= reask_share <= 1:
+        raise ValueError(f"The share of draws asked again must be from 0 to 1, not {reask_share}")
     spend_path = Path(spend_path).resolve()
     harness = _Harness()
     harness.day = inputs.day
@@ -246,7 +291,10 @@ def run_day(
         log.write_bytes(spend_path.read_bytes())
         harness.set_env(GLASS_EARTH_MINIBENCH_FULL_VALUE="true")
         harness.fakes.costs = {kind: str(inputs.cost[kind]) for kind in KINDS.values()}
-        harness.fakes.costs["draw"] = str(draw_usd or draw_cost(inputs, "openrouter/" + model, scenario))
+        any_draw = draw_usd or draw_cost(inputs, "openrouter/" + model, scenario)
+        harness.fakes.costs["draw"] = str(any_draw)
+        ranged_draw = any_draw if numeric_draw_usd is None else numeric_draw_usd
+        ranged = _RangedDraws(harness.fakes, ranged_draw, ranged_draw if reask_usd is None else reask_usd, reask_share)
         harness.set_env(**{parity.NUMERIC_ENV: "true" if numeric_on else ""})
         asked = mixed_questions(questions) if mixed else [("", binary(n)) for n in range(1, questions + 1)]
         bot = harness.parity_bot(
@@ -294,6 +342,9 @@ def run_day(
             }
             if mixed
             else {},
+            numeric_draws=ranged.first,
+            reasks_due=ranged.due,
+            reasks=ranged.again,
         )
     finally:
         harness.tearDown()
@@ -305,6 +356,9 @@ def mixed_days(
     spend_path: Path,
     *,
     draw_usd: Decimal,
+    numeric_draw_usd: Decimal | None = None,
+    reask_usd: Decimal | None = None,
+    reask_share: Decimal = ZERO,
     questions: tuple[int, ...] = (40, 60),
     caps: tuple[str, ...] = ("19.40", "30.00"),
     at_once: int = 8,
@@ -312,14 +366,19 @@ def mixed_days(
 ) -> str:
     """
     The mixed day's table, as text. Every question is high value, as MiniBench
-    is live, so its cap is one of `high_value_caps`; 0.80 is 0.80 for all.
+    is live, so its cap is one of `high_value_caps`; 0.80 is 0.80 for all. The
+    day's spend stands on a line of its own: it is every question's. The costs
+    left out are run_day's.
     """
+    numeric_draw_usd = draw_usd if numeric_draw_usd is None else numeric_draw_usd
+    reask_usd = numeric_draw_usd if reask_usd is None else reask_usd
     out = [
-        f"A mixed day with {parity.NUMERIC_ENV} on, {at_once} at once, a draw at US${draw_usd} (given), today's calls at "
-        f"their 7-day means (m). Questions by how their posted forecast was made:",
+        f"A mixed day with {parity.NUMERIC_ENV} on, {at_once} at once. Given: a yes/no or multiple choice draw at US${draw_usd} "
+        f"(its parsing on top), a numeric or discrete draw at US${numeric_draw_usd}, a re-ask at US${reask_usd}, "
+        f"{(reask_share * 100).normalize():f}% of numeric and discrete draws to ask again. Today's calls at their "
+        f"7-day means (m). Questions by how their posted forecast was made:",
         f"  {'questions':<9}  {'day cap':<8}  {'each':<5}  {'type':<27}"
-        + "".join(f"{name:>19}" for name in OUTCOMES)
-        + "  spent (c)  with the switch off (c)",
+        + "".join(f"{name:>19}" for name in OUTCOMES),
     ]
     for count in questions:
         for cap in caps:
@@ -328,6 +387,7 @@ def mixed_days(
                     run_day(
                         inputs, spend_path=spend_path, cap=cap, questions=count, at_once=at_once, mixed=True,
                         numeric_on=numeric_on, draw_usd=draw_usd, high_value_max_usd=high,
+                        numeric_draw_usd=numeric_draw_usd, reask_usd=reask_usd, reask_share=reask_share,
                     )
                     for numeric_on in (True, False)
                 )
@@ -338,8 +398,12 @@ def mixed_days(
                     out.append(
                         f"  {count:<9}  {cap:<8}  {high:<5}  {f'{name} ({sum(found.values())})':<27}"
                         + "".join(f"{found[outcome]:>19}" for outcome in OUTCOMES)
-                        + (f"  US${on.spent:.2f}   US${off.spent:.2f}" if name == KIND_NAMES[0] else "")
                     )
+                out.append(
+                    f"  {count:<9}  {cap:<8}  {high:<5}  the whole day's spend (c): US${on.spent:.2f}, "
+                    f"US${off.spent:.2f} with the switch off; {on.numeric_draws} numeric and discrete draws, "
+                    f"{on.reasks} re-asks made of {on.reasks_due} due"
+                )
     return "\n".join(out)
 
 

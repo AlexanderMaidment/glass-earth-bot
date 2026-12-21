@@ -15,6 +15,7 @@ import tempfile
 import unittest
 from decimal import Decimal
 from pathlib import Path
+from unittest import mock
 
 import support  # noqa: F401  First: it blocks the network and keeps litellm on its local price list.
 
@@ -142,8 +143,50 @@ class DryRunTests(unittest.TestCase):
     def test_the_script_prints_the_mixed_day(self):
         inputs = dry.measure(self.spend)
         text = dry.mixed_days(inputs, self.spend, draw_usd=Decimal("0.0228"), questions=(6,), caps=("50.00",))
-        self.assertIn("a draw at US$0.0228 (given)", text)
-        self.assertEqual(len(text.splitlines()), 2 + 2 * len(dry.KIND_NAMES))
+        self.assertIn("a yes/no or multiple choice draw at US$0.0228", text)
+        lines = text.splitlines()
+        self.assertEqual(len(lines), 2 + 2 * (len(dry.KIND_NAMES) + 1))
+        # The day's spend is the whole day's, so it stands on its own line and on no type's.
+        for start in (2, 2 + len(dry.KIND_NAMES) + 1):
+            types, day = lines[start : start + len(dry.KIND_NAMES)], lines[start + len(dry.KIND_NAMES)]
+            self.assertFalse(any("US$" in line for line in types))
+            self.assertRegex(day, r"the whole day's spend \(c\): US\$\d+\.\d\d, US\$\d+\.\d\d with the switch off")
+
+    def test_a_numeric_draw_and_a_reask_have_costs_of_their_own(self):
+        inputs = dry.measure(self.spend)
+
+        def day(**given: str) -> dry.DayResult:
+            return dry.run_day(inputs, spend_path=self.spend, cap="50.00", questions=10, mixed=True, numeric_on=True,
+                               draw_usd=Decimal("0.02"), **{name: Decimal(value) for name, value in given.items()})
+
+        plain = day()
+        dearer = day(numeric_draw_usd="0.03")
+        # Five ranged questions, 25 draws, a cent more each; the yes/no and multiple choice draws cost what they did.
+        self.assertEqual(dearer.spent - plain.spent, 25 * Decimal("0.01"))
+        self.assertEqual((plain.numeric_draws, plain.reasks_due, plain.reasks), (25, 0, 0))
+        asked = day(numeric_draw_usd="0.03", reask_usd="0.05", reask_share="0.2")
+        self.assertEqual((asked.numeric_draws, asked.reasks_due), (25, 5))
+        # One question at a time, but its draws run side by side: a re-ask is made where its worst case has room.
+        self.assertTrue(0 < asked.reasks <= 5, asked.reasks)
+        self.assertEqual(asked.spent - dearer.spent, asked.reasks * Decimal("0.05"))
+        # A fault in the lines leaves the first answer usable, so every draw is read whether or not it was asked again.
+        self.assertEqual(asked.kinds, plain.kinds)
+        for share in ("-0.1", "1.1"):
+            with self.assertRaisesRegex(ValueError, "share"):
+                day(reask_share=share)
+
+    def test_the_script_takes_the_mixed_days_costs(self):
+        spec = importlib.util.spec_from_file_location("parity_dry_run_script", ROOT / "scripts" / "parity_dry_run.py")
+        script = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(script)
+        given = ["--mixed", "0.02", "--numeric-draw", "0.03", "--reask", "0.05", "--reask-share", "0.2"]
+        with mock.patch.object(dry, "mixed_days", return_value="SYNTHETIC table") as made, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(script.main(["--spend", str(self.spend), *given]), 0)
+        self.assertEqual(
+            made.call_args.kwargs,
+            {"draw_usd": Decimal("0.02"), "numeric_draw_usd": Decimal("0.03"), "reask_usd": Decimal("0.05"),
+             "reask_share": Decimal("0.2")},
+        )
 
     def test_every_question_of_the_dry_day_has_the_high_value_cap(self):
         inputs = dry.measure(self.spend)
