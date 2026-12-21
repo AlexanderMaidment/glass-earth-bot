@@ -496,3 +496,133 @@ class Answer6HighValueCapTests(ParityTestCase):
         self.assertEqual(bot.meter.failed_draws_today, 2 * Decimal("0.322476"))
         self.assertLessEqual(bot.meter.failed_draws_today, bot.meter.failed_draw_allowance)
         self.assertTrue(bot.meter.parity_stopped())
+
+
+class Answer3AsBuiltTests(ParityTestCase):
+    """
+    (rule) "As built: post from the 1 or 2 read draws, with the single forecast made in the room kept for it."
+    Two read: tests/test_parity_rulings_dec21.py,
+    test_ruling_6_with_fewer_than_three_read_the_draws_stop_at_the_room_kept_and_the_forecast_is_made. One read,
+    and either with the single forecast cut off (answer 4), here.
+    """
+
+    def run_question(self, answers, ending=None, publish=False):
+        self.fakes.draw_answers = {1: yes(10), 2: yes(20), 3: yes(30), 4: yes(40), 5: yes(50), **answers}
+        self.fakes.single_answer = yes(64)
+        self.fakes.single_ending = ending or {}
+        self.fakes.costs = {**COSTS, "draw": "0.05"}
+        made = self.parity_bot(publish=publish)
+        with self.assertLogs("run_log", level="INFO") as logs:
+            [report] = self.forecast(made, [binary(1)])
+        order = [request["kind"] for request in self.fakes.requests if request["kind"] in ("draw", "forecast")]
+        return report, self.notes(publish)[90001], parity_lines(logs), order
+
+    def test_answer_3_two_of_the_first_three_fail_only_the_room_kept_blocks_draw_4_and_the_one_read_is_posted(self):
+        # (c) 0.0803 + 3 x 0.05 + the read draw's parsing 0.0004 + the two unread draws' parsing: draw 4 alone
+        # fits under 0.80; with the single forecast's room kept (0.2603) it does not. With one draw read the
+        # draws stop there, and the single forecast is made from that room.
+        report, note, lines, order = self.run_question({1: UNREADABLE, 2: UNREADABLE}, publish=True)
+        self.assertEqual(order, ["draw", "draw", "draw", "forecast"])
+        self.assertEqual((note["draws_read"], note["stopped_by"], note["kept_for_old_usd"]), (1, "question cap", "0.2603404"))
+        self.assertEqual([d["outcome"] for d in note["draws"]], ["failed", "failed", "ok", "not started", "not started"])
+        self.assertEqual((note["posted"]["source"], note["posted"]["forecast"], report.prediction), ("draws", {"probability_yes": 0.3}, 0.3))
+        self.assertEqual(self.metaculus.forecasts(), [{"question": 90001, "probability_yes": 0.3, "source": "api"}])
+        self.assertEqual((note["old"]["made"], note["old"]["forecast"], note["old"]["tries"]), (True, {"probability_yes": 0.64}, 1))
+        self.assertNotIn("before_draw", note["old"])
+        self.assertLessEqual(sum(Decimal(v) for v in note["cost_usd"].values()), Decimal("0.80"))
+        [line] = lines
+        self.assertTrue(line.startswith("Parity: question 90001 (post 9001): 1 of 5 draws read: 2 failed (2 "), line)
+        self.assertTrue(line.endswith(
+            "the question cap stopped the draws, with US$0.2603 of it kept for today's single forecast; "
+            "posted: the draws' aggregate"), line)
+
+    def test_answer_3_with_two_read_or_one_the_single_forecast_made_in_the_room_is_held_to_answer_4(self):
+        for answers, read, posted in (({2: UNREADABLE}, 2, 0.2), ({1: UNREADABLE, 2: UNREADABLE}, 1, 0.3)):
+            with self.subTest(read=read):
+                self.tearDown()
+                self.setUp()
+                report, note, lines, order = self.run_question(answers, ending={"finish_reason": "length"})
+                self.assertEqual(order, ["draw", "draw", "draw", "forecast"])
+                self.assertEqual((note["draws_read"], note["kept_for_old_usd"], report.prediction), (read, "0.2603404", posted))
+                self.assertEqual(note["old"], {"made": False, "why": "CutOffAtLimit", "tries": 1})
+                self.assertEqual(lines[-1], Answer4CutOffSingleForecastTests.NO_PAIR.format("CutOffAtLimit"))
+
+
+class Answer5AsBuiltTests(ParityTestCase):
+    """
+    (rule) "As built: parity stays stopped until the next UTC day." The stop of ruling 8, then the daily cap
+    raised the same day: still stopped; the next UTC day it starts again. The stop and the next day with the
+    same cap: tests/test_parity_rulings_dec21.py, test_ruling_8_the_failed_draws_and_the_stop_hold_across_runs_
+    and_end_with_the_utc_day and test_ruling_8_past_the_quarter_parity_stops_for_the_day_and_questions_get_
+    todays_single_call.
+    """
+
+    def test_answer_5_raising_the_daily_cap_the_same_day_leaves_parity_stopped_until_the_next_utc_day(self):
+        # A cap of US$4.00: failed draws may book US$1.00. Every draw's call fails at its worst case
+        # (US$0.322476 (c)): after question 1, US$0.6450 is booked and one more draw (US$0.3851) cannot
+        # fit: parity stops for the day.
+        self.fakes.costs = dict(COSTS)
+        self.fakes.draw_answers = {n: RuntimeError("SYNTHETIC outage") for n in range(1, 40)}
+        self.fakes.single_answer = yes(64)
+        self.forecast(self.parity_bot(cap="4.00"), [binary(1), binary(2)])
+        self.assertEqual(len(self.fakes.of("draw")), 2)
+        stops = [line for line in self.read_jsonl("forecasts/spend.jsonl") if line.get("event") == spend.PARITY_STOPPED_EVENT]
+        self.assertEqual([line["failed_draw_allowance_usd"] for line in stops], ["1.0000"])
+
+        # The same UTC day, later: the cap raised to US$19.40. Its quarter, US$4.85, would hold many more
+        # draws, and parity stays stopped: no draw, today's single call, posted as today.
+        self.fakes.draw_answers = {}
+        raised = self.parity_bot(cap="19.40", publish=True)
+        self.assertEqual(raised.meter.failed_draw_allowance, Decimal("4.85"))
+        self.assertTrue(raised.meter.parity_stopped())
+        self.assertIsNone(raised.meter.open_draw(Decimal("0.01")))
+        with self.assertLogs("run_log", level="INFO") as logs:
+            [report] = self.forecast(raised, [binary(3)])
+        self.assertEqual((len(self.fakes.of("draw")), report.prediction), (2, 0.64))
+        self.assertEqual(self.metaculus.forecasts(), [{"question": 90003, "probability_yes": 0.64, "source": "api"}])
+        note = self.notes(publish=True)[90003]
+        self.assertEqual((note["level"], note["posted"]["source"]), (parity.LEVEL_SINGLE, "single call"))
+        # The line names the stop, with the money as it stands under the raised cap.
+        self.assertEqual(parity_lines(logs), [
+            "Parity: question 90003 (post 9003): 0 of 5 draws read: the plan gave none: parity is stopped for the "
+            "day: failed draws have booked US$0.6450 of the US$4.8500 they may, a quarter of the day's cap, and a "
+            "draw's worst case here is US$0.3851; posted: today's single call"
+        ])
+
+        # Still the same day, at 23:59:59 UTC: still stopped.
+        self.now = lambda: NOW.replace(hour=23, minute=59, second=59) + timedelta(seconds=self.loop.time())
+        late = self.parity_bot(cap="19.40")
+        self.forecast(late, [binary(4)])
+        self.assertEqual(len(self.fakes.of("draw")), 2)
+        self.assertTrue(late.meter.parity_stopped())
+
+        # The next UTC day, the raised cap kept: parity starts again, five draws and the single forecast.
+        self.now = lambda: NOW + timedelta(days=1, seconds=self.loop.time())
+        tomorrow = self.parity_bot(cap="19.40")
+        self.assertFalse(tomorrow.meter.parity_stopped())
+        self.forecast(tomorrow, [binary(5)])
+        self.assertEqual(len(self.fakes.of("draw")), 2 + 5)
+        self.assertEqual(self.notes()[90005]["draws_read"], 5)
+        self.assertFalse(tomorrow.meter.parity_stopped())
+
+    def test_answer_5_in_the_same_run_a_raised_cap_does_not_start_parity_again(self):
+        # The meter of a run that stopped parity, its cap raised while the run goes on (as a later run
+        # would read it): the stop holds for the rest of the UTC day, and ends with it.
+        moment = [NOW.replace(hour=20)]
+        meter = self.make_meter(cap="4.00", reserve="0", clock=lambda: moment[0])
+        slot = meter.open_draw(Decimal("0.30"))
+        token = spend.current_draw.set(slot)
+        try:
+            reservation = meter.reserve_call(Decimal("0.80"), OPUS, parity.FORECASTER_PURPOSE)
+        finally:
+            spend.current_draw.reset(token)
+        meter.settle_failed(reservation, "SyntheticOutage")
+        meter.close_draw(slot, failed=True, number=1, error_type="SyntheticOutage")
+        self.assertTrue(meter.parity_stopped(Decimal("0.30")))
+        meter.cap = Decimal("19.40")
+        self.assertEqual(meter.failed_draw_allowance, Decimal("4.85"))
+        self.assertTrue(meter.parity_stopped())
+        self.assertIsNone(meter.open_draw(Decimal("0.01")))
+        moment[0] += timedelta(hours=4)
+        self.assertFalse(meter.parity_stopped())
+        self.assertIsNotNone(meter.open_draw(Decimal("0.30")))
