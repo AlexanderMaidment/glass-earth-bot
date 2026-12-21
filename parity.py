@@ -95,6 +95,8 @@ differences:
 - When the draws cannot be pooled, or an error parity did not plan for comes
   after the unposted single forecast was made, that forecast is the one
   posted: a question never gets two different ones.
+- With GLASS_EARTH_P2_NUMERIC on as well, that posted single forecast is still
+  the one of today's six percentiles, though today's path would ask P2 first.
 
 Readings of cases the rule leaves open, each the one that spends less and
 never skips a question (tests/test_parity.py names a test for each):

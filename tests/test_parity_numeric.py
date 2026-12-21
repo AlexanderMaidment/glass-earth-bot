@@ -31,6 +31,7 @@ import parity
 import run_log
 import test_parity_off as off
 from p2_mix import site_problems
+from run_budget import RunBudget
 from parity_fakes import (
     FAR, NOW, UNREADABLE, ParityTestCase, binary, discrete_q, is_p2_prompt, numeric_q, yes,
 )
@@ -621,6 +622,41 @@ class ReaskTests(NumericCase):
         self.forecast(self.bot(max_usd="9"), [numeric_q(2)])
         self.assertEqual(len(self.asked_again()), 1)
 
+    def test_a_run_past_its_time_makes_no_reask_for_a_draw(self):
+        real = self.fakes._forecast_answer
+        for late, reasks in ((False, 1), (True, 0)):
+            with self.subTest(late=late):
+                clock = [0.0]
+
+                def answer(model: str, prompt: str, n: int) -> str:
+                    # The run's budget and its grace pass while the first draw is answered.
+                    clock[0] = 6 * 3600.0 if late else 0.0
+                    return real(model, prompt, n)
+
+                self.models.forecast_answer = answer
+                done, asked = self.fakes.counts["draw"], len(self.asked_again())
+                self.fakes.draw_answers = {done + 1: UNREADABLE}
+                bot = self.bot(max_usd="9")
+                bot.run_budget = RunBudget(30, clock=lambda: clock[0])
+                [report] = self.forecast(bot, [numeric_q(1 + late)])
+                self.assertNotIsInstance(report, BaseException, repr(report))
+                self.assertEqual(len(self.asked_again()) - asked, reasks)
+                first = self.notes(publish=True)[numeric_q(1 + late).id_of_question]["draws"][0]
+                self.assertEqual((first["answer"]["asked_again"], first["outcome"]),
+                                 (not late, "failed" if late else "ok"))
+
+    def test_no_reask_starts_once_parity_is_stopped_for_the_day(self):
+        meter = self.make_meter(cap="4.00", reserve="0", clock=self.now)  # The failed draws' quarter is 1.00.
+        slot, other = meter.open_draw(D("0.36")), meter.open_draw(D("0.36"))
+        other.booked = D("0.60")
+        meter.close_draw(other, failed=True)
+        slot.booked = D("0.02")
+        # 0.60 failed and 0.36 running fit the quarter, and this re-ask adds nothing to the draw's own worst case.
+        self.assertTrue(meter.widen_draw(slot, D("0.30")))
+        # Another question's dearer draw finds no room even with none running: parity stops for the day, re-asks too.
+        self.assertTrue(meter.parity_stopped(D("0.45")))
+        self.assertFalse(meter.widen_draw(slot, D("0.30")))
+
     def test_a_reask_that_does_not_fit_the_failed_draws_quarter_is_not_made(self):
         # A cap of 1.80 gives failed draws 0.45: room for a draw's worst case, none for a first answer and its re-ask.
         self.one_bad_first(GOOD[0])
@@ -865,6 +901,21 @@ class NeverTwoSinglesTests(NumericCase):
         self.assertEqual(record["parity"]["not_pooled"], "ValueError")
         self.assertNotIn("parity_old_shadow", self.calls_by_purpose())
 
+    def test_pooling_is_tried_on_all_the_draws_before_anything_rests_on_them(self):
+        real = p2_numeric.pooled
+
+        def alone_only(predictions: Any, *rest: Any) -> Any:
+            if len(predictions) > 1:
+                raise numeric.DistributionError("SYNTHETIC")
+            return real(predictions, *rest)
+
+        with mock.patch.object(p2_numeric, "pooled", side_effect=alone_only):
+            _, cdf, _, record = self.one(**self.TIGHT)
+        self.assertEqual(cdf, self.todays_cdf())
+        self.assertEqual((record["parity"]["not_pooled"], record["parity"]["posted"]["source"]),
+                         ("DistributionError", "single call"))
+        self.assertEqual((len(self.fakes.of("forecast")), len(self.metaculus.forecasts())), (1, 1))
+
     def test_an_error_parity_did_not_plan_for_posts_the_one_already_made(self):
         with mock.patch.object(parity, "note", side_effect=ZeroDivisionError("SYNTHETIC")):
             _, cdf, _, record = self.one()
@@ -890,6 +941,7 @@ class NeverTwoSinglesTests(NumericCase):
             _, _, comment, record = self.one(max_usd="9")
         self.assertEqual([r["model"] for r in self.fakes.of("forecast")][-1], "openrouter/openai/gpt-6.1-terra")
         self.assertEqual(record["forecaster_model"], "openai/gpt-6.1-terra")
+        self.assertEqual([m["model"] for m in record["model_forecasts"]], ["openai/gpt-6.1-terra"])
         self.assertIn("the fallback forecaster", self.rule_line(comment))
         self.assertEqual(len(self.metaculus.forecasts()), 1)
 
@@ -898,7 +950,9 @@ class BesideP2Tests(NumericCase):
     """GLASS_EARTH_P2_NUMERIC beside this switch: parity's draws first; P2 on is what follows where they do not post."""
 
     def test_p2_on_is_not_asked_where_the_draws_post(self):
-        _, cdf, _, record = self.one(p2="true")
+        _, cdf, comment, record = self.one(p2="true")
+        self.assertIn("the mean of 5 of 5 forecasts from anthropic/claude-opus-5.5 at reasoning effort high",
+                      self.rule_line(comment))
         self.assertEqual(self.calls_by_purpose()["p2_forecaster"], 0)
         self.assertNotIn("p2", record)
         self.assertEqual((record["parity"]["draws_read"], record["parity"]["posted"]["forecast"]), (5, {"cdf": cdf}))
