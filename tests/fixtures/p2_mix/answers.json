@@ -178,7 +178,7 @@
  "95049": {
   "live": "SYNTHETIC reasoning for question 95049.\nPercentile 10: 0\nPercentile 20: 1\nPercentile 40: 2\nPercentile 60: 3\nPercentile 80: 5\nPercentile 90: 7",
   "p2_first": "SYNTHETIC reasoning for question 95049.\n0: 20%\n1: 25%\n2: 18%\n3: 12%\n4: 9%\n5: 6%\n6: 4%\n7: 3%\n9: 2%\n10: 1%",
-  "p2_again": null
+  "p2_again": "SYNTHETIC reasoning for question 95049.\n0: 20%\n1: 25%\n2: 18%\n3: 12%\n4: 9%\n5: 6%\n6: 4%\n7: 3%\n9: 2%\n10: 1%"
  },
  "95050": {
   "live": "SYNTHETIC reasoning for question 95050.\nPercentile 10: 0\nPercentile 20: 1\nPercentile 40: 2\nPercentile 60: 4\nPercentile 80: 5\nPercentile 90: 7",

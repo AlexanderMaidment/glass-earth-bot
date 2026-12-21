@@ -27,7 +27,7 @@ import guardrails
 import numeric
 import p2_numeric
 import sealed_ledger as sl
-from spend import SpendCapReached, estimate_tokens, worst_case_call_cost
+from spend import SpendCapReached, estimate_tokens, price_for, worst_case_call_cost
 from virtual_time import VirtualTimeLoop, run_virtual
 
 HARD_LIMIT_SECONDS = 120
@@ -588,7 +588,7 @@ class FlowTests(P2Case):
         self.assertIn("eleven percentiles", self.rule_line(comment))
 
     def test_a_valid_first_answer_with_only_a_range_problem_survives_a_bad_reask(self):
-        wide = p2_answer([-4, 2, 8, 18, 30, 101, 110, 120, 130, 140, 150], above=None)
+        wide = p2_answer([-4, 2, 8, 18, 30, 101, 110, 120, 130, 140, 150], above="60%")
         _, _, [forecast], [comment] = self.run_one("true", script := Script(first=wide, again=MISSING))
         self.assertEqual([k for k, _ in script.calls], ["first", "again"])
         [member] = self.sealed_records()[-1]["p2"]["members"]
@@ -775,10 +775,8 @@ class SpendTests(P2Case):
     def test_the_worst_case_holds_the_reask_and_the_searches_when_p2_and_asknews_are_both_on(self):
         """
         main.py's _worst_case_question_cost keeps one total: P2's re-ask, then the AskNews source's searches. With
-        both on, each side's amount is still in it (parity's rebase onto main with P2, 21 December 2026; the P2T
-        checker's T41, T42 and T43). This pins today's behaviour: P2's re-ask is priced without the AskNews tokens
-        (_p2_reask_cost), a gap Alex has not ruled on. If that changes, the first equality below grows by the news
-        tokens of one re-ask a member.
+        both on, each side's amount is in it, and P2's re-ask, whose prompt holds the research, is priced with the
+        AskNews tokens as every other call that reads the research is (_p2_reask_cost).
         """
         import asknews_source
         import main
@@ -806,9 +804,12 @@ class SpendTests(P2Case):
                 news_adds = cost[("false", True)] - cost[("false", False)]
                 self.assertGreater(p2_adds, Decimal(0))
                 self.assertGreater(news_adds, Decimal(0))
-                # Both on: each side's amount is still there, once.
-                self.assertEqual(cost[("true", True)] - cost[("false", True)], p2_adds)
-                self.assertEqual(cost[("true", True)] - cost[("true", False)], news_adds)
+                # Both on: each side's amount, once, and the news tokens of one re-ask a member.
+                price, _ = price_for(model).per_token(0)
+                reask_news = ensemble * asknews_source.most_tokens() * price
+                self.assertGreater(reask_news, Decimal(0))
+                self.assertEqual(cost[("true", True)] - cost[("false", True)], p2_adds + reask_news)
+                self.assertEqual(cost[("true", True)] - cost[("true", False)], news_adds + reask_news)
 
     def test_the_alert_on_a_fallback_holds_no_numbers(self):
         bot, _, _, _ = self.run_one("true", Script(first=UNITS, again=UNITS))

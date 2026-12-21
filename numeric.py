@@ -298,6 +298,7 @@ def cdf_from_percentiles(stated: Mapping[int, float], grid: Grid) -> list[float]
     The CDF on the grid from stated percentiles. Values beyond a closed bound are impossible and refused, unless they
     are within a hundredth of the scale of it (a rounding), when they are held at the bound. On a log scale a value at
     the zero point lies below an open lower bound (the library reads it so); under the zero point it is refused.
+    Weight tied at a bound, open or closed, lies in the bin next to it, inside the range.
     """
     pairs = check_stated(stated)
     b = grid.bounds
@@ -351,6 +352,13 @@ def cdf_from_percentiles(stated: Mapping[int, float], grid: Grid) -> list[float]
         # Finding 1: mass stated at a closed lower bound belongs to the first step. The CDF must be 0 there, and
         # read as the CDF's first height it would be cut away by the floors and taken for mass below the range.
         out[0] = 0.0
+    else:
+        # Weight tied at an open lower bound lies on it, not below it, and an outcome on the bound scores in the first
+        # bin (outcome_cell): the CDF starts at the lowest probability stated there, and the rest is the first step's.
+        # At the upper bound the highest one is right as it is: the weight on it belongs in the last bin.
+        at_bound = [y for x, y in zip(xs, ys) if x == 0.0]
+        if at_bound:
+            out[0] = min(at_bound)
     return out
 
 
@@ -670,9 +678,15 @@ def range_check(cdf: Sequence[float]) -> str | None:
 # pooled_submission (the members together, then the floors). Nothing here calls
 # a model. A problem's message holds the member's own numbers: it is for the
 # re-ask only and must never reach the public run log or an alert. A problem's
-# kind (invalid, units, range) is safe to log.
+# kind (PROBLEM_KINDS) is safe to log.
 
-PROBLEM_KINDS = ("invalid", "units", "range")
+# tails: the line for an open bound is missing, or its chance contradicts the stated percentiles (tail_fault).
+# labels: an outcome of a discrete question has no line or more than one, or a line names no outcome (label_fault).
+PROBLEM_KINDS = ("invalid", "units", "range", "tails", "labels")
+# A problem that leaves the answer usable: it is asked about once, and it still stands if nothing better comes.
+SOFT_KINDS = ("range", "tails", "labels")
+# Of those, the ones about the answer lines themselves: their re-ask asks for the lines again and nothing else.
+LINE_KINDS = ("tails", "labels")
 
 
 def _named_ends(bounds: Bounds) -> tuple[float, float]:
@@ -741,6 +755,51 @@ def with_tails(
             )
         out[p] = bound
     return out
+
+
+def missing_tails(bounds: Bounds, below: float | None, above: float | None) -> list[str]:
+    """What to say of each open bound's line that an answer does not have, the line as the prompt writes it."""
+    lines = (discrete_answer_format(Grid(bounds)) if answer_kind(bounds) == "pmf" else answer_format(bounds)).splitlines()
+    out = []
+    for side, tail, is_open in (("below", below, bounds.open_lower), ("above", above, bounds.open_upper)):
+        if is_open and tail is None:
+            line = next(line for line in lines if side in line.casefold())
+            out.append(f'the line "{line}" is missing')
+    return out
+
+
+def tail_fault(
+    stated: Mapping[float, float], bounds: Bounds, *, below: float | None = None, above: float | None = None
+) -> str | None:
+    """
+    What is wrong with the stated chance beyond the open bounds of an answer with_tails takes, in words for the re-ask,
+    or None. Its line is missing; or it contradicts a stated percentile: one that lies beyond the bound puts at least
+    its own share there, and one at the bound or inside it at most that share. with_tails lets two such through: a
+    chance of 0 beside a percentile beyond the bound, and more than the share of a percentile at the bound itself.
+    """
+    faults = missing_tails(bounds, below, above)
+    low, high = _named_ends(bounds)
+    for side, tail, is_open, named in (("below", below, bounds.open_lower, low), ("above", above, bounds.open_upper, high)):
+        if tail is None or not is_open:
+            continue
+        for p, value in sorted(stated.items(), reverse=side == "above"):
+            beyond = value < bounds.lower if side == "below" else value > bounds.upper
+            share = float(p) if side == "below" else 100.0 - float(p)
+            gap = share - 100.0 * float(tail) if beyond else 100.0 * float(tail) - share
+            if gap > LEVEL_TOLERANCE:
+                faults.append(
+                    f"it gives {plain_number(100.0 * float(tail))}% {side} {plain_number(named)}, but its Percentile "
+                    f"{plain_number(p)} is {plain_number(value)}"
+                )
+                break
+    return "; ".join(faults) or None
+
+
+def with_fault(problem: tuple[str, str] | None, kind: str, fault: str | None) -> tuple[str, str] | None:
+    """An answer's problem with a fault in its lines (LINE_KINDS) added: a soft problem gives way to it, both said."""
+    if fault is None or (problem is not None and problem[0] not in SOFT_KINDS):
+        return problem
+    return (kind, fault if problem is None else f"{fault}; {problem[1]}")
 
 
 def units_slip(
@@ -882,9 +941,10 @@ def answer_problem(
     """
     A member's whole answer, its stated percentiles and its stated tails, through the checks: the percentiles as
     written first (invalid, or a slip of units, read on the model's own numbers), then with the tails (with_tails: a
-    tail that contradicts a stated percentile is invalid), then as a distribution (member_problem). Returns the points
-    to build the member's CDF from, None when the answer cannot be used, and the problem, if any. Only an answer with
-    no problem or a range problem has points.
+    tail that contradicts a stated percentile is invalid), then as a distribution (member_problem), then for a missing
+    or contradicting tail that all of these let pass (tail_fault). Returns the points to build the member's CDF from,
+    None when the answer cannot be used, and the problem, if any. Only an answer with no problem or a soft one
+    (SOFT_KINDS) has points.
     """
     try:
         check_stated(stated)
@@ -900,7 +960,7 @@ def answer_problem(
     problem = member_problem(points, grid, latest, percent=percent)
     if problem is not None and problem[0] != "range":
         return None, problem
-    return points, problem
+    return points, with_fault(problem, "tails", tail_fault(stated, grid.bounds, below=below, above=above))
 
 
 def reask_text(
@@ -914,7 +974,8 @@ def reask_text(
     """
     What to show the model in its one re-ask: the mismatch, the range and the latest value. With percent_median (the
     median as written of an answer unsure_percent_median finds unsure), the re-ask names both readings of it and asks
-    for the answer again with a % sign after each value, instead of asking the model to check and repeat.
+    for the answer again with a % sign after each value, instead of asking the model to check and repeat. A fault in the
+    answer lines (LINE_KINDS) asks for the lines alone, never for reasoning.
     """
     def side(is_open: bool) -> str:
         return "open: the answer can lie beyond it" if is_open else "closed: the answer cannot lie beyond it"
@@ -934,6 +995,11 @@ def reask_text(
         lines.append(
             "Say which you mean: give your answer again in the same format, with a % sign after each value, such as "
             f"{written}% for percents as you wrote them or {shares}% for shares of 1."
+        )
+    elif problem[0] in LINE_KINDS:
+        lines.append(
+            "Correct this and keep every other number you still hold. Give all the answer lines again, each once, in "
+            "the same format, and nothing else."
         )
     else:
         lines.append(
@@ -964,19 +1030,19 @@ def settle_kinds(first: str | None, second: str | None, asked_again: bool) -> st
     """
     P2 (finding 4). Which answer a member keeps, from the problem kinds (PROBLEM_KINDS, None for no problem) of its
     first answer and of its answer to the one re-ask. A re-ask whose call failed, or that could not be read, counts as
-    "invalid". With no first problem the first stands. Not asked again: the first stands if its problem was range,
-    else the member is dropped. Asked again: the second stands if it has no problem or only range; else the first
-    stands if its problem was range; else the member is dropped. A valid first answer is never thrown away for a bad
-    re-ask.
+    "invalid". With no first problem the first stands. Not asked again: the first stands if its problem was soft
+    (SOFT_KINDS), else the member is dropped. Asked again: the second stands if it has no problem or a soft one; else
+    the first stands if its problem was soft; else the member is dropped. A usable first answer is never thrown away
+    for a bad re-ask.
     """
     for kind in (first, second):
         if kind is not None and kind not in PROBLEM_KINDS:
             raise ValueError(f"Unknown problem kind {kind!r}")
     if first is None:
         return "first"
-    if asked_again and (second is None or second == "range"):
+    if asked_again and (second is None or second in SOFT_KINDS):
         return "second"
-    return "first" if first == "range" else "drop"
+    return "first" if first in SOFT_KINDS else "drop"
 
 
 def settle_member(
@@ -1299,6 +1365,12 @@ _OUTCOME_LINE = re.compile(
 )
 
 
+# A line of a list whose label is several outcomes or none: "3-5: 10%", "10+: 5%", ">10: 5%".
+_OTHER_LABEL_LINE = re.compile(
+    r"^([<>≤≥=~]{0,2}\s*\d[\d,.]*\s*(?:\+|(?:-|–|to)\s*\d[\d,.]*)?)\s*:\s*[+\-]?\d[\d,.]*\s*%\s*$", re.IGNORECASE
+)
+
+
 def answer_kind(bounds: Bounds) -> str:
     """How a member answers: "pmf" (one probability an outcome) up to PMF_MAX_OUTCOMES outcomes, else "percentiles"."""
     count = bounds.inbound_outcome_count
@@ -1383,3 +1455,71 @@ def parse_discrete_answer(text: str, grid: Grid) -> Answer:
     if sum(pmf) <= 0:
         return Answer(None, None, None, None, ("invalid", "no probability is inside the question's range"))
     return Answer(None, pmf, tails.get("below"), tails.get("above"), None)
+
+
+def _label_of(line: str, grid: Grid) -> int | str | None:
+    """
+    What a cleaned line of a discrete answer is for: an outcome's index, "below" or "above", "" for an outcome's line
+    with no percent (not an answer line), the label itself when it names none of these, or None for any other line.
+    """
+    n, bounds = grid.outcomes, grid.bounds
+    found = _OUTCOME_LINE.match(line)
+    if found is None:
+        other = _OTHER_LABEL_LINE.match(line)
+        return None if other is None else other.group(1).strip()
+    side, label_text, value_text = found.groups()
+    label = _read_value(label_text)
+    index = None if label is None else _outcome_index(label, grid)
+    if "%" not in value_text:
+        return None if side is not None or index is None else ""
+    if side is None:
+        return label_text.strip() if index is None else index
+    side = side.lower()
+    end, bound, is_open = (0, 0.0, bounds.open_lower) if side == "below" else (n - 1, 1.0, bounds.open_upper)
+    names_the_end = label is not None and (index == end or abs(grid.location(label) - bound) <= 0.25 / n)
+    if names_the_end and (is_open or _read_percent(value_text)[0] == 0):
+        return side
+    return f"{side.capitalize()} {label_text.strip()}"
+
+
+def label_fault(text: str, grid: Grid) -> str | None:
+    """
+    What is wrong with the labels of a discrete answer that parse_discrete_answer reads, in words for the re-ask, or
+    None: an outcome with no line or more than one, a tail with more than one, or a line in the list whose label is
+    none of the ones asked for. The list is the text's last run of such lines, blank ones aside, from its first line
+    for an outcome or a tail, so that figures ("2024: 35%") and first drafts in the reasoning are no fault. A list in
+    parts is whole when the text has exactly one line for each outcome.
+    """
+    listed: list[int | str] = []
+    everywhere: list[int | str] = []
+    in_the_list = True
+    for line in reversed([_clean_line(line) for line in str(text).splitlines()]):
+        label = _label_of(line, grid)
+        if label is None:
+            # Words end the list, once a line of it has been met; a blank line does not.
+            in_the_list = in_the_list and not (line and listed)
+        elif label != "":
+            everywhere.append(label)
+            if in_the_list:
+                listed.append(label)
+    while listed and isinstance(listed[-1], str) and listed[-1][0].isdigit():
+        listed.pop()  # a year or a count right above the list
+    names = [plain_number(value) for value in grid.outcome_values()]
+    named = {"below": f"Below {names[0]}", "above": f"Above {names[-1]}", **dict(enumerate(names))}
+
+    def off(labels: Sequence[int | str]) -> tuple[list[str], list[str]]:
+        missing = [name for index, name in enumerate(names) if index not in labels]
+        return missing, [name for label, name in named.items() if labels.count(label) > 1]
+
+    missing, repeated = off(everywhere)
+    if missing or repeated:
+        missing, repeated = off(listed)
+    unknown = list(dict.fromkeys(str(label) for label in reversed(listed) if label not in named))
+    faults = []
+    if missing:
+        faults.append(f"there is no line for {', '.join(missing)}")
+    if repeated:
+        faults.append(f"there is more than one line for {', '.join(repeated)}")
+    if unknown:
+        faults.append(f"there is a line for {', '.join(unknown)}, which was not asked for")
+    return "; ".join(faults) or None

@@ -13,6 +13,27 @@ the fingerprint, then add a line at the top of the list:
 A model chosen by a repository variable is a setting, not code: log a change
 of one here by hand. Earlier changes are in the git history and LESSONS.md.
 
+- 2026-12-22 (fingerprint 0c0c5a95aced): How P2 reads a numeric answer, for
+  parity's numeric draws and for P2 itself, both off by default. An answer
+  with no line for an open bound, or whose chance beyond a bound contradicts
+  its percentiles, is now asked about once. So is a discrete answer that
+  leaves out an outcome, gives one twice, or gives a chance to something
+  that is no outcome. The second answer is then read
+  as before, and the first one stands if the second cannot be used. That
+  second ask is the only prompt that changed. Percentiles tied at an open
+  lower bound now count in the first bin, where an outcome on the bound
+  scores, not below the range.
+- 2026-12-21 (fingerprint ddaf292c8c80): Parity for numeric and discrete
+  questions (GLASS_EARTH_PARITY_NUMERIC, off by default; it acts only while
+  GLASS_EARTH_PARITY is on). When on, such a question gets five forecasts
+  from the same research, each asked with P2's prompt and read by P2's
+  rules, from the same model and at the same settings as the draws below.
+  The posted forecast is the mean of their distributions, with P2's floors
+  and checks. At least 3 of the 5 must be read, whatever stopped the
+  others. With fewer, or if the mean fails a check, the question gets
+  today's single forecast. Otherwise that forecast is made as well, never
+  posted, and sealed beside the posted one. Date questions and the parts of
+  conditional questions are unchanged. No prompt and no model id changed.
 - 2026-12-21 (fingerprint ddaf292c8c80): Parity with the public bot
   template (GLASS_EARTH_PARITY, off by default). When on, a yes/no or
   multiple choice question gets five forecasts from the same research,
@@ -22,7 +43,8 @@ of one here by hand. Earlier changes are in the git history and LESSONS.md.
   read. With fewer than 3 read after one more round, the question gets
   today's single forecast, unless a money limit stopped the draws: then
   the 1 or 2 read are used. A forecast cut off at its token limit is
-  dropped. Today's single forecast is made as well from the same research,
+  dropped. So is one whose reply was refused or ended in an error, even if
+  it holds text (added 22 December). Today's single forecast is made as well from the same research,
   never posted, and sealed beside the posted one, so the two can be
   compared. Money: at most US$0.80 a question (GLASS_EARTH_PARITY_MAX_USD)
   and US$1.60 a high-value one (GLASS_EARTH_PARITY_HIGH_VALUE_MAX_USD),

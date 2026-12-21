@@ -34,6 +34,16 @@ evening: "Yes: drop a cut-off reply for the unposted single forecast too.
 That question then has no pair." A reply dropped this way is never asked
 again: forecasting-tools' own second try (allowed_tries) is not made for it,
 while any other error keeps its tries.
+
+A third, for a model built with whole_answers_only and no other call (so not
+the unposted single forecast's): a reply that was refused or that ended in an
+error is an error too (RefusedReply), whatever text it holds, raised after
+the call is booked. (rule) Alex, 22 Dec 2026: "For parity's draws, also drop
+a reply whose finish reason is content_filter, refusal or error, even if it
+holds text. Keep its cost booked." Anthropic's models can end a reply with
+the stop reason "refusal" partway through, as HTTP 200, and it is billed.
+finish_reasons and refused_or_errored say how a reply ended and where that is
+read from.
 """
 
 from __future__ import annotations
@@ -97,7 +107,25 @@ class NoAnswerText(RuntimeError):
     """A reply holds no answer text, and its reasoning text is not read as one (MeteredLlm, whole_answers_only)."""
 
 
-# The errors of a reply dropped whole (whole_answers_only, whole_answers_from).
+class RefusedReply(RuntimeError):
+    """
+    A reply was refused or ended in an error, so nothing of it is used
+    (MeteredLlm, whole_answers_only). `kind` is REFUSED or ERRORED.
+    """
+
+    def __init__(self, message: str, kind: str) -> None:
+        super().__init__(message)
+        self.kind = kind
+
+
+# The two kinds of RefusedReply, and the finish reasons of each, in lower case.
+REFUSED = "refused"
+ERRORED = "error"
+_REFUSED_REASONS = frozenset({"content_filter", "refusal"})
+_ERROR_REASONS = frozenset({"error"})
+
+# The errors of a reply dropped whole under both whole_answers_only and
+# whole_answers_from. RefusedReply is not one: only whole_answers_only raises it.
 DROPPED_REPLIES: tuple[type[RuntimeError], ...] = (CutOffAtLimit, NoAnswerText)
 
 
@@ -131,6 +159,63 @@ def ended_at_limit(response: Any, max_tokens: int) -> bool:
         pass
     written = getattr(getattr(response, "usage", None), "completion_tokens", None)
     return isinstance(written, int) and not isinstance(written, bool) and written >= max_tokens
+
+
+def _first_choice(response: Any) -> Any:
+    try:
+        return response.choices[0]
+    except (AttributeError, IndexError, TypeError):
+        return None
+
+
+def _provider_field(item: Any, name: str) -> Any:
+    """A field the provider sent, on a choice or a message: litellm keeps the ones it does not know apart."""
+    kept = getattr(item, "provider_specific_fields", None)
+    if isinstance(kept, dict) and kept.get(name) is not None:
+        return kept[name]
+    return getattr(item, name, None)
+
+
+def finish_reasons(response: Any) -> dict[str, str | None]:
+    """
+    How a reply ended, by two names, each None when it is not there:
+
+    - "finish_reason": litellm's. litellm (1.105.1) turns "error", and every
+      word it does not know, into "stop", and "refusal" into "content_filter".
+    - "native_finish_reason": OpenRouter's own field of that name, the model's
+      own word ("end_turn", "refusal"). litellm keeps it in the choice's
+      provider_specific_fields. When litellm has changed the finish_reason, it
+      puts the one received there instead, over OpenRouter's, so an "error" is
+      found here. The one word lost is then the model's own beside an "error":
+      the reply is dropped either way, so nothing is done to keep it.
+    """
+    choice = _first_choice(response)
+    found = {
+        "finish_reason": getattr(choice, "finish_reason", None),
+        "native_finish_reason": _provider_field(choice, "native_finish_reason"),
+    }
+    return {name: value if isinstance(value, str) else None for name, value in found.items()}
+
+
+def refused_or_errored(response: Any) -> str | None:
+    """
+    REFUSED when a reply was refused (either finish reason is content_filter
+    or refusal, in any case, or the message holds a refusal), ERRORED when it
+    ended in an error (either finish reason is error, or the choice holds an
+    error with a message or a code), else None.
+    """
+    choice = _first_choice(response)
+    ended = {reason.strip().lower() for reason in finish_reasons(response).values() if reason is not None}
+    refusal = _provider_field(getattr(choice, "message", None), "refusal")
+    if ended & _REFUSED_REASONS or (isinstance(refusal, str) and refusal.strip()):
+        return REFUSED
+    error = _provider_field(choice, "error")
+    if isinstance(error, dict):
+        # As litellm reads one at the top of a reply: an empty error object is not an error.
+        error = error.get("message") or error.get("code") is not None
+    if ended & _ERROR_REASONS or error:
+        return ERRORED
+    return None
 
 
 def has_answer_text(response: Any) -> bool:
@@ -225,7 +310,8 @@ class MeteredLlm(GeneralLlm):
         # Waits before each new try after a dropped connection; none: no new try.
         self.retry_waits = tuple(retry_waits)
         # True: a reply cut off at the output limit, or with no answer text,
-        # is an error once it is booked (ruling 5 of 21 Dec 2026, at the top).
+        # is an error once it is booked (ruling 5 of 21 Dec 2026, at the top),
+        # and so is one that was refused or ended in an error.
         self.whole_answers_only = whole_answers_only
 
     @property
@@ -263,7 +349,8 @@ class MeteredLlm(GeneralLlm):
             wait=tenacity.wait_random_exponential(exp_base=2, multiplier=10, min=5, max=60),
             reraise=True,
             stop=tenacity.stop_after_attempt(self.allowed_tries),
-            retry=tenacity.retry_if_exception_type(Exception) & tenacity.retry_if_not_exception_type(DROPPED_REPLIES),
+            retry=tenacity.retry_if_exception_type(Exception)
+            & tenacity.retry_if_not_exception_type((*DROPPED_REPLIES, RefusedReply)),
         )
         async def a_try() -> Any:
             return await self._mockable_direct_call_to_model(prompt)
@@ -292,6 +379,15 @@ class MeteredLlm(GeneralLlm):
             self.meter.settle(reservation, usage_from_response(response))
             if self.watch is not None:
                 self.watch.note(self.model, self.purpose, is_empty_answer(response))
+            if self.whole_answers_only:
+                # Booked above at what it cost. The message holds no model output. Looked at
+                # first: a refused reply is named so when it is also empty or cut off.
+                kind = refused_or_errored(response)
+                if kind is not None:
+                    how = "was refused" if kind == REFUSED else "ended in an error"
+                    raise RefusedReply(
+                        f"{self.model} ({self.purpose}): the reply {how}, so it is not used", kind
+                    )
             if self.whole_answers_now():
                 # Booked above at what it cost. The messages hold no model output.
                 if ended_at_limit(response, self.max_output_tokens):

@@ -207,6 +207,8 @@ def member_note(
     """One member's part of the ledger note: the answer as read (numbers only) and what became of it."""
     if result not in RESULTS or (reason is not None and reason not in REASONS):
         raise ValueError(f"Unknown result {result!r} or reason {reason!r}")
+    if first_problem is not None and first_problem not in numeric.PROBLEM_KINDS:
+        raise ValueError(f"Unknown problem kind {first_problem!r}")
     stated = None
     if answer is not None and answer.stated is not None:
         stated = [[p, float(v)] for p, v in sorted(answer.stated.items())]
@@ -255,7 +257,9 @@ def read_answer(
         problem = numeric.discrete_problem(answer.pmf, grid, below=answer.below or 0.0, above=answer.above or 0.0)
         if problem is not None and problem[0] != "range":
             return answer, None, problem
-        return answer, answer, problem
+        fault = "; ".join(numeric.missing_tails(grid.bounds, answer.below, answer.above)) or None
+        problem = numeric.with_fault(problem, "tails", fault)
+        return answer, answer, numeric.with_fault(problem, "labels", numeric.label_fault(text, grid))
     answer = numeric.parse_numeric_answer(text, grid.bounds, unit)
     if answer.problem is not None or answer.stated is None:
         return answer, None, answer.problem
@@ -263,6 +267,10 @@ def read_answer(
         answer.stated, grid, below=answer.below, above=answer.above, percent=percent and not answer.marked
     )
     return answer, points, problem
+
+
+class ReaskNotMade(Exception):
+    """Raised by ask_member's `ask` in place of a re-ask it does not make: the member stands as if none was allowed."""
 
 
 async def ask_member(
@@ -280,10 +288,11 @@ async def ask_member(
     """
     One member's P2 forecast. The first call's exception propagates (the caller notes it). An answer with a problem
     is asked about once, when may_reask() allows: the prompt, the first answer and the re-ask, as three messages. An
-    exception from the re-ask counts as an invalid second answer, and stands P2 down when stands_down(error). An answer
+    exception from the re-ask counts as an invalid second answer, and stands P2 down when stands_down(error), unless the
+    first answer had only a fault in its lines (numeric.LINE_KINDS). An answer
     that raises while it is read is invalid too (never a failed call). settle_kinds picks the answer; its CDF gets P2's
-    floors (to_submission_p2). When the floors refuse the re-ask's answer, a first answer whose only problem was range
-    is used instead; a refusal of every usable answer is "floors". When the re-ask's answer is used, the reasoning
+    floors (to_submission_p2). When the floors refuse the re-ask's answer, a first answer whose only problem was soft
+    (numeric.SOFT_KINDS) is used instead; a refusal of every usable answer is "floors". When the re-ask's answer is used, the reasoning
     published is the first answer followed by the second. On a question in percent, a first answer whose values all
     lie between 0 and 1 can be shares of 1 or a right answer under 1% where the range holds both
     (numeric.unsure_percent_median): its re-ask names both readings, and a second answer without a % sign after each
@@ -322,13 +331,16 @@ async def ask_member(
             second_text = await ask(messages)
         except asyncio.CancelledError:
             raise
+        except ReaskNotMade:
+            asked_again = False
         except Exception as error:
             second_problem = ("invalid", "the second answer could not be had")
-            if stands_down(error):
+            # A fault in the lines alone is asked about for the better: that call's failure costs no other question.
+            if first_kind not in numeric.LINE_KINDS and stands_down(error):
                 stand_down = type(error).__name__
         else:
             second_answer, second_points, second_problem = read(second_text)
-            usable = second_problem is None or second_problem[0] == "range"
+            usable = second_problem is None or second_problem[0] in numeric.SOFT_KINDS
             if unsure is not None and usable and second_answer.stated is not None and not second_answer.marked:
                 # Asked which reading it means, the model did not say: a reading P2 picked could be wrong by 100 times.
                 second_points = None
@@ -348,12 +360,12 @@ async def ask_member(
             first_problem=first_kind,
         )
         return MemberResult(False, None, None, None, note, stand_down)
-    # The answers to try, in order: the one settle_kinds picked, then a first answer whose only problem was range.
+    # The answers to try, in order: the one settle_kinds picked, then a first answer whose only problem was soft.
     tries: list[tuple[numeric.Answer, Any, str]] = []
     if choice == "second":
         assert second_answer is not None and second_text is not None
         tries.append((second_answer, second_points, f"{first.rstrip()}\n\n{second_text.lstrip()}"))
-        if first_kind == "range" and points is not None:
+        if first_kind in numeric.SOFT_KINDS and points is not None:
             tries.append((answer, points, first))
     else:
         tries.append((answer, points, first))

@@ -136,7 +136,7 @@ class TheMix(OfflineTestCase):
         self.assertEqual([len(by_id[q].options) for q in range(95025, 95033)], [3, 4, 5, 6, 3, 4, 5, 6])
         # Six re-asks are scripted (calculated): the P2 cases of the design's section 9.
         reasked = sorted(int(k) for k, v in answers.items() if v.get("p2_again") is not None)
-        self.assertEqual(reasked, [95034, 95036, 95039, 95043, 95044, 95056])
+        self.assertEqual(reasked, [95034, 95036, 95039, 95043, 95044, 95049, 95056])
         scripted = sorted(int(k) for k, v in answers.items() if v.get("p2_first") is not None)
         self.assertEqual(scripted, list(range(95033, 95057)))
         document = json.loads((GOLDEN_FILE.parent / "questions.json").read_text(encoding="utf-8"))
@@ -174,7 +174,8 @@ class TheMix(OfflineTestCase):
 # ------------------------------------------------------------ switch on and shadow (part 5)
 
 # P2's scripted cases (P2 design, section 9): the questions asked again, and the two that fall back.
-REASKED = {95034, 95036, 95039, 95043, 95044, 95056}
+# 95049's first answer leaves out an outcome, and so does its second, which is then used.
+REASKED = {95034, 95036, 95039, 95043, 95044, 95049, 95056}
 FALLBACKS = {95043, 95044}
 # The runs with the switch on: each floor one question at a time, and the default floor (5%) eight at once.
 ON_RUNS = (("1", 1), ("2", 1), ("5", 1), (None, 8))
@@ -324,7 +325,7 @@ class SwitchOn(OfflineTestCase):
                 result = self.mix("true", floor, at_once)
                 kinds = {qid: result.kinds.get(qid, []) for qid in self.questions}
                 self.assertEqual({qid for qid, k in kinds.items() if "p2_again" in k}, REASKED)
-                self.assertEqual(sum(k.count("p2_again") for k in kinds.values()), 6)
+                self.assertEqual(sum(k.count("p2_again") for k in kinds.values()), len(REASKED))
                 for qid, k in sorted(kinds.items()):
                     self.assertEqual(k.count("p2_first"), 1 if qid in self.p2_ids else 0, qid)
                     self.assertLessEqual(k.count("p2_again"), 1, qid)

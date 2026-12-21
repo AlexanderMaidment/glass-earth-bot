@@ -9,6 +9,14 @@ From the repository's top folder (under a minute):
 
     .venv\\Scripts\\python.exe scripts\\parity_dry_run.py
     .venv\\Scripts\\python.exe scripts\\parity_dry_run.py --questions 60 --caps 4.30 19.40 --at-once 1 8
+
+With --mixed AMOUNT it prints instead the mixed day of 40 and 60 questions
+with GLASS_EARTH_PARITY_NUMERIC on (dry.mixed_days), a draw costing AMOUNT.
+A numeric draw and a re-ask can have costs of their own, and a share of the
+numeric draws can be asked again:
+
+    .venv\\Scripts\\python.exe scripts\\parity_dry_run.py --mixed 0.0228
+    .venv\\Scripts\\python.exe scripts\\parity_dry_run.py --mixed 0.0228 --numeric-draw 0.03 --reask 0.03 --reask-share 0.1
 """
 
 from __future__ import annotations
@@ -41,9 +49,19 @@ def main(argv: list[str] | None = None) -> int:
         help="a high-value question's cap, which every question of the day here has "
         "(default: GLASS_EARTH_PARITY_HIGH_VALUE_MAX_USD's default)",
     )
+    parser.add_argument("--mixed", type=Decimal, default=None, metavar="AMOUNT", help="the mixed day, a draw at this many US dollars")
+    parser.add_argument("--numeric-draw", type=Decimal, default=None, metavar="AMOUNT", help="with --mixed: a numeric or discrete draw's cost (default: --mixed's)")
+    parser.add_argument("--reask", type=Decimal, default=None, metavar="AMOUNT", help="with --mixed: a re-ask's cost (default: --numeric-draw's)")
+    parser.add_argument("--reask-share", type=Decimal, default=Decimal(0), metavar="SHARE", help="with --mixed: the share of numeric and discrete draws asked again, 0 to 1 (default 0)")
     args = parser.parse_args(argv)
     spend = args.spend.resolve()
     inputs = dry.measure(spend, args.day)
+    if args.mixed is not None:
+        print(dry.mixed_days(
+            inputs, spend, draw_usd=args.mixed, numeric_draw_usd=args.numeric_draw, reask_usd=args.reask,
+            reask_share=args.reask_share,
+        ))
+        return 0
     days = [
         dry.run_day(inputs, spend_path=spend, cap=cap, questions=args.questions, at_once=at_once,
                     scenario=scenario, max_usd=args.max_usd, on=on, high_value_max_usd=args.high_value_max_usd)
