@@ -291,7 +291,10 @@ with parity off it does nothing, and the run's first lines say so.
 
 With it on, a numeric or discrete question gets parity's five draws too. Each
 is asked with P2's prompt, read by P2's rules and asked again once if there is
-a problem with its answer. The mean of the draws' distributions is posted,
+a problem with its answer. A small fault in an answer that can still be read (a
+line left out, given twice or for no outcome, a chance beyond a bound that
+contradicts the percentiles) is asked about too, and the first answer is still
+used if the second one cannot be. The mean of the draws' distributions is posted,
 after P2's floors and checks. At least 3 of the 5 must be read, whatever
 stopped the others. With fewer, or if the mean fails a check, today's single
 forecast is posted. Today's forecast is otherwise made unposted, for the pair.

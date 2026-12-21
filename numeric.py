@@ -681,11 +681,12 @@ def range_check(cdf: Sequence[float]) -> str | None:
 # kind (PROBLEM_KINDS) is safe to log.
 
 # tails: the line for an open bound is missing, or its chance contradicts the stated percentiles (tail_fault).
-PROBLEM_KINDS = ("invalid", "units", "range", "tails")
+# labels: an outcome of a discrete question has no line or more than one, or a line names no outcome (label_fault).
+PROBLEM_KINDS = ("invalid", "units", "range", "tails", "labels")
 # A problem that leaves the answer usable: it is asked about once, and it still stands if nothing better comes.
-SOFT_KINDS = ("range", "tails")
+SOFT_KINDS = ("range", "tails", "labels")
 # Of those, the ones about the answer lines themselves: their re-ask asks for the lines again and nothing else.
-LINE_KINDS = ("tails",)
+LINE_KINDS = ("tails", "labels")
 
 
 def _named_ends(bounds: Bounds) -> tuple[float, float]:
@@ -1364,6 +1365,12 @@ _OUTCOME_LINE = re.compile(
 )
 
 
+# A line of a list whose label is several outcomes or none: "3-5: 10%", "10+: 5%", ">10: 5%".
+_OTHER_LABEL_LINE = re.compile(
+    r"^([<>≤≥=~]{0,2}\s*\d[\d,.]*\s*(?:\+|(?:-|–|to)\s*\d[\d,.]*)?)\s*:\s*[+\-]?\d[\d,.]*\s*%\s*$", re.IGNORECASE
+)
+
+
 def answer_kind(bounds: Bounds) -> str:
     """How a member answers: "pmf" (one probability an outcome) up to PMF_MAX_OUTCOMES outcomes, else "percentiles"."""
     count = bounds.inbound_outcome_count
@@ -1448,3 +1455,71 @@ def parse_discrete_answer(text: str, grid: Grid) -> Answer:
     if sum(pmf) <= 0:
         return Answer(None, None, None, None, ("invalid", "no probability is inside the question's range"))
     return Answer(None, pmf, tails.get("below"), tails.get("above"), None)
+
+
+def _label_of(line: str, grid: Grid) -> int | str | None:
+    """
+    What a cleaned line of a discrete answer is for: an outcome's index, "below" or "above", "" for an outcome's line
+    with no percent (not an answer line), the label itself when it names none of these, or None for any other line.
+    """
+    n, bounds = grid.outcomes, grid.bounds
+    found = _OUTCOME_LINE.match(line)
+    if found is None:
+        other = _OTHER_LABEL_LINE.match(line)
+        return None if other is None else other.group(1).strip()
+    side, label_text, value_text = found.groups()
+    label = _read_value(label_text)
+    index = None if label is None else _outcome_index(label, grid)
+    if "%" not in value_text:
+        return None if side is not None or index is None else ""
+    if side is None:
+        return label_text.strip() if index is None else index
+    side = side.lower()
+    end, bound, is_open = (0, 0.0, bounds.open_lower) if side == "below" else (n - 1, 1.0, bounds.open_upper)
+    names_the_end = label is not None and (index == end or abs(grid.location(label) - bound) <= 0.25 / n)
+    if names_the_end and (is_open or _read_percent(value_text)[0] == 0):
+        return side
+    return f"{side.capitalize()} {label_text.strip()}"
+
+
+def label_fault(text: str, grid: Grid) -> str | None:
+    """
+    What is wrong with the labels of a discrete answer that parse_discrete_answer reads, in words for the re-ask, or
+    None: an outcome with no line or more than one, a tail with more than one, or a line in the list whose label is
+    none of the ones asked for. The list is the text's last run of such lines, blank ones aside, from its first line
+    for an outcome or a tail, so that figures ("2024: 35%") and first drafts in the reasoning are no fault. A list in
+    parts is whole when the text has exactly one line for each outcome.
+    """
+    listed: list[int | str] = []
+    everywhere: list[int | str] = []
+    in_the_list = True
+    for line in reversed([_clean_line(line) for line in str(text).splitlines()]):
+        label = _label_of(line, grid)
+        if label is None:
+            # Words end the list, once a line of it has been met; a blank line does not.
+            in_the_list = in_the_list and not (line and listed)
+        elif label != "":
+            everywhere.append(label)
+            if in_the_list:
+                listed.append(label)
+    while listed and isinstance(listed[-1], str) and listed[-1][0].isdigit():
+        listed.pop()  # a year or a count right above the list
+    names = [plain_number(value) for value in grid.outcome_values()]
+    named = {"below": f"Below {names[0]}", "above": f"Above {names[-1]}", **dict(enumerate(names))}
+
+    def off(labels: Sequence[int | str]) -> tuple[list[str], list[str]]:
+        missing = [name for index, name in enumerate(names) if index not in labels]
+        return missing, [name for label, name in named.items() if labels.count(label) > 1]
+
+    missing, repeated = off(everywhere)
+    if missing or repeated:
+        missing, repeated = off(listed)
+    unknown = list(dict.fromkeys(str(label) for label in reversed(listed) if label not in named))
+    faults = []
+    if missing:
+        faults.append(f"there is no line for {', '.join(missing)}")
+    if repeated:
+        faults.append(f"there is more than one line for {', '.join(repeated)}")
+    if unknown:
+        faults.append(f"there is a line for {', '.join(unknown)}, which was not asked for")
+    return "; ".join(faults) or None

@@ -16,7 +16,9 @@ of one here by hand. Earlier changes are in the git history and LESSONS.md.
 - 2026-12-22 (fingerprint 0c0c5a95aced): How P2 reads a numeric answer, for
   parity's numeric draws and for P2 itself, both off by default. An answer
   with no line for an open bound, or whose chance beyond a bound contradicts
-  its percentiles, is now asked about once. The second answer is then read
+  its percentiles, is now asked about once. So is a discrete answer that
+  leaves out an outcome, gives one twice, or gives a chance to something
+  that is no outcome. The second answer is then read
   as before, and the first one stands if the second cannot be used. That
   second ask is the only prompt that changed. Percentiles tied at an open
   lower bound now count in the first bin, where an outcome on the bound

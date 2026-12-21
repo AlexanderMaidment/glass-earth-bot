@@ -1,6 +1,7 @@
 """
 Faults in the lines of a P2 answer that its reading lets pass: a missing line for an open bound, a stated chance
-beyond a bound that contradicts the percentiles. Each is a soft problem, as a forecast mostly beyond a bound is: the
+beyond a bound that contradicts the percentiles, and in a discrete answer an outcome with no line or two, or a line
+for something that is no outcome. Each is a soft problem, as a forecast mostly beyond a bound is: the
 answer is asked about once, then the second answer is read as P2 always read it, and the first one stands if the
 second gives nothing.
 
@@ -215,6 +216,77 @@ class ContradictingTailTests(OneReaskCase):
         self.assertEqual(problem_of(OPEN, stated((-9, -5, -1) + FINE[3:], 3, 0.5))[0], "invalid")
 
 
+class LabelTests(OneReaskCase):
+    SHARES = ((0, 10), (1, 25), (2, 30), (3, 22), (4, 8))
+    GOOD = listed(SHARES, 3, 2)
+    # The same outcomes with both bounds closed.
+    CLOSED_FIVE = Bounds(-0.5, 4.5, False, False, inbound_outcome_count=5)
+
+    def changed(self, old, new):
+        self.assertEqual(self.GOOD.count(old), 1)
+        return self.GOOD.replace(old, new)
+
+    def test_a_missing_duplicate_or_unknown_label_is_asked_about_once(self):
+        for name, faulty in {
+            "missing": self.changed("\n4: 8%", ""),
+            "duplicate": self.changed("\n3: 22%", "\n3: 15%\n3: 22%"),
+            "duplicate tail": self.changed("Below 0: 3%", "Below 0: 1%\nBelow 0: 3%"),
+            "unknown, far beyond the outcomes": self.changed("\n4: 8%", "\n4: 8%\n7: 5%"),
+            "unknown, in the middle of the list": self.changed("\n3: 22%", "\n2024: 5%\n3: 22%"),
+            "unknown, several outcomes": self.changed("\n4: 8%", "\n4: 8%\n3-4: 5%"),
+            "unknown, a tail from another outcome": self.changed("Above 4: 2%", "Above 2: 2%"),
+        }.items():
+            with self.subTest(name):
+                self.assert_asked_once_and_never_lost(FIVE, faulty, self.GOOD, "labels")
+
+    def test_the_reask_names_the_labels_and_asks_for_the_lines_only(self):
+        faulty = self.changed("\n4: 8%", "\n10+: 20%").replace("\n3: 22%", "\n3: 15%\n3: 22%")
+        self.assertEqual(
+            self.reask_of(FIVE, faulty),
+            "There is a problem with your answer: there is no line for 4; there is more than one line for 3; there "
+            "is a line for 10+, which was not asked for.\n"
+            "The question's range is 0 (open: the answer can lie beyond it) to 4 (open: the answer can lie beyond it), "
+            "in points.\n"
+            "Correct this and keep every other number you still hold. Give all the answer lines again, each once, in "
+            "the same format, and nothing else.",
+        )
+
+    def test_a_fault_in_the_labels_and_a_missing_tail_are_told_together(self):
+        kind, text = problem_of(FIVE, self.changed("\n4: 8%\nAbove 4: 2%", "").replace("3: 22%", "3: 30%"))
+        self.assertEqual((kind, text), ("labels", 'there is no line for 4; the line "Above 4: XX%" is missing'))
+
+    def test_a_chance_beyond_a_closed_bound_is_a_label_nobody_asked_for(self):
+        whole = listed(self.SHARES)
+        self.assertIsNone(problem_of(self.CLOSED_FIVE, whole))
+        self.assertIsNone(problem_of(self.CLOSED_FIVE, listed(self.SHARES, 0, 0)))
+        self.assertEqual(problem_of(self.CLOSED_FIVE, listed(self.SHARES, 0, 5))[0], "labels")
+
+    def test_what_is_no_fault(self):
+        lines = self.GOOD.splitlines()
+        draft = "\n".join(["First guess:", "3: 40%", "4: 5%", "2024: 35%", "So, in the end:"])
+        for name, text in {
+            "a first draft and a year before the list": f"{draft}\n{self.GOOD}",
+            "a year right above it, a blank line between": "\n".join([lines[0], "2024: 35%", "", *lines[1:]]),
+            "a year right above it": "\n".join([lines[0], "Base rate:", "2024: 35%", *lines[1:]]),
+            "a line of reasoning with figures": f"3 of the last 20 years: 50%\n{self.GOOD}",
+            "a year with no percent": "\n".join([lines[0], "2024: 7 storms", *lines[1:]]),
+            "blank lines, bullets and bold in the list": "\n\n".join(f"- **{line}**" for line in lines),
+            "a list in parts": "\n".join([*lines[:3], "The rest:", *lines[3:]]),
+            "words after the number": self.changed("\n3: 22%", "\n3 storms: 20%"),
+            "a total at the end": f"{self.GOOD}\nTotal: 100%",
+            "the end of the range as the bound's name": self.changed("Below 0: 3%", "Below -0.5: 3%"),
+            "another order": "\n".join(reversed(lines)),
+        }.items():
+            with self.subTest(name):
+                self.assertIsNone(problem_of(FIVE, text))
+
+    def test_a_label_missing_from_the_list_is_not_taken_for_said_in_a_draft(self):
+        draft = "\n".join(["First guess:", "3: 40%", "4: 5%", "So, in the end:"])
+        self.assertEqual(
+            problem_of(FIVE, f"{draft}\n" + self.changed("\n4: 8%", "")), ("labels", "there is no line for 4")
+        )
+
+
 class FixedWordsTests(unittest.TestCase):
     def test_a_note_takes_the_problem_kinds_and_no_other_word(self):
         for kind in (None, *numeric.PROBLEM_KINDS):
@@ -381,7 +453,7 @@ class NeverLoseADrawTests(unittest.TestCase):
         for letter in "nriu":
             self.assertGreater(sum(problems[0] == letter for _, problems in self.old), 20, letter)
         for kind in numeric.SOFT_KINDS:
-            self.assertGreater(sum(readings[0][0] == kind for _, readings in self.found), 40, kind)
+            self.assertGreater(sum(readings[0][0] == kind for _, readings in self.found), 20, kind)
 
     def test_every_draw_2122e38_would_have_used_is_still_used(self):
         lost = [

@@ -433,8 +433,9 @@ class LiveAsOffTests(MixCase):
                 kinds = [kind for each in on.kinds.values() for kind in each]
                 used = sum(1 for record in on.records.values() if (record.get("p2") or {}).get("used"))
                 # The on dry run's counts at 3b69720 (m): 38 questions post the golden's forecast (36 of other types and
-                # the 2 fallbacks), 24 first asks, 6 re-asks and 22 P2 forecasts used.
-                self.assertEqual((len(as_golden), kinds.count("p2_first"), kinds.count("p2_again"), used), (38, 24, 6, 22))
+                # the 2 fallbacks), 24 first asks, 6 re-asks and 22 P2 forecasts used. A 7th re-ask since 22 Dec 2026,
+                # for the outcome 95049's answer leaves out.
+                self.assertEqual((len(as_golden), kinds.count("p2_first"), kinds.count("p2_again"), used), (38, 24, 7, 22))
                 self.assertEqual((on.shadow_spend, on.shadow_records, on.pass_line), ([], {}, None))
         for switch in ("", "true"):
             with self.subTest(switch=switch or "off", bot="no book"):

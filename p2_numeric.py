@@ -258,7 +258,8 @@ def read_answer(
         if problem is not None and problem[0] != "range":
             return answer, None, problem
         fault = "; ".join(numeric.missing_tails(grid.bounds, answer.below, answer.above)) or None
-        return answer, answer, numeric.with_fault(problem, "tails", fault)
+        problem = numeric.with_fault(problem, "tails", fault)
+        return answer, answer, numeric.with_fault(problem, "labels", numeric.label_fault(text, grid))
     answer = numeric.parse_numeric_answer(text, grid.bounds, unit)
     if answer.problem is not None or answer.stated is None:
         return answer, None, answer.problem
