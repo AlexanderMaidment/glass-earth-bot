@@ -48,12 +48,12 @@ class SettingsTests(OfflineTestCase):
         import asknews_source
 
         names = {
-            parity.PARITY_ENV, parity.MODEL_ENV, parity.MAX_USD_ENV, parity.HIGH_VALUE_MAX_USD_ENV,
+            parity.PARITY_ENV, parity.MODEL_ENV, parity.MAX_USD_ENV, parity.HIGH_VALUE_MAX_USD_ENV, parity.NUMERIC_ENV,
             asknews_source.SWITCH_ENV, asknews_source.PRICE_ENV,
             asknews_source.API_KEY_ENV, asknews_source.CLIENT_ID_ENV, asknews_source.SECRET_ENV,
         }
-        # Nine since Alex's answer 6 of 21 Dec 2026, evening (the high-value cap).
-        self.assertEqual(len(names), 9)
+        # Nine since Alex's answer 6 of 21 Dec 2026, evening (the high-value cap); ten with the numeric switch.
+        self.assertEqual(len(names), 10)
         top = Path(__file__).resolve().parent.parent
         source = (top / "tests" / "support.py").read_text(encoding="utf-8")
         cleared = re.search(r"for _name in \((.*?)\):\s*\n\s*os\.environ\.pop\(_name, None\)", source, re.S)

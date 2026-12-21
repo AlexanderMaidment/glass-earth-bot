@@ -1264,6 +1264,26 @@ class SpendMeter:
             self._draws_open += worst_case
             return DrawSlot(worst_case=worst_case, tag=current_question.get())
 
+    def widen_draw(self, slot: DrawSlot, next_worst: Decimal) -> bool:
+        """
+        The check before a running draw makes one more call it had not counted
+        (a numeric draw's re-ask, parity.Gate.start_reask): what the draw has
+        booked and this call's worst case are its worst case from now on, when
+        that still fits in the quarter of the cap (open_draw). False, and the
+        slot is as it was, when it does not fit.
+        """
+        if not isinstance(next_worst, Decimal):
+            raise TypeError("Money must be Decimal")
+        with self._lock:
+            if slot.closed or self.parity_stopped():
+                return False
+            more = max(ZERO, slot.booked + next_worst - slot.worst_case)
+            if self.failed_draws_today + self._draws_open + more > self.failed_draw_allowance:
+                return False
+            slot.worst_case += more
+            self._draws_open += more
+            return True
+
     def close_draw(
         self, slot: DrawSlot, *, failed: bool, number: int | None = None, error_type: str | None = None
     ) -> None:

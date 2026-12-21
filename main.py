@@ -8,7 +8,7 @@ import re
 import statistics
 import sys
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from contextvars import Context, ContextVar, copy_context
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -200,6 +200,7 @@ from spend import (
     ShadowAllowanceReached,
     SpendCapReached,
     SpendMeter,
+    current_draw,
     current_question,
     daily_cap_setting_from_env,
     estimate_tokens,
@@ -1258,6 +1259,9 @@ class GlassEarthBot(ForecastBot):
             self.alerts.add("setting_ignored", detail=ensemble_clash)
         self._parity_llm: MeteredLlm | None = None
         self._parity_notes: dict[int, dict[str, Any]] = {}
+        # A numeric question's unposted single forecast and which of today's tries
+        # made it (_forecast_steps), while its draws are made (_parity_predictions).
+        self._parity_singles: dict[int, tuple[ReasonedPrediction[PredictionTypes], str]] = {}
         self._parity_history: parity.History | None = None
         self._parity_done: set[int] = set()
         # The quarter of the day's cap that failed draws may book (ruling 8 of
@@ -1454,6 +1458,14 @@ class GlassEarthBot(ForecastBot):
         # switch off, and whenever the question gets today's single call below.
         draws = await self._parity_predictions(question, research_to_use)
         if draws is not None:
+            if self.p2_numeric == "shadow" and isinstance(question, NumericQuestion):
+                # P2's shadow is asked about this question as about any other; the live
+                # forecast it is handed is the one posted.
+                live = draws
+                if self._parity_draws_stand(question):
+                    pooled = self._p2_pool(question, [draw.prediction_value for draw in draws])
+                    live = [draws[0].model_copy(update={"prediction_value": pooled})]
+                self._p2_hand_off(question, research_to_use, live)
             return ResearchWithPredictions(
                 research_report=research, summary_report=summary_report, errors=[], predictions=draws
             )
@@ -1642,17 +1654,20 @@ class GlassEarthBot(ForecastBot):
     def _p2_late(self) -> bool:
         return self.run_budget is not None and self.run_budget.no_time_for_another_try()
 
-    def _p2_reask_cost(self, forecaster_model: str, question_tokens: int) -> Decimal:
+    def _p2_reask_cost(
+        self, forecaster_model: str, question_tokens: int, max_tokens: int = FORECASTER_MAX_TOKENS
+    ) -> Decimal:
         """
         The worst case of one P2 re-ask: the prompt (its research with the AskNews
-        articles, when that source is on), the first answer and the re-ask, at the output limit.
+        articles, when that source is on), the first answer and the re-ask, at the output
+        limit (max_tokens: a parity draw's is its own).
         """
         research_out = math.ceil(RESEARCH_MAX_TOKENS * 4 / 3) + self._news_tokens()
-        member_out = math.ceil(FORECASTER_MAX_TOKENS * 4 / 3)
+        member_out = math.ceil(max_tokens * 4 / 3)
         return worst_case_call_cost(
             forecaster_model,
             question_tokens + research_out + FORECAST_TEMPLATE_TOKENS + member_out,
-            FORECASTER_MAX_TOKENS,
+            max_tokens,
         )
 
     def _p2_keep_note(self, question: MetaculusQuestion, note: dict[str, Any]) -> None:
@@ -2053,8 +2068,11 @@ class GlassEarthBot(ForecastBot):
             answer=kind,
         )
 
-    def _p2_rule_text(self, question: MetaculusQuestion, prediction: Any) -> str:
-        """How a P2 forecast was made, for the comment and the ledger."""
+    def _p2_rule_text(self, question: MetaculusQuestion, prediction: Any, source: str | None = None) -> str:
+        """
+        How a P2 forecast was made, for the comment and the ledger. source: where a
+        parity forecast's draws came from (parity.draws_source); None for P2's own members.
+        """
         model = _model_label(self._forecaster_llm().model)
         tails = []
         if question.open_lower_bound:
@@ -2068,6 +2086,11 @@ class GlassEarthBot(ForecastBot):
         words = ("a probability for each outcome" if pmf else "eleven percentiles") + (
             " and its chance beyond each open bound" if tails else ""
         )
+        if source is not None:
+            return (
+                f"the mean of {source} ({words}), "
+                f"taken point by point along their cumulative distributions{even}{tail_text}."
+            )
         if prediction.members == 1:
             return f"1 forecast from {model}, from {words}, submitted as its cumulative distribution{even}{tail_text}."
         return (
@@ -2136,8 +2159,13 @@ class GlassEarthBot(ForecastBot):
         """The most tokens the AskNews source's articles add to the research text: 0 when it is off."""
         return asknews_source.most_tokens() if self._asknews is not None else 0
 
-    def _forecast_worst(self, question: MetaculusQuestion, model: str, max_tokens: int) -> Decimal:
-        """One forecast with its parsing at its worst case, as _worst_case_question_cost counts a member."""
+    def _forecast_worst(
+        self, question: MetaculusQuestion, model: str, max_tokens: int, *, parsing: bool = True
+    ) -> Decimal:
+        """
+        One forecast with its parsing at its worst case, as _worst_case_question_cost counts a member.
+        parsing: False for a numeric draw, which reads its own answer (p2_numeric.read_answer).
+        """
         question_tokens = estimate_tokens(
             self._get_research_prompt(question, self.get_llm("researcher"))
             + (question.background_info or "")
@@ -2146,6 +2174,8 @@ class GlassEarthBot(ForecastBot):
         forecast = worst_case_call_cost(
             model, question_tokens + research_out + FORECAST_TEMPLATE_TOKENS, max_tokens
         )
+        if not parsing:
+            return forecast
         parser = worst_case_call_cost(
             HELPER_MODEL, math.ceil(max_tokens * 4 / 3) + FORECAST_TEMPLATE_TOKENS, HELPER_MAX_TOKENS
         )
@@ -2172,10 +2202,13 @@ class GlassEarthBot(ForecastBot):
         done_today = len((history.done_today | self._parity_done) - {question_id})
         if isinstance(question_id, int):
             self._parity_done.add(question_id)
-        if not parity.takes_parity(question):
+        if not parity.takes_parity(question, self.parity.takes_numeric):
+            why = "its type keeps today's path"
+            if self.parity.takes_numeric and p2.bounds_for(question)[1] in ("grid", "bounds"):
+                why = "P2 has no bounds for its range"
             note(parity.draws_line(
                 question_id, question.id_of_post,
-                f"0 of {parity.DRAWS} draws read: its type keeps today's path; posted: today's path",
+                f"0 of {parity.DRAWS} draws read: {why}; posted: today's path",
             ))
             return None
         # The bot's own test of high value: it sets the question's cap (answer 6 of
@@ -2186,7 +2219,10 @@ class GlassEarthBot(ForecastBot):
         if degraded:
             # Reading 8: the cap had no room for the usual path, so none for draws.
             return parity.single_plan("the cheaper path keeps today's single call", max_usd=question_cap)
-        draw_worst = self._forecast_worst(question, self.parity.model, PARITY_DRAW_MAX_TOKENS)
+        on_p2 = isinstance(question, NumericQuestion)
+        draw_worst = self._forecast_worst(
+            question, self.parity.model, PARITY_DRAW_MAX_TOKENS, parsing=not on_p2
+        )
         if self.meter.parity_stopped(draw_worst, _question_tag(question)):
             # Ruling 8 of 21 Dec 2026: failed draws have booked their quarter of
             # the day's cap (spend.FAILED_DRAW_SHARE), so this question and every
@@ -2217,6 +2253,13 @@ class GlassEarthBot(ForecastBot):
             # A high-value question takes the low-value cap's plan where its own cap's gives less.
             low_value_cap=self.parity.question_cap(False) if high else None,
         )
+        if on_p2 and plan.draws:
+            question_tokens = estimate_tokens(
+                self._get_research_prompt(question, self.get_llm("researcher")) + (question.background_info or "")
+            )
+            plan = replace(plan, reask_worst_usd=self._p2_reask_cost(
+                self.parity.model, question_tokens, PARITY_DRAW_MAX_TOKENS
+            ))
         held_lower = (
             f"; its own US${money_display(question_cap)} had room for less" if plan.max_usd != question_cap else ""
         )
@@ -2245,12 +2288,17 @@ class GlassEarthBot(ForecastBot):
         record is kept either way. Any other error leaves the question to
         today's single call too, with no paired record: every question gets
         a forecast (ruling 36). A cancelled question stays cancelled.
+
+        A numeric or discrete question whose draws do not stand after today's
+        single forecast was made for the pair gets that very forecast here, as
+        the one posted: it never gets two different ones.
         """
         plan = _parity_plan.get()
         if plan is None:
             return None
+        draws = None
         try:
-            return await self._parity_draws_for(question, research, plan)
+            draws = await self._parity_draws_for(question, research, plan)
         except Exception as error:
             self._parity_notes.pop(question.id_of_question, None)
             # The type only: the message can hold model output.
@@ -2259,13 +2307,22 @@ class GlassEarthBot(ForecastBot):
                 f"its draws are not used: an error parity did not plan for ({type(error).__name__}); "
                 "posted: today's single call",
             ))
-            return None
+        single = self._parity_singles.pop(question.id_of_question, None)
+        if draws is None and single is not None:
+            prediction, kind = single
+            if kind == "fallback":
+                self._note_fallback(question, _split_model_line(prediction.reasoning)[0])
+            return [prediction]
+        return draws
 
     async def _parity_draws_for(
         self, question: MetaculusQuestion, research: str, plan: parity.Plan
     ) -> list[ReasonedPrediction[PredictionTypes]] | None:
         """_parity_predictions with a plan, before its net for errors."""
         question_id = question.id_of_question
+        on_p2 = isinstance(question, NumericQuestion)
+        # A numeric question's draws: each one's answer as read (p2_numeric.member_note), for the sealed note.
+        stated: dict[int, dict[str, Any]] = {}
         timer = asyncio.get_running_loop().time
         began = timer()
 
@@ -2293,18 +2350,36 @@ class GlassEarthBot(ForecastBot):
             run = await parity.run_draws(
                 plan=plan,
                 gate=gate,
-                make_draw=lambda number: self._parity_draw(question, research, number),
+                make_draw=lambda number: (
+                    self._parity_numeric_draw(question, research, number, gate, stated)
+                    if on_p2
+                    else self._parity_draw(question, research, number)
+                ),
                 refusal_of=_meter_refusal,
                 timer=timer,
                 # Ruling 6 of 21 Dec 2026: room for it before draws 4 and 5 (parity.Gate).
                 make_old=make_old if plan.old_forecast else None,
                 # Ruling 8: each draw needs its place in the failed draws' quarter.
                 room=self._draw_room,
+                needs_three=on_p2,
             )
         stands = run is not None and run.stands
-        if run is not None and run.old is not None:
+        not_pooled: str | None = None
+        if on_p2 and stands:
+            # Tried before anything rests on the draws: a mean P2's floors or check
+            # refuse leaves the question to today's path.
+            assert run is not None
+            try:
+                self._p2_pool(question, [draw.prediction.prediction_value for draw in run.read])
+            except Exception as error:
+                stands, not_pooled = False, type(error).__name__
+        if question_id in self._parity_singles and not stands:
+            old: dict[str, Any] = {
+                "made": False, "why": "the posted forecast is today's single forecast, made between the draws"
+            }
+        elif run is not None and run.old is not None:
             # Made between the draws, once three were read (parity.run_draws).
-            old: dict[str, Any] = run.old
+            old = run.old
         elif not stands:
             old = {"made": False, "why": "the posted forecast is today's single call"}
         elif not plan.old_forecast:
@@ -2331,6 +2406,11 @@ class GlassEarthBot(ForecastBot):
             },
             seconds=timer() - began,
         )
+        for draw_note in self._parity_notes[question_id]["draws"]:
+            if draw_note["n"] in stated:
+                draw_note["answer"] = stated[draw_note["n"]]
+        if not_pooled is not None:
+            self._parity_notes[question_id]["not_pooled"] = not_pooled
         predictions = None
         if stands:
             assert run is not None
@@ -2338,9 +2418,15 @@ class GlassEarthBot(ForecastBot):
             # The posted forecast is parity's aggregate of these
             # (_aggregate_predictions). Made once here as well, so that draws it
             # cannot take fall back under the net above, not fail the question.
-            parity.aggregate(question, [prediction.prediction_value for prediction in predictions])
+            await self._aggregate_predictions([prediction.prediction_value for prediction in predictions], question)
         # Fewer than five draws read: the run says why, by IDs (ruling 15).
         why = parity.why_fewer_draws(plan, run)
+        if not_pooled is not None:
+            assert run is not None
+            why = (
+                f"{len(run.read)} of {parity.DRAWS} draws read, but they could not be pooled ({not_pooled}); "
+                "posted: today's single call"
+            )
         if why is not None:
             note(parity.draws_line(question_id, question.id_of_post, why))
         # The unposted single forecast dropped whole: the run says so, by its error type (answer 4).
@@ -2368,6 +2454,70 @@ class GlassEarthBot(ForecastBot):
             update={"reasoning": f"{_MODEL_MARKER}{label}\n\n{prediction.reasoning}"}
         )
 
+    async def _parity_numeric_draw(
+        self,
+        question: NumericQuestion,
+        research: str,
+        number: int,
+        gate: parity.Gate,
+        stated: dict[int, dict[str, Any]],
+    ) -> ReasonedPrediction[PredictionTypes]:
+        """
+        One draw of a numeric or discrete question: P2's member
+        (p2_numeric.ask_member: its prompt, its reading, its one re-ask and its
+        floors) answered by the parity model as _parity_draw's is, its calls
+        booked under parity_forecaster. The re-ask is made only when its worst
+        case fits every limit (parity.Gate.start_reask). `stated` keeps the
+        answer as read, for the sealed note only. Nothing here is logged but by
+        an error's type, and nothing of P2's own is touched: a draw that fails
+        never stands P2 down, rests nothing and raises no alert.
+        """
+        _forecaster_override.set(self._parity_llm)
+        booked_as.set(parity.FORECASTER_PURPOSE)
+        bounds, _ = p2.bounds_for(question)
+        if bounds is None:
+            raise numeric.DistributionError("This question has no range for P2")
+        slot = current_draw.get()
+        reask_errors: list[Exception] = []
+        asked = 0
+
+        async def ask(prompt: Any) -> str:
+            nonlocal asked
+            asked += 1
+            try:
+                return await self._invoke_forecaster(prompt)
+            except Exception as error:
+                if asked > 1:
+                    reask_errors.append(error)
+                raise
+
+        result = await p2.ask_member(
+            ask,
+            self._p2_forecast_prompt(question, research, bounds),
+            numeric.Grid(bounds),
+            member=number,
+            even_floor=self._p2_even_floor,
+            percent=p2.percent_unit(question.unit_of_measure),
+            unit_text=question.unit_of_measure or None,
+            may_reask=lambda: not self._p2_late() and gate.start_reask(
+                number, lambda worst: slot is None or self._draw_room.widen(slot, worst)
+            ),
+            stands_down=lambda error: False,
+        )
+        stated[number] = {key: value for key, value in result.note.items() if key != "member"}
+        if not result.used:
+            if reask_errors:
+                # The re-ask's own error says why, and a refusal by the meter stops the draws (_meter_refusal).
+                raise reask_errors[0]
+            raise parity.DrawNotUsed("The draw's answer could not be used")
+        prediction = p2.p2_distribution(
+            result.submission, question, even_floor=self._p2_even_floor, member_heights=result.heights
+        )
+        label = parity.draw_label(self.parity.model_label, number)
+        return ReasonedPrediction(
+            prediction_value=prediction, reasoning=f"{_MODEL_MARKER}{label}\n\n{result.reasoning}"
+        )
+
     async def _parity_old_forecast(
         self,
         question: MetaculusQuestion,
@@ -2392,13 +2542,17 @@ class GlassEarthBot(ForecastBot):
         again, and the note holds no forecast but why, by the error's type
         (CutOffAtLimit, NoAnswerText). Its parsing, and today's single call
         when it is the posted forecast, are read as they always were.
+
+        A numeric or discrete question's is kept whole, labelled as today's path
+        labels it, for the case where the draws then do not stand
+        (_parity_singles, _parity_predictions).
         """
         started = timer()
         tries = 0
         last = "no try"
         purpose = booked_as.set(parity.OLD_FORECAST_PURPOSE)
         try:
-            for forecaster, _ in self._forecast_steps():
+            for forecaster, kind in self._forecast_steps():
                 refusal = gate.refusal(plan.old_worst_usd)
                 if refusal is not None:
                     return {"made": False, "why": refusal, "tries": tries}
@@ -2406,8 +2560,9 @@ class GlassEarthBot(ForecastBot):
                 override = _forecaster_override.set(forecaster)
                 # Answer 4: this model's reply is dropped whole as a draw's is; its parsing is not.
                 whole = whole_answers_from.set(self._ensemble_llm())
+                model_id = self._ensemble_llm().model
                 try:
-                    model = _model_label(self._ensemble_llm().model)
+                    model = _model_label(model_id)
                     prediction = await self._make_prediction(question, research)
                     value = await self._aggregate_predictions([prediction.prediction_value], question)
                 except Exception as error:
@@ -2425,6 +2580,12 @@ class GlassEarthBot(ForecastBot):
                 finally:
                     whole_answers_from.reset(whole)
                     _forecaster_override.reset(override)
+                if isinstance(question, NumericQuestion):
+                    label = _member_label(model_id, 1, self.ensemble_size)
+                    kept = prediction.model_copy(
+                        update={"reasoning": f"{_MODEL_MARKER}{label}\n\n{prediction.reasoning}"}
+                    )
+                    self._parity_singles[question.id_of_question] = (kept, kind)
                 return {
                     "made": True,
                     "forecast": parity.forecast_values(value),
@@ -2465,11 +2626,12 @@ class GlassEarthBot(ForecastBot):
         predictions: list[PredictionTypes],
         question: MetaculusQuestion,
     ) -> PredictionTypes:
-        if self.p2_numeric == "on" and predictions and all(
+        if (self.p2_numeric != "off" or self.parity.takes_numeric) and predictions and all(
             isinstance(p, p2.P2NumericDistribution) for p in predictions
         ):
-            # Every member is P2's: their mean, with P2's floors once
-            # (_research_and_make_predictions has shown it can be made).
+            # Every member is P2's, or every one a numeric parity draw (made on
+            # P2's path): their mean, with P2's floors once (shown before that it can be made:
+            # _research_and_make_predictions, _parity_draws_for).
             return self._p2_pool(question, predictions)
         if self._parity_draws_stand(question):
             # Parity's own rule and bounds (parity.py), not the ones below.
@@ -2493,13 +2655,14 @@ class GlassEarthBot(ForecastBot):
         return apply_guardrails(aggregated)
 
     def _combination_rule(self, question: MetaculusQuestion, prediction: Any = None) -> str:
-        if self.p2_numeric != "off" and isinstance(prediction, p2.P2NumericDistribution):
-            return self._p2_rule_text(question, prediction)
         if self._parity_draws_stand(question):
             made = self._parity_notes[question.id_of_question]
-            return parity.combination_rule(
-                question, self.parity, made["draws_read"], sum(1 for d in made["draws"] if d["outcome"] != "not started")
-            )
+            read, tried = made["draws_read"], sum(1 for d in made["draws"] if d["outcome"] != "not started")
+            if isinstance(question, NumericQuestion):
+                return self._p2_rule_text(question, prediction, parity.draws_source(self.parity, read, tried))
+            return parity.combination_rule(question, self.parity, read, tried)
+        if self.p2_numeric != "off" and isinstance(prediction, p2.P2NumericDistribution):
+            return self._p2_rule_text(question, prediction)
         model = _model_label(self._forecaster_llm().model)
         binary_guardrail = f"held between {_percent(BINARY_MIN)} and {_percent(BINARY_MAX)}"
         option_guardrail = ""
@@ -3322,6 +3485,7 @@ class GlassEarthBot(ForecastBot):
             self._fallback_forecasts.pop(question.id_of_question, None)
             self._p2_notes.pop(question.id_of_question, None)
             self._parity_notes.pop(question.id_of_question, None)
+            self._parity_singles.pop(question.id_of_question, None)
 
     def _create_unified_explanation(
         self,
@@ -4752,6 +4916,9 @@ def run(
     # Said only when on, so a run with both off shows what it always did.
     if parity_settings.on:
         show(parity_settings.describe())
+    numeric_line = parity_settings.describe_numeric()
+    if numeric_line is not None:
+        show(numeric_line)
     if ensemble_clash is not None:
         show(f"Parity: {ensemble_clash}.")
     if asknews_settings.on:

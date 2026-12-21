@@ -21,8 +21,9 @@ tokens (ruling 4 of 21 Dec 2026, below):
   question gets today's single call. Parity never skips a question.
 - When a money limit stops the draws, the draws already read are aggregated
   (reading 3 below).
-- Numeric, discrete, date and conditional questions keep today's path
-  (takes_parity is the switch point; see LATER below).
+- Numeric and discrete questions keep today's path unless a second switch,
+  GLASS_EARTH_PARITY_NUMERIC, is on as well (NUMERIC below). Date and
+  conditional questions always keep it (takes_parity is the switch point).
 
 The paired record: with parity on, today's single forecast is made as well,
 never posted, and sealed in the ledger line of the posted forecast together
@@ -73,15 +74,27 @@ more limits apply, both on worst cases:
   when the question starts, from money and counts only: arrival order
   decides, never the question's content.
 
-LATER (not built). The P2 numeric engine is on main (p2_numeric.py,
-GLASS_EARTH_P2_NUMERIC, off by default), and parity does not use it yet.
-When that is built, numeric and discrete questions take parity as five P2
-runs from the same research text at the parity model's draw settings, their
-CDFs averaged point by point (P2 pools its members by their mean), with the
-same 3 of 5 rule, one retry round and fall-back, booked under
-parity_forecaster. The change is then: takes_parity accepts those types, the
-draw calls P2's member run, and aggregate gets a branch that averages the
-CDFs.
+NUMERIC (GLASS_EARTH_PARITY_NUMERIC, off by default; it acts only while
+GLASS_EARTH_PARITY is on). A numeric or discrete question whose range P2 can
+use (p2_numeric.bounds_for) gets the same five draws, on P2's path
+(p2_numeric.ask_member: its prompt, its reading, its one re-ask) from the
+parity model at the draws' settings. Their CDFs before the floors are
+averaged point by point, then P2's floors are put on once and its check is
+run (p2_numeric.pooled). GLASS_EARTH_P2_NUMERIC need not be on: with it unset
+nothing of P2's own path runs. Everything above holds, with these
+differences:
+
+- At least 3 of the 5 draws must read, whatever stopped the others, a money
+  limit included (DrawRun.needs_three). With fewer, today's path is posted.
+- A draw reads its own answer, so its worst case has no parsing. Its re-ask
+  is not in that worst case: it is made only when its own worst case fits
+  the question's cap, the plan's extra (Gate.start_reask) and the failed
+  draws' quarter (DrawRoom.widen) at that moment, beside every call then
+  running. Put in the draw's worst case from the start, the two together
+  would pass the US$0.80 cap (c), and no draw could ever start.
+- When the draws cannot be pooled, or an error parity did not plan for comes
+  after the unposted single forecast was made, that forecast is the one
+  posted: a question never gets two different ones.
 
 Readings of cases the rule leaves open, each the one that spends less and
 never skips a question (tests/test_parity.py names a test for each):
@@ -257,9 +270,16 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable, Mapping, Sequence
 
-from forecasting_tools import BinaryQuestion, MetaculusQuestion, MultipleChoiceQuestion, PredictedOptionList
+from forecasting_tools import (
+    BinaryQuestion,
+    MetaculusQuestion,
+    MultipleChoiceQuestion,
+    NumericDistribution,
+    PredictedOptionList,
+)
 
-from guardrails import binary_bounds, guard_option_list, multiple_choice_floor
+import p2_numeric
+from guardrails import P2NumericDistribution, binary_bounds, guard_option_list, multiple_choice_floor
 from metered_llm import DROPPED_REPLIES
 from spend import (
     FORECAST_RUN_MODES,
@@ -277,6 +297,7 @@ PARITY_ENV = "GLASS_EARTH_PARITY"
 MODEL_ENV = "GLASS_EARTH_PARITY_MODEL"
 MAX_USD_ENV = "GLASS_EARTH_PARITY_MAX_USD"
 HIGH_VALUE_MAX_USD_ENV = "GLASS_EARTH_PARITY_HIGH_VALUE_MAX_USD"
+NUMERIC_ENV = "GLASS_EARTH_PARITY_NUMERIC"
 
 DRAWS = 5
 MIN_DRAWS = 3
@@ -363,6 +384,10 @@ class ParitySettingError(ValueError):
     """A parity setting the bot cannot use, so the run stops before anything is fetched or spent."""
 
 
+class DrawNotUsed(RuntimeError):
+    """A numeric draw whose answer, re-ask included, could not be used. Its message holds no number."""
+
+
 # ------------------------------------------------------------------ settings
 
 
@@ -374,6 +399,12 @@ class ParitySettings:
     effort: str = DRAW_EFFORT[DEFAULT_MODEL]
     max_usd: Decimal = DEFAULT_MAX_USD
     high_value_max_usd: Decimal = DEFAULT_HIGH_VALUE_MAX_USD
+    # GLASS_EARTH_PARITY_NUMERIC as set. It acts only while `on` (takes_numeric).
+    numeric: bool = False
+
+    @property
+    def takes_numeric(self) -> bool:
+        return self.on and self.numeric
 
     @property
     def model_label(self) -> str:
@@ -392,22 +423,43 @@ class ParitySettings:
             f"a high-value one ({HIGH_VALUE_MAX_USD_ENV}), plus today's single forecast, unposted."
         )
 
+    def describe_numeric(self) -> str | None:
+        """The run log's line for GLASS_EARTH_PARITY_NUMERIC, or None while it is off or unset."""
+        if not self.numeric:
+            return None
+        if not self.on:
+            return f"Parity numeric: {NUMERIC_ENV} is on, but parity is off ({PARITY_ENV}), so it does nothing."
+        return (
+            f"Parity numeric: on ({NUMERIC_ENV}). A numeric or discrete question gets {DRAWS} forecasts on P2's path "
+            f"under the same limits; at least {MIN_DRAWS} must be read, else it keeps today's path."
+        )
+
 
 def _unset(raw: str | None) -> bool:
     # GitHub passes an unset repository variable as an empty string.
     return raw is None or raw.strip() == ""
 
 
-def parity_on_from_env(environ: Mapping[str, str] | None = None) -> bool:
-    """GLASS_EARTH_PARITY: true or false, any case; off when unset."""
-    raw = (os.environ if environ is None else environ).get(PARITY_ENV)
+def _switch_from_env(environ: Mapping[str, str] | None, name: str) -> bool:
+    """A switch: true or false, any case; off when unset."""
+    raw = (os.environ if environ is None else environ).get(name)
     if _unset(raw):
         return False
     assert raw is not None
     text = raw.strip().lower()
     if text in ("true", "false"):
         return text == "true"
-    raise ParitySettingError(f"{PARITY_ENV} must be true or false, but it is {raw!r}. Leave it unset for off.")
+    raise ParitySettingError(f"{name} must be true or false, but it is {raw!r}. Leave it unset for off.")
+
+
+def parity_on_from_env(environ: Mapping[str, str] | None = None) -> bool:
+    """GLASS_EARTH_PARITY: true or false, any case; off when unset."""
+    return _switch_from_env(environ, PARITY_ENV)
+
+
+def parity_numeric_from_env(environ: Mapping[str, str] | None = None) -> bool:
+    """GLASS_EARTH_PARITY_NUMERIC: true or false, any case; off when unset."""
+    return _switch_from_env(environ, NUMERIC_ENV)
 
 
 def parity_model_from_env(environ: Mapping[str, str] | None = None) -> str:
@@ -453,10 +505,12 @@ def parity_high_value_max_usd_from_env(environ: Mapping[str, str] | None = None)
 def settings_from_env(environ: Mapping[str, str] | None = None) -> ParitySettings:
     """
     The parity settings. With the switch off the others are not read, so a
-    value left in them cannot stop a run that does not use them.
+    value left in them cannot stop a run that does not use them. The numeric
+    switch is read either way: the run says it when it does nothing.
     """
+    numeric = parity_numeric_from_env(environ)
     if not parity_on_from_env(environ):
-        return ParitySettings()
+        return ParitySettings(numeric=numeric)
     model = parity_model_from_env(environ)
     return ParitySettings(
         on=True,
@@ -464,6 +518,7 @@ def settings_from_env(environ: Mapping[str, str] | None = None) -> ParitySetting
         effort=DRAW_EFFORT[model],
         max_usd=parity_max_usd_from_env(environ),
         high_value_max_usd=parity_high_value_max_usd_from_env(environ),
+        numeric=numeric,
     )
 
 
@@ -498,15 +553,21 @@ def reasoning_request(effort: str) -> dict[str, Any]:
     return {"extra_body": {"reasoning": {"effort": effort}}}
 
 
-def takes_parity(question: MetaculusQuestion) -> bool:
+def takes_parity(question: MetaculusQuestion, numeric: bool = False) -> bool:
     """
-    The switch point: the question types parity forecasts. Numeric, discrete,
-    date and conditional questions keep the path they take with parity off
-    (for numeric and discrete questions, P2's while GLASS_EARTH_P2_NUMERIC is
-    on): P2 is on main, but parity's use of it is not built (LATER, at the
-    top of this file).
+    The switch point: the questions parity forecasts. With `numeric`
+    (ParitySettings.takes_numeric), a numeric or discrete question whose range
+    P2 can use is one, unless it is part of a conditional question. Every
+    other question keeps the path it takes with parity off (for numeric and
+    discrete questions, P2's while GLASS_EARTH_P2_NUMERIC is on).
     """
-    return isinstance(question, (BinaryQuestion, MultipleChoiceQuestion))
+    if isinstance(question, (BinaryQuestion, MultipleChoiceQuestion)):
+        return True
+    if not numeric or getattr(question, "conditional_type", None) is not None:
+        return False
+    # None for a date question too, and for a range P2 has no bounds for.
+    bounds, _ = p2_numeric.bounds_for(question)
+    return bounds is not None
 
 
 # ------------------------------------------------------------------ aggregation
@@ -562,22 +623,36 @@ def aggregate(question: MetaculusQuestion, predictions: Sequence[Any]) -> Any:
 def forecast_values(prediction: Any) -> Any:
     """
     A forecast for the sealed note, with no question text: a yes/no
-    probability, or the option probabilities as a list in the question's
-    option order.
+    probability, the option probabilities as a list in the question's option
+    order, or a numeric forecast's CDF at each point of the question's grid.
     """
     if isinstance(prediction, PredictedOptionList):
         return {"probabilities": [option.probability for option in prediction.predicted_options]}
     if isinstance(prediction, (int, float)) and not isinstance(prediction, bool):
         return {"probability_yes": float(prediction)}
+    if isinstance(prediction, NumericDistribution):
+        return {"cdf": [float(point.percentile) for point in prediction.get_cdf()]}
     return None
+
+
+def draw_values(prediction: Any) -> Any:
+    """forecast_values of one draw: a numeric draw's heights before P2's floors, which are what is pooled."""
+    if isinstance(prediction, P2NumericDistribution):
+        return {"heights": prediction.member_heights}
+    return forecast_values(prediction)
+
+
+def draws_source(settings: ParitySettings, read: int, made: int) -> str:
+    """Where the posted forecast came from, for combination_rule and main.py's numeric rule text."""
+    return (
+        f"{read} of {made} forecasts from {settings.model_label} at reasoning effort {settings.effort} "
+        f"on the same research ({PARITY_ENV})"
+    )
 
 
 def combination_rule(question: MetaculusQuestion, settings: ParitySettings, read: int, made: int) -> str:
     """How the posted forecast was made, for the comment and the ledger."""
-    source = (
-        f"{read} of {made} forecasts from {settings.model_label} at reasoning effort {settings.effort} "
-        f"on the same research ({PARITY_ENV})"
-    )
+    source = draws_source(settings, read, made)
     if isinstance(question, MultipleChoiceQuestion):
         floor = multiple_choice_floor(len(question.options))
         return (
@@ -730,12 +805,17 @@ class Plan:
     single_call_price_usd: Decimal | None = None
     # What was kept for high-value questions besides the reserve (ruling 14).
     kept_usd: Decimal | None = None
+    # A numeric draw's re-ask at its worst case, apart from the draw's own (NUMERIC,
+    # at the top of this file). None for a yes/no or multiple choice question.
+    reask_worst_usd: Decimal | None = None
 
     def as_note(self) -> dict[str, Any]:
         def text(amount: Decimal | None) -> str | None:
             return money_text(amount) if amount is not None else None
 
+        reask = {} if self.reask_worst_usd is None else {"reask_worst_case_usd": text(self.reask_worst_usd)}
         return {
+            **reask,
             "draws": self.draws,
             "old_forecast": self.old_forecast,
             "extra_usd": text(self.extra_usd),
@@ -861,7 +941,7 @@ class DrawResult:
         if self.error is not None:
             note["error"] = self.error
         if self.prediction is not None:
-            note["forecast"] = forecast_values(self.prediction.prediction_value)
+            note["forecast"] = draw_values(self.prediction.prediction_value)
         if self.started_s is not None:
             note["started_s"] = round(self.started_s, 1)
         if self.seconds is not None:
@@ -883,6 +963,8 @@ class DrawRun:
     # the draws (Gate.held_for_old, run_draws).
     held_usd: Decimal = ZERO
     old: dict[str, Any] | None = None
+    # A numeric or discrete question: MIN_DRAWS must read, a money limit included.
+    needs_three: bool = False
 
     @property
     def read(self) -> list[DrawResult]:
@@ -897,10 +979,10 @@ class DrawRun:
         """
         Whether the draws read are the question's forecast: at least
         MIN_DRAWS of them, or any at all when a money limit stopped the
-        draws (reading 3).
+        draws (reading 3) of a yes/no or multiple choice question.
         """
         read = len(self.read)
-        return read >= MIN_DRAWS or (self.limited is not None and read >= 1)
+        return read >= MIN_DRAWS or (self.limited is not None and read >= 1 and not self.needs_three)
 
 
 class DrawRoom:
@@ -924,6 +1006,10 @@ class DrawRoom:
     def stopped(self) -> bool:
         """Whether parity is stopped for the rest of the day."""
         return self.meter.parity_stopped()
+
+    def widen(self, slot: Any, next_worst: Decimal) -> bool:
+        """Whether a running draw may make one more call of this worst case (spend.SpendMeter.widen_draw)."""
+        return self.meter.widen_draw(slot, next_worst)
 
     def close(self, slot: Any, *, failed: bool, number: int, error_type: str | None = None) -> None:
         """The draw has ended: count it, and let every draw that waits check again."""
@@ -969,6 +1055,40 @@ class Gate:
         # Set once today's single forecast, kept unposted, has had its
         # tries: it is booked, or it is not going to be made.
         self.old_settled = False
+        # The draws now running (run_draws), and what the re-asks among them
+        # may book beyond a draw's worst case, by the draw's number.
+        self.running = 0
+        self.reasks: dict[int, Decimal] = {}
+
+    @property
+    def in_flight(self) -> Decimal:
+        """The worst cases of the draws now running, their re-asks included."""
+        return self.running * self.plan.draw_worst_usd + sum(self.reasks.values(), ZERO)
+
+    def start_reask(self, number: int, widen: Callable[[Decimal], bool]) -> bool:
+        """
+        Whether the running numeric draw `number` may ask once more: the
+        re-ask's own worst case must fit the question's cap and the plan's
+        extra beside every other draw now running, with the room for today's
+        single forecast kept for draws 4 and 5 as before their first ask; then
+        the failed draws' quarter (`widen`, DrawRoom.widen). The first answer
+        is already booked. A re-ask that may start is counted until its draw
+        ends, so no other call can take the same room.
+        """
+        reask = self.plan.reask_worst_usd
+        if reask is None:
+            return False
+        others = self.in_flight - self.plan.draw_worst_usd
+        if self.refusal(reask, others, self.held_for_old(number, retry=number > self.plan.draws)) is not None:
+            return False
+        if not widen(reask):
+            return False
+        self.reasks[number] = max(ZERO, reask - self.plan.draw_worst_usd)
+        return True
+
+    def draw_ended(self, number: int) -> None:
+        self.running -= 1
+        self.reasks.pop(number, None)
 
     def held_for_old(self, number: int, retry: bool = False) -> Decimal:
         """What is kept for today's single forecast before this draw starts (ruling 6)."""
@@ -995,6 +1115,7 @@ async def run_draws(
     timer: Callable[[], float],
     make_old: Callable[[], Awaitable[dict[str, Any]]] | None = None,
     room: DrawRoom | None = None,
+    needs_three: bool = False,
 ) -> DrawRun:
     """
     The plan's draws, in order, as many at once as the limits allow on worst
@@ -1022,8 +1143,10 @@ async def run_draws(
     with none running, parity has stopped for the day, and the draws end
     with LIMIT_FAILED_DRAWS. A draw that fails is counted there with all it
     booked.
+
+    `needs_three`: a numeric or discrete question's draws (DrawRun.stands).
     """
-    run = DrawRun()
+    run = DrawRun(needs_three=needs_three)
     began = timer()
 
     async def one(number: int, slot: Any = None) -> DrawResult:
@@ -1049,6 +1172,7 @@ async def run_draws(
             error_type = type(error).__name__
             raise
         finally:
+            gate.draw_ended(number)
             if room is not None and slot is not None:
                 room.close(slot, failed=failed, number=number, error_type=error_type)
 
@@ -1059,7 +1183,7 @@ async def run_draws(
         try:
             while pending or running:
                 while pending and run.limited is None:
-                    in_flight = len(running) * plan.draw_worst_usd
+                    in_flight = len(running) * plan.draw_worst_usd + sum(gate.reasks.values(), ZERO)
                     held = gate.held_for_old(pending[0], retry)
                     refusal = gate.refusal(plan.draw_worst_usd, in_flight, held)
                     if refusal is not None:
@@ -1096,6 +1220,7 @@ async def run_draws(
                             run.limited = LIMIT_FAILED_DRAWS
                             break
                     number = pending.pop(0)
+                    gate.running += 1
                     task = asyncio.ensure_future(one(number, slot))
                     running[task] = number
                     slots[task] = slot
