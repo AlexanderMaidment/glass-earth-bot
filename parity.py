@@ -63,13 +63,15 @@ more limits apply, both on worst cases:
   when the question starts, from money and counts only: arrival order
   decides, never the question's content.
 
-LATER (not built: P2 is not on main). Once the P2 numeric engine is on main,
-numeric and discrete questions take parity as five P2 runs from the same
-research text at the parity model's draw settings, their CDFs averaged
-point by point (P2 pools its members by their mean), with the same 3 of 5
-rule, one retry round and fall-back, booked under parity_forecaster. The
-change is then: takes_parity accepts those types, the draw calls P2's member
-run, and aggregate gets a branch that averages the CDFs.
+LATER (not built). The P2 numeric engine is on main (p2_numeric.py,
+GLASS_EARTH_P2_NUMERIC, off by default), and parity does not use it yet.
+When that is built, numeric and discrete questions take parity as five P2
+runs from the same research text at the parity model's draw settings, their
+CDFs averaged point by point (P2 pools its members by their mean), with the
+same 3 of 5 rule, one retry round and fall-back, booked under
+parity_forecaster. The change is then: takes_parity accepts those types, the
+draw calls P2's member run, and aggregate gets a branch that averages the
+CDFs.
 
 Readings of cases the rule leaves open, each the one that spends less and
 never skips a question (tests/test_parity.py names a test for each):
@@ -419,8 +421,10 @@ def reasoning_request(effort: str) -> dict[str, Any]:
 def takes_parity(question: MetaculusQuestion) -> bool:
     """
     The switch point: the question types parity forecasts. Numeric, discrete,
-    date and conditional questions keep today's path until P2 is on main
-    (LATER, at the top of this file).
+    date and conditional questions keep the path they take with parity off
+    (for numeric and discrete questions, P2's while GLASS_EARTH_P2_NUMERIC is
+    on): P2 is on main, but parity's use of it is not built (LATER, at the
+    top of this file).
     """
     return isinstance(question, (BinaryQuestion, MultipleChoiceQuestion))
 
