@@ -20,6 +20,13 @@ Inputs, each labelled in the table:
   MiniBench, at full value (GLASS_EARTH_MINIBENCH_FULL_VALUE, as live). So every question is high value by the
   bot's own test, and its per-question cap is the high-value one (GLASS_EARTH_PARITY_HIGH_VALUE_MAX_USD; Alex's
   answer 6 of 21 Dec 2026, evening).
+
+mixed_days is the same day with GLASS_EARTH_PARITY_NUMERIC on and a mix of
+question types (mixed_questions): 54% numeric and discrete, 46 to 38 (the mix
+asked for on 21 Dec 2026), the rest half yes/no and half multiple choice (e).
+Its draws cost the amount it is given, whatever their type; today's calls cost
+the log's means, which do not tell the types apart. Every answer can be read,
+so no re-ask and no failed draw is in it.
 """
 
 from __future__ import annotations
@@ -27,7 +34,7 @@ from __future__ import annotations
 import json
 import statistics
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -36,13 +43,20 @@ from typing import Any
 import support  # noqa: F401  First: it blocks the network and keeps litellm on its local price list.
 
 import parity
-from parity_fakes import ParityTestCase, binary
+from parity_fakes import ParityTestCase, binary, choice, discrete_q, numeric_q
 from spend import FORECAST_RUN_MODES, ZERO, money_text, price_for
 
 # Today's calls by spend-log purpose, and the fakes' name for each kind.
 KINDS = {"researcher": "research", "summarizer": "summary", "forecaster": "forecast", "parser": "parser"}
 LEVELS = (parity.LEVEL_FULL, parity.LEVEL_FIVE, parity.LEVEL_THREE, parity.LEVEL_SINGLE)
 SCENARIOS = ("today's tokens", "output limit")
+# The mixed day: the share of its questions that are numeric or discrete, and those two's parts of it.
+MIX_SHARE = Decimal("0.54")
+MIX_NUMERIC, MIX_DISCRETE = 46, 38
+KIND_NAMES = ("numeric", "discrete", "yes/no and multiple choice")
+# How a question's forecast was made, in the order the mixed table shows.
+FIVE_PAIR, FIVE_ALONE, THREE, FEWER, SINGLE = "five and the pair", "five, no pair", "three or four", "one or two", "single"
+OUTCOMES = (FIVE_PAIR, FIVE_ALONE, THREE, FEWER, SINGLE)
 # The row of a run with the switch off: today's bot, for comparison.
 OFF = "parity off"
 
@@ -173,6 +187,30 @@ class DayResult:
     failed: int
     # Level: (mean calls by purpose, mean cost) of its questions.
     per_level: dict[str, tuple[Counter, Decimal]]
+    # The mixed day: for each of KIND_NAMES, its questions by outcome (OUTCOMES).
+    kinds: dict[str, Counter] = field(default_factory=dict)
+
+
+def outcome_of(note: dict[str, Any]) -> str:
+    """How a question's posted forecast was made, from its parity note."""
+    if note["posted"]["source"] != "draws":
+        return SINGLE
+    if note["draws_read"] == parity.DRAWS:
+        return FIVE_PAIR if note["old"]["made"] else FIVE_ALONE
+    return THREE if note["draws_read"] >= parity.MIN_DRAWS else FEWER
+
+
+def mixed_questions(count: int) -> list[tuple[str, Any]]:
+    """A day's questions of the mix above, each with its name in KIND_NAMES, the types spread evenly over the day."""
+    ranged = round(count * MIX_SHARE)
+    numbers = round(Decimal(ranged * MIX_NUMERIC) / (MIX_NUMERIC + MIX_DISCRETE))
+    parts = (
+        (KIND_NAMES[0], numbers, numeric_q),
+        (KIND_NAMES[1], ranged - numbers, discrete_q),
+        (KIND_NAMES[2], count - ranged, lambda n: binary(n) if n % 2 else choice(n)),
+    )
+    placed = [((n - 0.5) / size, name, make(n)) for name, size, make in parts for n in range(1, size + 1)]
+    return [(name, question) for _, name, question in sorted(placed, key=lambda item: item[:2])]
 
 
 def run_day(
@@ -187,10 +225,15 @@ def run_day(
     max_usd: str | None = None,
     on: bool = True,
     high_value_max_usd: str | None = None,
+    mixed: bool = False,
+    numeric_on: bool = False,
+    draw_usd: Decimal | None = None,
 ) -> DayResult:
     """
-    The bot on fakes for one day of `questions` binary MiniBench questions
-    under a daily cap. With `on` false it is today's bot, parity off.
+    The bot on fakes for one day of `questions` MiniBench questions under a
+    daily cap: binary ones, or with `mixed` the mix above. With `on` false it
+    is today's bot, parity off. `numeric_on` is GLASS_EARTH_PARITY_NUMERIC,
+    and `draw_usd` a draw's cost in place of the scenario's.
     """
     spend_path = Path(spend_path).resolve()
     harness = _Harness()
@@ -203,12 +246,14 @@ def run_day(
         log.write_bytes(spend_path.read_bytes())
         harness.set_env(GLASS_EARTH_MINIBENCH_FULL_VALUE="true")
         harness.fakes.costs = {kind: str(inputs.cost[kind]) for kind in KINDS.values()}
-        harness.fakes.costs["draw"] = str(draw_cost(inputs, "openrouter/" + model, scenario))
+        harness.fakes.costs["draw"] = str(draw_usd or draw_cost(inputs, "openrouter/" + model, scenario))
+        harness.set_env(**{parity.NUMERIC_ENV: "true" if numeric_on else ""})
+        asked = mixed_questions(questions) if mixed else [("", binary(n)) for n in range(1, questions + 1)]
         bot = harness.parity_bot(
             cap=cap, reserve="2.00", at_once=at_once, model=model, max_usd=max_usd, on=on,
             high_value_max_usd=high_value_max_usd,
         )
-        reports = harness.forecast(bot, [binary(n) for n in range(1, questions + 1)])
+        reports = harness.forecast(bot, [question for _, question in asked])
         notes = harness.notes()
         lines = [line for line in harness.read_jsonl(log) if line.get("dry_run")]
         calls: dict[int, Counter] = {}
@@ -239,10 +284,63 @@ def run_day(
             skipped=len(bot.meter.skips),
             failed=sum(1 for report in reports if isinstance(report, BaseException)),
             per_level=per_level,
+            kinds={
+                name: Counter(
+                    outcome_of(notes[question.id_of_question]) if question.id_of_question in notes else SINGLE
+                    for kind, question in asked
+                    if kind == name
+                )
+                for name in KIND_NAMES
+            }
+            if mixed
+            else {},
         )
     finally:
         harness.tearDown()
         harness.doCleanups()
+
+
+def mixed_days(
+    inputs: Inputs,
+    spend_path: Path,
+    *,
+    draw_usd: Decimal,
+    questions: tuple[int, ...] = (40, 60),
+    caps: tuple[str, ...] = ("19.40", "30.00"),
+    at_once: int = 8,
+    high_value_caps: tuple[str, ...] = ("1.60", "0.80"),
+) -> str:
+    """
+    The mixed day's table, as text. Every question is high value, as MiniBench
+    is live, so its cap is one of `high_value_caps`; 0.80 is 0.80 for all.
+    """
+    out = [
+        f"A mixed day with {parity.NUMERIC_ENV} on, {at_once} at once, a draw at US${draw_usd} (given), today's calls at "
+        f"their 7-day means (m). Questions by how their posted forecast was made:",
+        f"  {'questions':<9}  {'day cap':<8}  {'each':<5}  {'type':<27}"
+        + "".join(f"{name:>19}" for name in OUTCOMES)
+        + "  spent (c)  with the switch off (c)",
+    ]
+    for count in questions:
+        for cap in caps:
+            for high in high_value_caps:
+                on, off = (
+                    run_day(
+                        inputs, spend_path=spend_path, cap=cap, questions=count, at_once=at_once, mixed=True,
+                        numeric_on=numeric_on, draw_usd=draw_usd, high_value_max_usd=high,
+                    )
+                    for numeric_on in (True, False)
+                )
+                if on.failed or on.skipped:
+                    raise AssertionError(f"{on.failed} questions failed and {on.skipped} were skipped")
+                for name in KIND_NAMES:
+                    found = on.kinds[name]
+                    out.append(
+                        f"  {count:<9}  {cap:<8}  {high:<5}  {f'{name} ({sum(found.values())})':<27}"
+                        + "".join(f"{found[outcome]:>19}" for outcome in OUTCOMES)
+                        + (f"  US${on.spent:.2f}   US${off.spent:.2f}" if name == KIND_NAMES[0] else "")
+                    )
+    return "\n".join(out)
 
 
 def _calls_text(calls: Counter) -> str:

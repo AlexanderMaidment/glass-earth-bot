@@ -120,6 +120,31 @@ class DryRunTests(unittest.TestCase):
         self.assertRegex(text, r"output limit\s+0 of 2 ")
         self.assertIn("per-question cap US$0.80, US$1.60 for a high-value question, which every question here is", text)
 
+    def test_the_mixed_day_has_the_mix_asked_for_and_the_switch_changes_only_the_ranged_questions(self):
+        for count, wanted in ((40, (12, 10, 18)), (60, (18, 14, 28))):
+            asked = dry.mixed_questions(count)
+            self.assertEqual(tuple(sum(1 for name, _ in asked if name == kind) for kind in dry.KIND_NAMES), wanted)
+            self.assertEqual(len({question.id_of_question for _, question in asked}), count)
+        inputs = dry.measure(self.spend)
+        days = {
+            on: dry.run_day(inputs, spend_path=self.spend, cap="50.00", questions=10, at_once=8, mixed=True,
+                            numeric_on=on, draw_usd=Decimal("0.0228"))
+            for on in (True, False)
+        }
+        for on, day in days.items():
+            self.assertEqual((day.failed, day.skipped), (0, 0))
+            ranged = dry.FIVE_PAIR if on else dry.SINGLE
+            self.assertEqual(day.kinds, {"numeric": {ranged: 3}, "discrete": {ranged: 2},
+                                         "yes/no and multiple choice": {dry.FIVE_PAIR: 5}})
+        # Five draws more for each of the five ranged questions; their single forecast was made either way.
+        self.assertEqual(days[True].spent - days[False].spent, 25 * Decimal("0.0228"))
+
+    def test_the_script_prints_the_mixed_day(self):
+        inputs = dry.measure(self.spend)
+        text = dry.mixed_days(inputs, self.spend, draw_usd=Decimal("0.0228"), questions=(6,), caps=("50.00",))
+        self.assertIn("a draw at US$0.0228 (given)", text)
+        self.assertEqual(len(text.splitlines()), 2 + 2 * len(dry.KIND_NAMES))
+
     def test_every_question_of_the_dry_day_has_the_high_value_cap(self):
         inputs = dry.measure(self.spend)
         day = dry.run_day(inputs, spend_path=self.spend, cap="50.00", questions=2, scenario=dry.SCENARIOS[1])
