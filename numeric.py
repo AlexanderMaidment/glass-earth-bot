@@ -298,6 +298,7 @@ def cdf_from_percentiles(stated: Mapping[int, float], grid: Grid) -> list[float]
     The CDF on the grid from stated percentiles. Values beyond a closed bound are impossible and refused, unless they
     are within a hundredth of the scale of it (a rounding), when they are held at the bound. On a log scale a value at
     the zero point lies below an open lower bound (the library reads it so); under the zero point it is refused.
+    Weight tied at a bound, open or closed, lies in the bin next to it, inside the range.
     """
     pairs = check_stated(stated)
     b = grid.bounds
@@ -351,6 +352,13 @@ def cdf_from_percentiles(stated: Mapping[int, float], grid: Grid) -> list[float]
         # Finding 1: mass stated at a closed lower bound belongs to the first step. The CDF must be 0 there, and
         # read as the CDF's first height it would be cut away by the floors and taken for mass below the range.
         out[0] = 0.0
+    else:
+        # Weight tied at an open lower bound lies on it, not below it, and an outcome on the bound scores in the first
+        # bin (outcome_cell): the CDF starts at the lowest probability stated there, and the rest is the first step's.
+        # At the upper bound the highest one is right as it is: the weight on it belongs in the last bin.
+        at_bound = [y for x, y in zip(xs, ys) if x == 0.0]
+        if at_bound:
+            out[0] = min(at_bound)
     return out
 
 
