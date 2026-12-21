@@ -583,6 +583,44 @@ class ReaskTests(NumericCase):
         self.assertEqual(record["parity"]["posted"]["source"], "single call")
         self.assertEqual(self.asked_again(), [])
 
+    # Research and an answer in Chinese characters (SYNTHETIC): in a re-ask's three messages the meter counts each as six.
+    HAN_RESEARCH = "\u4e2d\u6587\u7814\u7a76\u6587\u672c\u3002\n" * 750
+    HAN_REASONING = "\u4e0d\u80fd\u56de\u7b54\u3002\n" * 3000
+
+    def test_a_reask_whose_messages_cost_more_than_the_gate_held_is_not_made(self):
+        # The checker's finding 1 of 22 Dec 2026: the gate held 0.445 for draw 3's re-ask, the call failed and was
+        # booked at 0.497, and the question stood above its cap before any single forecast.
+        self.models.research_answer = self.HAN_RESEARCH
+        self.fakes.costs = dict(COSTS, draw="0.08")
+        self.fakes.draw_answers = {
+            1: GOOD[0], 2: GOOD[1], 3: self.HAN_REASONING, 4: RuntimeError("SYNTHETIC outage"), 5: GOOD[2], 6: GOOD[3],
+        }
+        _, _, _, record = self.one(**self.ONE_AT_A_TIME)
+        made = record["parity"]
+        third = made["draws"][2]
+        self.assertEqual((third["error"], third["answer"]["asked_again"], third["answer"]["reason"]),
+                         ("DrawNotUsed", False, "invalid"))
+        self.assertEqual(self.asked_again(), [])
+        held = D(made["plan"]["reask_worst_case_usd"])
+        draws = [line for line in self.spend() if line.get("purpose") == "parity_forecaster"]
+        self.assertTrue(all(D(line["worst_case_usd"]) <= held for line in draws))
+        self.assertLessEqual(self.total(draws), D(made["plan"]["question_cap_usd"]))
+
+    def test_a_usable_first_answer_stands_when_its_reask_would_cost_more_than_the_gate_held(self):
+        self.models.research_answer = self.HAN_RESEARCH
+        no_tail = line_up([12 + 5 * i for i in range(11)], above=None)
+        self.fakes.draw_answers[1] = self.HAN_REASONING + no_tail
+        _, _, _, record = self.one(max_usd="9")
+        first = record["parity"]["draws"][0]
+        self.assertEqual((first["outcome"], first["answer"]["asked_again"], first["answer"]["first_problem"]),
+                         ("ok", False, "tails"))
+        self.assertEqual((record["parity"]["draws_read"], self.asked_again()), (5, []))
+        # The same answer in plain English is asked about: only the size of the messages stopped it.
+        self.fakes.draw_answers = {len(self.fakes.of("draw")) + 1: no_tail}
+        self.models.research_answer = "SYNTHETIC research."
+        self.forecast(self.bot(max_usd="9"), [numeric_q(2)])
+        self.assertEqual(len(self.asked_again()), 1)
+
     def test_a_reask_that_does_not_fit_the_failed_draws_quarter_is_not_made(self):
         # A cap of 1.80 gives failed draws 0.45: room for a draw's worst case, none for a first answer and its re-ask.
         self.one_bad_first(GOOD[0])

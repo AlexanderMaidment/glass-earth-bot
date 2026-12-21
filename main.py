@@ -2467,7 +2467,8 @@ class GlassEarthBot(ForecastBot):
         (p2_numeric.ask_member: its prompt, its reading, its one re-ask and its
         floors) answered by the parity model as _parity_draw's is, its calls
         booked under parity_forecaster. The re-ask is made only when its worst
-        case fits every limit (parity.Gate.start_reask). `stated` keeps the
+        case fits every limit (parity.Gate.start_reask) and its own messages cost
+        no more at worst than that. `stated` keeps the
         answer as read, for the sealed note only. Nothing here is logged but by
         an error's type, and nothing of P2's own is touched: a draw that fails
         never stands P2 down, rests nothing and raises no alert.
@@ -2484,6 +2485,10 @@ class GlassEarthBot(ForecastBot):
         async def ask(prompt: Any) -> str:
             nonlocal asked
             asked += 1
+            held = gate.plan.reask_worst_usd
+            if asked > 1 and (held is None or self._parity_llm.worst_case_for_prompt(prompt) > held):
+                # The gate held less than this call could be booked at (finding 1 of 22 Dec 2026: text that is not Latin).
+                raise p2.ReaskNotMade
             try:
                 return await self._invoke_forecaster(prompt)
             except Exception as error:

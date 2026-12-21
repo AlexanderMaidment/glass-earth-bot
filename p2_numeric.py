@@ -269,6 +269,10 @@ def read_answer(
     return answer, points, problem
 
 
+class ReaskNotMade(Exception):
+    """Raised by ask_member's `ask` in place of a re-ask it does not make: the member stands as if none was allowed."""
+
+
 async def ask_member(
     ask: Callable[[Any], Awaitable[str]],
     prompt: str,
@@ -327,6 +331,8 @@ async def ask_member(
             second_text = await ask(messages)
         except asyncio.CancelledError:
             raise
+        except ReaskNotMade:
+            asked_again = False
         except Exception as error:
             second_problem = ("invalid", "the second answer could not be had")
             # A fault in the lines alone is asked about for the better: that call's failure costs no other question.

@@ -90,7 +90,7 @@ differences:
   is not in that worst case: it is made only when its own worst case fits
   the question's cap, the plan's extra (Gate.start_reask) and the failed
   draws' quarter (DrawRoom.widen) at that moment, beside every call then
-  running. Put in the draw's worst case from the start, the two together
+  running, and its own messages cost no more at worst than was counted. Put in the draw's worst case from the start, the two together
   would pass the US$0.80 cap (c), and no draw could ever start.
 - When the draws cannot be pooled, or an error parity did not plan for comes
   after the unposted single forecast was made, that forecast is the one
