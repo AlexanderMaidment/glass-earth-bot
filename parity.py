@@ -317,6 +317,9 @@ BUSIEST_DAYS = 14
 # draws had (m, research/bot/PARITY_MEASURE_2026-12-20.md in the desk).
 DRAW_EFFORT: dict[str, str] = {
     "anthropic/claude-opus-5.5": "high",
+    # Read from the same list on 2026-12-21T20:47Z (m): the same efforts, and
+    # a default of medium where opus-5.5's is high, so high is always sent.
+    "anthropic/claude-opus-5.6": "high",
     "anthropic/claude-fable-5.2": "high",
     "openai/gpt-6.3-astra": "high",
 }

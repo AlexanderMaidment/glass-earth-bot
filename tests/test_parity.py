@@ -102,6 +102,7 @@ class SettingsTests(OfflineTestCase):
 
         listed = {
             "anthropic/claude-opus-5.5": (Decimal("0.000004"), Decimal("0.00002"), None, None, None),
+            "anthropic/claude-opus-5.6": (Decimal("0.000004"), Decimal("0.00002"), None, None, None),
             "anthropic/claude-fable-5.2": (Decimal("0.000008"), Decimal("0.00004"), None, None, None),
             "openai/gpt-6.3-astra": (Decimal("0.000008"), Decimal("0.00004"), 272000, Decimal("0.000016"), Decimal("0.00006")),
         }
