@@ -281,6 +281,27 @@ The models, token limits and worst-case assumptions are set at the top of
 `main.py`; the prices and the reservation are in `spend.py`, and the credit
 check is in `credit.py`.
 
+### Parity's draws for numeric and discrete questions
+
+The repository variable `GLASS_EARTH_PARITY_NUMERIC` is off by default:
+unset, blank or `false`. Any other value but `true` stops the run before
+anything is fetched or spent. It acts only while `GLASS_EARTH_PARITY` is on;
+with parity off it does nothing, and the run's first lines say so.
+
+With it on, a numeric or discrete question gets parity's five draws too. Each
+is asked with P2's prompt, read by P2's rules and asked again once if there is
+a problem with its answer. The mean of the draws' distributions is posted,
+after P2's floors and checks. At least 3 of the 5 must be read, whatever
+stopped the others. With fewer, or if the mean fails a check, today's single
+forecast is posted. Today's forecast is otherwise made unposted, for the pair.
+Date questions, the parts of conditional questions, and ranges P2 has no
+bounds for keep today's path.
+
+The limits are parity's own: the caps for one question, the daily cap and its
+reserves, and the failed draws' quarter. A second ask is made only if its
+worst case fits in all of them at that moment. `GLASS_EARTH_P2_NUMERIC` stays
+unset, so setting this one variable to `false` is the way back.
+
 ### P2's shadow and its allowance
 
 With the repository variable `GLASS_EARTH_P2_NUMERIC` set to `shadow`, P2

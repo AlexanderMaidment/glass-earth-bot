@@ -13,6 +13,17 @@ the fingerprint, then add a line at the top of the list:
 A model chosen by a repository variable is a setting, not code: log a change
 of one here by hand. Earlier changes are in the git history and LESSONS.md.
 
+- 2026-12-22 (fingerprint ddaf292c8c80): Parity for numeric and discrete
+  questions (GLASS_EARTH_PARITY_NUMERIC, off by default; it acts only while
+  GLASS_EARTH_PARITY is on). When on, such a question gets five forecasts
+  from the same research, each asked with P2's prompt and read by P2's
+  rules, from the same model and at the same settings as the draws below.
+  The posted forecast is the mean of their distributions, with P2's floors
+  and checks. At least 3 of the 5 must be read, whatever stopped the
+  others. With fewer, or if the mean fails a check, the question gets
+  today's single forecast. Otherwise that forecast is made as well, never
+  posted, and sealed beside the posted one. Date questions and the parts of
+  conditional questions are unchanged. No prompt and no model id changed.
 - 2026-12-21 (fingerprint ddaf292c8c80): Parity with the public bot
   template (GLASS_EARTH_PARITY, off by default). When on, a yes/no or
   multiple choice question gets five forecasts from the same research,
