@@ -626,3 +626,29 @@ class Answer5AsBuiltTests(ParityTestCase):
         moment[0] += timedelta(hours=4)
         self.assertFalse(meter.parity_stopped())
         self.assertIsNotNone(meter.open_draw(Decimal("0.30")))
+
+
+class Answer7GapPinTests(ParityTestCase):
+    """
+    (rule) Answer 7: "Leave them for now. Write both into the hand-off as must-fix before P2 or AskNews is
+    switched on." The first gap, P2's re-ask priced without the AskNews tokens (main.py, _p2_reask_cost), is
+    pinned by tests/test_p2_wiring.py,
+    test_the_worst_case_holds_the_reask_and_the_searches_when_p2_and_asknews_are_both_on. The second is pinned
+    here: parity's reading of the spend log (parity.read_history) counts a question as forecast only by today's
+    single forecast's calls and the draws (parity._QUESTION_PURPOSES), so a question P2 alone forecast
+    (purpose p2_forecaster) is in neither the busiest day nor today's done. If that is fixed, both counts here
+    grow by the P2 questions.
+    """
+
+    def test_answer_7_a_question_p2_alone_forecast_is_left_out_of_the_busiest_day_and_of_todays_done(self):
+        from parity_fakes import history_lines, write_history
+
+        write_history(
+            history_lines("2026-12-20", 2, "0.20", first_id=1000)
+            + history_lines("2026-12-20", 3, "0.20", first_id=1100, purpose="p2_forecaster")
+            + history_lines(NOW.date().isoformat(), 1, "0.20", first_id=1200)
+            + history_lines(NOW.date().isoformat(), 2, "0.20", first_id=1300, purpose="p2_forecaster")
+        )
+        history = parity.read_history([Path("forecasts/spend.jsonl")], NOW.date().isoformat())
+        self.assertNotIn("p2_forecaster", parity._QUESTION_PURPOSES)
+        self.assertEqual((history.busiest_day, history.done_today), (2, frozenset({1200})))
