@@ -924,6 +924,18 @@ class TheGuardsTest(MeasureTestCase):
         for value in ("37.37", "0.3737", "41.41", "0.4141", "21.22", "0.2122"):
             self.assertNotIn(value, text)
 
+    def test_a_draw_whose_parsing_fails_shows_its_value_on_no_console_line(self):
+        # The library logs a reply it could not parse whole; on the parity path main.py makes that line a
+        # fixed sentence (ruling 10, the check's finding 4 of 21 Dec).
+        head = "Reference class and base rate: SYNTHETIC.\nCurrent evidence: SYNTHETIC.\n"
+        self.fake.plan = {1: {"answer": head + "Probability: about 46.81%"}}
+        self.assertEqual(self.run_measure("--draws", "2"), 0, self.stdout)
+        rows = self.result()["draws"]
+        self.assertEqual((rows[0]["outcome"], rows[0]["failure"], rows[1]["outcome"]), ("failed", "unparsed", "ok"), rows[0])
+        self.assertIn("on a parity call, not shown", self.stdout + self.stderr)
+        for value in ("46.81", "4681", "0.4681"):
+            self.assertNotIn(value, self.stdout + self.stderr + Path("run/out.json").read_text(encoding="utf-8"))
+
     def test_the_import_guards_come_before_litellm(self):
         guard = (
             "import os, socket, sys\n"
