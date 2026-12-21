@@ -42,7 +42,8 @@ Hard limits, in code (rule):
   one log only, forecasts/dry_run/spend.jsonl, where a local bot run books
   and which git ignores, in the main checkout of this clone, whichever of
   its worktrees the run starts from (paid_spend_log). A paid run given any
-  other --spend-log is refused before any call;
+  other --spend-log is refused before any call, and so is a run on fakes
+  given that one;
 - no draw starts unless what is booked under LABEL, the worst cases of the
   calls in flight and that draw's own worst case (the bot's own worst case
   for a forecast and its parsing) stay within the limit: the run stops
@@ -717,7 +718,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         "--spend-log",
         type=Path,
         default=None,
-        help="on fakes: the spend log to book in and count from (default: a new file beside --out); "
+        help="on fakes: the spend log to book in and count from (default: a new file beside --out), never the paid one; "
         "a paid run books in forecasts/dry_run/spend.jsonl of the main checkout of this clone, and no other",
     )
     parser.add_argument("--draws", default=str(MAX_DRAWS), help=f"draws in this run, 1 to {MAX_DRAWS}")
@@ -789,6 +790,16 @@ def check(args: argparse.Namespace) -> Settings:
             )
     elif args.spend_log is not None:
         spend_log = args.spend_log.resolve()
+        try:
+            paid_log = paid_spend_log()
+        except StartRefused:
+            # Where git cannot say, no paid run can book there either.
+            paid_log = None
+        if paid_log is not None and _same_path(spend_log, paid_log):
+            raise StartRefused(
+                f"{spend_log} is the spend log of paid runs: a run on fakes would book made-up draws there, "
+                f"counted toward the {MAX_DRAWS} draws and US${MAX_USD}; give another --spend-log"
+            )
     else:
         spend_log = out.with_name(out.stem + ".spend.jsonl")
         if spend_log.exists():

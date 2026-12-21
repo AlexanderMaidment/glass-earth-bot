@@ -42,6 +42,7 @@ from litellm.types.utils import Choices, CompletionTokensDetailsWrapper, Message
 import main as bot_main
 import parity
 import spend
+from metered_llm import booked_as
 from spend import ModelRested, SpendCapReached
 from support import FAKE_TOKEN, OfflineTestCase, SyntheticModels, prompt_text
 from virtual_time import VirtualTimeLoop, run_virtual
@@ -52,8 +53,10 @@ SPEC = importlib.util.spec_from_file_location("parity_measure", SCRIPT)
 measure = importlib.util.module_from_spec(SPEC)
 sys.modules["parity_measure"] = measure
 SPEC.loader.exec_module(measure)
-# The script's own paid_spend_log. Every test runs with it patched to the test's run/spend.jsonl
-# (MeasureTestCase), so that no test books in a checkout's forecasts/dry_run/spend.jsonl.
+# The script's own paid_spend_log. Every test runs with it patched to the test's paid/spend.jsonl
+# (MeasureTestCase), so that no test books in a checkout's forecasts/dry_run/spend.jsonl. A run on
+# fakes books in run/spend.jsonl, as it may not book in the paid one.
+PAID_LOG = "paid/spend.jsonl"
 PAID_SPEND_LOG = measure.paid_spend_log
 
 NOW = datetime(2026, 12, 20, 6, 0, tzinfo=timezone.utc)
@@ -230,7 +233,7 @@ class MeasureTestCase(OfflineTestCase):
         self.loop = VirtualTimeLoop()
         self.stdout = ""
         self.stderr = ""
-        paid_log = mock.patch.object(measure, "paid_spend_log", return_value=Path("run/spend.jsonl").resolve())
+        paid_log = mock.patch.object(measure, "paid_spend_log", return_value=Path(PAID_LOG).resolve())
         paid_log.start()
         self.addCleanup(paid_log.stop)
 
@@ -241,9 +244,12 @@ class MeasureTestCase(OfflineTestCase):
         self,
         *args: str,
         out: str = "run/out.json",
-        spend_log: str | None = "run/spend.jsonl",
+        spend_log: str | None = "",
         acompletion: Any = "fake",
     ) -> int:
+        if spend_log == "":
+            # A run on fakes books in run/spend.jsonl; a paid run, given no --spend-log, in the paid one.
+            spend_log = None if "--paid" in args else "run/spend.jsonl"
         argv = ["--out", out, *(["--spend-log", spend_log] if spend_log else []), *args]
         self.loop = VirtualTimeLoop()
         loop = self.loop
@@ -719,6 +725,13 @@ class TheGuardsTest(MeasureTestCase):
             # A library that shows the key on the console.
             print(f"SYNTHETIC library line {FAKE_KEY}")
             library.warning("SYNTHETIC library warning %s", FAKE_KEY)
+            # A library's line made on the parity path is a fixed sentence (main.py, ruling 10); one made off
+            # it is written as made, and the key in it is withheld.
+            outside = booked_as.set(None)
+            try:
+                library.warning("SYNTHETIC library warning off the parity path %s", FAKE_KEY)
+            finally:
+                booked_as.reset(outside)
 
         self.fake.during = during
         # A provider error that echoes the key.
@@ -730,6 +743,8 @@ class TheGuardsTest(MeasureTestCase):
         self.assertNotIn(FAKE_KEY, self.stdout + self.stderr)
         self.assertIn(measure.WITHHELD, self.stdout)
         self.assertIn(measure.WITHHELD, self.stderr)
+        self.assertIn(bot_main.PARITY_LIBRARY_LINE.format(name="synthetic.library"), self.stderr)
+        self.assertIn(f"SYNTHETIC library warning off the parity path {measure.WITHHELD}", self.stderr)
         files = [path for path in Path.cwd().rglob("*") if path.is_file()]
         self.assertTrue(files)
         for path in files:
@@ -813,7 +828,7 @@ class TheGuardsTest(MeasureTestCase):
             settings = measure.check(measure.parse_args(["--paid", "--env-file", str(env_file), "--out", "run/out.json"]))
             # Naming the paid log itself is no other log.
             named = measure.check(
-                measure.parse_args(["--paid", "--env-file", str(env_file), "--out", "run/out.json", "--spend-log", "run/spend.jsonl"])
+                measure.parse_args(["--paid", "--env-file", str(env_file), "--out", "run/out.json", "--spend-log", PAID_LOG])
             )
         self.assertEqual(settings.spend_log, measure.paid_spend_log())
         self.assertEqual(named.spend_log, settings.spend_log)
@@ -822,7 +837,7 @@ class TheGuardsTest(MeasureTestCase):
     def test_a_paid_run_with_another_spend_log_is_refused_before_any_call(self):
         # The limits count one log, so a paid run books in one log only (measure.paid_spend_log). Twenty
         # draws are booked there already: a paid run with a new log would start again from zero.
-        write_log([booked_line(cost="0.05") for _ in range(20)])
+        write_log([booked_line(cost="0.05") for _ in range(20)], PAID_LOG)
         env_file = self.env_file(f"OPENROUTER_API_KEY={FAKE_KEY}\n")
         with mock.patch.object(measure.dotenv, "dotenv_values", side_effect=AssertionError("read")) as reader:
             code = self.run_measure("--paid", "--env-file", str(env_file), out="other/out.json", spend_log="other/spend.jsonl")
@@ -845,6 +860,18 @@ class TheGuardsTest(MeasureTestCase):
         self.assertEqual(self.run_measure(out="run/new.json", spend_log=None), 2)
         self.assertIn("give a new --out or a --spend-log", self.stdout)
         self.assertEqual(self.fake.requests, [])
+
+    def test_a_run_on_fakes_given_the_paid_spend_log_is_refused_before_any_call(self):
+        # Made-up draws booked there would count toward the 20 draws and the US$5.00 of every paid run.
+        write_log([booked_line(cost="0.05")], PAID_LOG)
+        before = Path(PAID_LOG).read_bytes()
+        self.assertEqual(self.run_measure("--draws", "1", spend_log=PAID_LOG), 2)
+        self.assertIn("is the spend log of paid runs", self.stdout)
+        self.assertEqual((self.fake.requests, Path(PAID_LOG).read_bytes()), ([], before))
+        self.assertFalse(Path("run").exists())
+        # Where git cannot say which log is the paid one, no paid run can book in it: a run on fakes goes on.
+        with mock.patch.object(measure, "paid_spend_log", side_effect=measure.StartRefused("SYNTHETIC")):
+            self.assertEqual(self.run_measure("--draws", "1"), 0, self.stdout)
 
     def test_nothing_is_posted(self):
         refused: list[str] = []
