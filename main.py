@@ -1643,8 +1643,11 @@ class GlassEarthBot(ForecastBot):
         return self.run_budget is not None and self.run_budget.no_time_for_another_try()
 
     def _p2_reask_cost(self, forecaster_model: str, question_tokens: int) -> Decimal:
-        """The worst case of one P2 re-ask: the prompt, the first answer and the re-ask, at the output limit."""
-        research_out = math.ceil(RESEARCH_MAX_TOKENS * 4 / 3)
+        """
+        The worst case of one P2 re-ask: the prompt (its research with the AskNews
+        articles, when that source is on), the first answer and the re-ask, at the output limit.
+        """
+        research_out = math.ceil(RESEARCH_MAX_TOKENS * 4 / 3) + self._news_tokens()
         member_out = math.ceil(FORECASTER_MAX_TOKENS * 4 / 3)
         return worst_case_call_cost(
             forecaster_model,
