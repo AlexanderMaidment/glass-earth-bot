@@ -12,6 +12,7 @@ Fakes only: no network, no real clock, no money.
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -487,14 +488,22 @@ class Ruling15CostOnlyTests(ParityTestCase):
         self.assertEqual((plans[0].level, plans[0].room_usd), (parity.LEVEL_THREE, Decimal("0.70")))
 
     def test_ruling_15_prize_value_reaches_the_plan_only_through_the_high_value_reserve(self):
+        # And, since Alex's answer 6 of 21 Dec 2026, evening, through the per-question cap: a high-value
+        # question's is GLASS_EARTH_PARITY_HIGH_VALUE_MAX_USD (tests/test_parity_evening_dec21.py). Money
+        # either way: with both caps set alike the plans are the same.
         import main
 
         write_history(history_lines(DAY_BEFORE, 10, "0.20"))
+        self.set_env(GLASS_EARTH_PARITY_HIGH_VALUE_MAX_USD="5.00")
         low, high = binary(1), binary(1, slug="fall-futureeval-2026")
         with mock.patch.object(main.GlassEarthBot, "_forecast_worst", return_value=Decimal("0.20")):
             same = [self.plan_for(question) for question in (low, high)]
             kept = [self.plan_for(question, cap="4.50", reserve="1.50") for question in (low, high)]
+            self.set_env(GLASS_EARTH_PARITY_HIGH_VALUE_MAX_USD="")
+            capped = [self.plan_for(question) for question in (low, high)]
         self.assertEqual(same[0], same[1])
+        self.assertEqual([plan.max_usd for plan in capped], [Decimal("5.00"), Decimal("1.60")])
+        self.assertEqual(replace(capped[1], max_usd=Decimal("5.00")), capped[0])
         # The money kept for high-value questions, and nothing else: (c) 4.50 - 0.30 - 2.00 - 1.50 = 0.70.
         self.assertEqual((kept[0].room_usd, kept[1].room_usd), (Decimal("0.70"), Decimal("2.20")))
         self.assertEqual((kept[0].level, kept[1].level), (parity.LEVEL_THREE, parity.LEVEL_FULL))

@@ -214,6 +214,7 @@ class ParityTestCase(OfflineTestCase):
         max_usd: str | None = None,
         model: str | None = None,
         on: bool = True,
+        high_value_max_usd: str | None = None,
         at_once: int = 1,
         run_mode: str = "tournament",
         **meter_kwargs: Any,
@@ -221,6 +222,8 @@ class ParityTestCase(OfflineTestCase):
         env = {"GLASS_EARTH_PARITY": "true" if on else "false", "GLASS_EARTH_PARALLEL_QUESTIONS": str(at_once)}
         if max_usd is not None:
             env["GLASS_EARTH_PARITY_MAX_USD"] = max_usd
+        if high_value_max_usd is not None:
+            env["GLASS_EARTH_PARITY_HIGH_VALUE_MAX_USD"] = high_value_max_usd
         if model is not None:
             env["GLASS_EARTH_PARITY_MODEL"] = model
         self.set_env(**env)

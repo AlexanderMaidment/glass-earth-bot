@@ -11,6 +11,8 @@ answers and costs are SYNTHETIC.
 from __future__ import annotations
 
 import json
+from pathlib import Path
+from unittest import mock
 from datetime import timedelta
 from decimal import Decimal
 
@@ -243,3 +245,254 @@ class Answer4ReplyGuardTests(ParityTestCase):
         self.assertIsNone(parity.why_no_pair({"made": False, "why": "question cap", "tries": 0}))
         self.assertIsNone(parity.why_no_pair({"made": True, "forecast": None}))
         self.assertIsNone(parity.why_no_pair(None))
+
+
+HIGH = "fall-futureeval-2026"  # a tournament the bot's own test calls high value (routing.is_high_value)
+FABLE = "openrouter/anthropic/claude-fable-5.1"
+# 20 Dec 2026 (m): US$0.1486 a draw on average, US$0.1482 of it the draw call and US$0.0004 its two parsing
+# calls (research/bot/PARITY_MEASURE_2026-12-20.md in the desk).
+MEAN_20_DEC = "0.1482"
+# A draw at the gate's own worst case for the tests' binary question (US$0.3851404 (c), with its parsing).
+WORST_DRAW = "0.3847404"
+
+
+class Answer6HighValueCapTests(ParityTestCase):
+    """
+    (rule) "A higher cap for high-value questions only: 1.60 USD, so the pair is made and draws 4 and 5 can run.
+    The daily cap and its reserve still apply."
+
+    (c) For the tests' binary question a draw's worst case is US$0.3851404 and today's single forecast's
+    US$0.2603404 with Opus, US$0.6195004 with Fable (the high-value model, GLASS_EARTH_HIGH_VALUE_MODEL).
+    The research and its summary book US$0.0803 first.
+    """
+
+    def run_question(self, *, slug=HIGH, draw=MEAN_20_DEC, fable=False, answers=None, **bot):
+        self.fakes.draw_answers = {1: yes(10), 2: yes(20), 3: yes(30), 4: yes(40), 5: yes(50), **(answers or {})}
+        self.fakes.single_answer = yes(64)
+        self.fakes.costs = {**COSTS, "draw": draw}
+        self.set_env(GLASS_EARTH_HIGH_VALUE_MODEL="true" if fable else "false")
+        made = self.parity_bot(**bot)
+        self.assertEqual(made.high_value_model, fable)
+        with self.assertLogs("run_log", level="INFO") as logs:
+            [report] = self.forecast(made, [binary(1, slug=slug)])
+        order = "".join("d" if r["kind"] == "draw" else "F" for r in self.fakes.requests if r["kind"] in ("draw", "forecast"))
+        return made, report, self.notes()[90001], parity_lines(logs), order
+
+    def outcome(self, note, order):
+        return order, note["draws_read"], note["old"]["made"], note["stopped_by"], note["plan"]["question_cap_usd"]
+
+    def fresh(self):
+        self.tearDown()
+        self.setUp()
+
+    # ---------------------------------------------------------------- the setting
+
+    def test_answer_6_the_high_value_cap_is_its_own_setting_unset_160(self):
+        on = {parity.PARITY_ENV: "true"}
+        self.assertEqual(parity.HIGH_VALUE_MAX_USD_ENV, "GLASS_EARTH_PARITY_HIGH_VALUE_MAX_USD")
+        self.assertEqual(parity.DEFAULT_HIGH_VALUE_MAX_USD, Decimal("1.60"))
+        settings = parity.settings_from_env(on)
+        self.assertEqual((settings.max_usd, settings.high_value_max_usd), (Decimal("0.80"), Decimal("1.60")))
+        self.assertEqual((settings.question_cap(False), settings.question_cap(True)), (Decimal("0.80"), Decimal("1.60")))
+        for raw in ("", "  "):
+            self.assertEqual(parity.settings_from_env({**on, parity.HIGH_VALUE_MAX_USD_ENV: raw}).high_value_max_usd, Decimal("1.60"))
+        self.assertEqual(parity.settings_from_env({**on, parity.HIGH_VALUE_MAX_USD_ENV: "2.40"}).high_value_max_usd, Decimal("2.40"))
+        for raw in ("0", "-1", "a lot", "nan"):
+            with self.subTest(raw=raw), self.assertRaises(parity.ParitySettingError):
+                parity.settings_from_env({**on, parity.HIGH_VALUE_MAX_USD_ENV: raw})
+        # With the switch off it is not read.
+        self.assertEqual(parity.settings_from_env({parity.HIGH_VALUE_MAX_USD_ENV: "nonsense"}), parity.ParitySettings())
+        self.assertIn(
+            "at most US$0.80 a question (GLASS_EARTH_PARITY_MAX_USD) and US$1.60 a high-value one "
+            "(GLASS_EARTH_PARITY_HIGH_VALUE_MAX_USD)",
+            settings.describe(),
+        )
+
+    def test_answer_6_each_cap_is_used_as_set_with_no_max_between_them(self):
+        # The low-value cap set above the high-value one: each question gets its own, as set.
+        on = {parity.PARITY_ENV: "true", parity.MAX_USD_ENV: "2.00"}
+        settings = parity.settings_from_env(on)
+        self.assertEqual((settings.question_cap(False), settings.question_cap(True)), (Decimal("2.00"), Decimal("1.60")))
+        bot = self.parity_bot(max_usd="2.00")
+        low, high = binary(1), binary(2, slug=HIGH)
+        plans = [bot._parity_plan_for(q, bot._route_for(q), Decimal("0.30"), False, 0) for q in (low, high)]
+        self.assertEqual([plan.max_usd for plan in plans], [Decimal("2.00"), Decimal("1.60")])
+        # And the high-value one set lower than the low-value default.
+        self.fresh()
+        self.set_env(GLASS_EARTH_PARITY_MAX_USD="")
+        bot = self.parity_bot(high_value_max_usd="0.50")
+        plans = [bot._parity_plan_for(q, bot._route_for(q), Decimal("0.30"), False, 0) for q in (low, high)]
+        self.assertEqual([plan.max_usd for plan in plans], [Decimal("0.80"), Decimal("0.50")])
+
+    def test_answer_6_the_tournament_workflow_passes_it_beside_the_low_value_cap(self):
+        workflow = (Path(parity.__file__).resolve().parent / ".github" / "workflows" / "run_bot_on_tournament.yaml")
+        text = workflow.read_text(encoding="utf-8")
+        low = f"{parity.MAX_USD_ENV}: ${{{{ vars.{parity.MAX_USD_ENV} }}}}"
+        high = f"{parity.HIGH_VALUE_MAX_USD_ENV}: ${{{{ vars.{parity.HIGH_VALUE_MAX_USD_ENV} }}}}"
+        self.assertIn(f"{low}\n          {high}\n", text.replace("\r\n", "\n"))
+        self.assertIn("GLASS_EARTH_PARITY_HIGH_VALUE_MAX_USD a high-value one (unset:", text.replace("\r\n", "\n").replace("\n          # ", " "))
+
+    # ---------------------------------------------------------------- which questions
+
+    def test_answer_6_high_value_is_the_bots_own_test_and_every_plan_carries_the_cap(self):
+        from routing import is_high_value, prize_value_usd
+
+        low, high = binary(1), binary(2, slug=HIGH)
+        self.assertEqual([is_high_value(prize_value_usd(q.tournament_slugs, q.question_weight)) for q in (low, high)], [False, True])
+        bot = self.parity_bot()
+        for question, cap in ((low, Decimal("0.80")), (high, Decimal("1.60"))):
+            with self.subTest(question=question.id_of_question):
+                route = bot._route_for(question)
+                self.assertEqual(bot._parity_plan_for(question, route, Decimal("0.30"), False, 0).max_usd, cap)
+                # The cheaper path's plan and a stopped day's plan carry it too.
+                self.assertEqual(bot._parity_plan_for(question, route, Decimal("0.30"), True, 0).max_usd, cap)
+        with mock.patch.object(type(bot.meter), "parity_stopped", return_value=True):
+            stopped = bot._parity_plan_for(high, bot._route_for(high), Decimal("0.30"), False, 0)
+        self.assertEqual((stopped.level, stopped.max_usd), (parity.LEVEL_SINGLE, Decimal("1.60")))
+
+    def test_answer_6_minibench_at_full_value_is_high_value_by_that_test_and_keeps_opus(self):
+        # As live (GLASS_EARTH_MINIBENCH_FULL_VALUE true): every MiniBench question is high value, so it
+        # gets the high-value cap; it is lifted, so its calls keep Opus even with the high-value model on.
+        self.set_env(GLASS_EARTH_MINIBENCH_FULL_VALUE="true")
+        for fable in (False, True):
+            with self.subTest(fable=fable):
+                self.fresh()
+                self.set_env(GLASS_EARTH_MINIBENCH_FULL_VALUE="true")
+                _, _, note, _, order = self.run_question(slug="minibench", fable=fable)
+                self.assertEqual(self.outcome(note, order), ("dddddF", 5, True, None, "1.60"))
+                self.assertEqual({r["model"] for r in self.fakes.of("forecast")}, {OPUS})
+
+    # ---------------------------------------------------------------- the pair and draws 4 and 5
+
+    def test_answer_6_at_20_decs_mean_cost_a_high_value_question_runs_draws_4_and_5_and_makes_the_pair(self):
+        seen = {}
+        for fable in (False, True):
+            for cap in ("0.80", "1.60"):
+                self.fresh()
+                _, report, note, _, order = self.run_question(fable=fable, high_value_max_usd=cap)
+                seen[fable, cap] = self.outcome(note, order)
+                # Today's single forecast, when made, from the route's model.
+                self.assertLessEqual({r["model"] for r in self.fakes.of("forecast")}, {FABLE if fable else OPUS})
+                self.assertLessEqual(sum(Decimal(v) for v in note["cost_usd"].values()), Decimal(cap))
+        self.assertEqual(
+            seen,
+            {
+                # Opus: 0.80 stopped the draws at three (0.5273 booked, a fourth's worst case passes 0.80);
+                # 1.60 has room for draws 4 and 5 with the single forecast's room kept, then the forecast.
+                (False, "0.80"): ("dddF", 3, True, "question cap", "0.80"),
+                (False, "1.60"): ("dddddF", 5, True, None, "1.60"),
+                # Fable: under 0.80 the pair was never made (0.5273 + 0.6195 passes it); under 1.60 only the
+                # single forecast's room is in the way of draw 5, so it is made there, and draw 5 runs.
+                (True, "0.80"): ("ddd", 3, False, "question cap", "0.80"),
+                (True, "1.60"): ("ddddFd", 5, True, None, "1.60"),
+            },
+        )
+
+    def test_answer_6_at_the_gates_own_worst_case_the_pair_is_made_with_three_draws(self):
+        # (c) Each draw books its whole worst case, US$0.3851404. 1.60 holds three of them and the single
+        # forecast with Opus (1.2357 + 0.2603), not a fourth draw (1.6208). With Fable the single
+        # forecast's worst case (0.6195) does not fit after three draws, and nothing is held for it
+        # before draw 3 (ruling 6 holds room before draws 4 and 5 only).
+        seen = {}
+        for fable in (False, True):
+            for cap in ("0.80", "1.60"):
+                self.fresh()
+                _, _, note, _, order = self.run_question(fable=fable, draw=WORST_DRAW, high_value_max_usd=cap)
+                seen[fable, cap] = self.outcome(note, order)
+        self.assertEqual(
+            seen,
+            {
+                (False, "0.80"): ("dF", 1, True, "question cap", "0.80"),
+                (False, "1.60"): ("dddF", 3, True, "question cap", "1.60"),
+                (True, "0.80"): ("d", 1, False, "question cap", "0.80"),
+                (True, "1.60"): ("ddd", 3, False, "question cap", "1.60"),
+            },
+        )
+
+    def test_answer_6_the_most_a_draw_may_book_for_all_five_and_the_pair_under_160(self):
+        # (c) With Opus: at US$0.2704 a draw (0.27 and its parsing) all five run and the pair is made; at
+        # US$0.2739 the fifth has no room. Under 0.80 the same draws stop at two and no pair.
+        for draw, expected in (("0.27", ("dddddF"[:4] + "Fd", 5, True, None, "1.60")), ("0.2735", ("ddddF", 4, True, "question cap", "1.60"))):
+            with self.subTest(draw=draw):
+                self.fresh()
+                _, _, note, _, order = self.run_question(draw=draw)
+                self.assertEqual(self.outcome(note, order), expected)
+        self.fresh()
+        _, _, note, _, order = self.run_question(draw="0.27", high_value_max_usd="0.80")
+        self.assertEqual(self.outcome(note, order), ("dd", 2, False, "question cap", "0.80"))
+
+    def test_answer_6_a_low_value_question_is_unchanged(self):
+        # The same question and costs with the high-value cap at 1.60 and as it was (0.80 for all): the
+        # same sealed note, its cap 0.80, with the high-value model off and on.
+        for fable in (False, True):
+            notes = {}
+            for cap in ("0.80", "1.60"):
+                self.fresh()
+                _, report, note, lines, order = self.run_question(slug="minibench", fable=fable, high_value_max_usd=cap)
+                note = dict(note)
+                note.pop("seconds")
+                notes[cap] = (note, lines, order, report.prediction)
+            self.assertEqual(notes["0.80"], notes["1.60"])
+            self.assertEqual((notes["1.60"][0]["plan"]["question_cap_usd"], notes["1.60"][2]), ("0.80", "dddF"))
+
+    # ---------------------------------------------------------------- what still binds
+
+    def test_answer_6_the_daily_cap_still_sets_a_high_value_questions_plan(self):
+        # (c) Room 1.20 after the question on today's path (0.4638964): a plan at five draws would hold the
+        # whole 1.60, so the plan is three draws (1.1554), and the single forecast is left out by the plan.
+        _, _, note, _, order = self.run_question(cap=str(Decimal("0.4638964") + Decimal("1.20")), reserve="0")
+        self.assertEqual((note["level"], note["plan"]["extra_usd"], note["plan"]["question_cap_usd"]), (parity.LEVEL_THREE, "1.1554212", "1.60"))
+        self.assertEqual((order, note["old"]), ("ddd", {"made": False, "why": "dropped by the plan"}))
+        # And room for the whole 1.60 gives the full plan.
+        self.fresh()
+        _, _, note, _, order = self.run_question(cap=str(Decimal("0.4638964") + Decimal("1.60")), reserve="0")
+        self.assertEqual((note["level"], note["plan"]["extra_usd"], order), (parity.LEVEL_FULL, "1.60", "dddddF"))
+
+    def test_answer_6_the_daily_cap_still_stops_a_high_value_questions_draws_and_its_single_forecast(self):
+        from spend import SpendCapReached
+
+        # Under 1.60 draw 5 fits beside draw 4 while it runs (in flight at its worst case), so both start;
+        # the meter refuses draw 4: the draws end there, and the single forecast is left out (ruling 6).
+        _, report, note, _, order = self.run_question(answers={4: SpendCapReached("SYNTHETIC refusal")})
+        self.assertEqual(order, "ddddd")
+        self.assertEqual((note["stopped_by"], note["old"]), ("daily cap", {"made": False, "why": "daily cap", "tries": 0}))
+        self.assertEqual((note["draws_read"], report.prediction), (4, 0.25))
+
+    def test_answer_6_the_reserve_for_questions_still_to_come_binds_a_high_value_question(self):
+        from parity_fakes import history_lines, write_history
+
+        # The busiest day had 10 questions at 0.20: 2.00 is held for those still to come today (c).
+        write_history(history_lines("2026-12-20", 10, "0.20"))
+        _, _, note, _, order = self.run_question(cap=str(Decimal("0.4638964") + Decimal("2.00") + Decimal("1.20")), reserve="0")
+        plan = note["plan"]
+        self.assertEqual((plan["reserve_usd"], plan["room_usd"], plan["high_value_reserve_usd"]), ("2.00", "1.2000000", "0"))
+        self.assertEqual((note["level"], order), (parity.LEVEL_THREE, "ddd"))
+
+    def test_answer_6_at_the_live_reserve_a_low_value_question_holds_it_back_and_a_high_value_one_does_not(self):
+        # GLASS_EARTH_HIGH_VALUE_RESERVE_USD is 1.00 in the live repository. Cap: today's path, 1.60, 0.10.
+        # (c) The low-value question has room 0.70 after the 1.00: not the 0.80 even three draws hold, so
+        # today's single call. The high-value one has room 1.70: the full plan at its 1.60.
+        cap = str(Decimal("0.4638964") + Decimal("1.60") + Decimal("0.10"))
+        rooms = {}
+        for slug in ("minibench", HIGH):
+            self.fresh()
+            _, _, note, _, order = self.run_question(slug=slug, cap=cap, reserve="1.00")
+            rooms[slug] = (note["plan"]["high_value_reserve_usd"], note["plan"]["room_usd"], note["level"], note["plan"]["question_cap_usd"], order)
+        self.assertEqual(rooms["minibench"], ("1.00", "0.7000000", parity.LEVEL_SINGLE, "0.80", "F"))
+        self.assertEqual(rooms[HIGH], ("0", "1.7000000", parity.LEVEL_FULL, "1.60", "dddddF"))
+
+    def test_answer_6_the_failed_draws_quarter_still_binds_a_high_value_question(self):
+        # A cap of US$4.00: failed draws may book US$1.00. Every draw's call fails at its worst case
+        # (US$0.322476 (c)). Under 0.80 the question's own cap stopped them at two; under 1.60 its cap
+        # has room for a third, and the quarter stops it: parity stops for the day.
+        self.fakes.draw_answers = {n: RuntimeError("SYNTHETIC outage") for n in range(1, 40)}
+        bot = self.parity_bot(cap="4.00")
+        self.fakes.single_answer = yes(64)
+        self.fakes.costs = dict(COSTS)
+        [report] = self.forecast(bot, [binary(1, slug=HIGH)])
+        note = self.notes()[90001]
+        self.assertEqual((len(self.fakes.of("draw")), note["stopped_by"], note["plan"]["question_cap_usd"]), (2, parity.LIMIT_FAILED_DRAWS, "1.60"))
+        self.assertEqual((report.prediction, note["posted"]["source"]), (0.64, "single call"))
+        self.assertEqual(bot.meter.failed_draws_today, 2 * Decimal("0.322476"))
+        self.assertLessEqual(bot.meter.failed_draws_today, bot.meter.failed_draw_allowance)
+        self.assertTrue(bot.meter.parity_stopped())

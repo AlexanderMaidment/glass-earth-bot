@@ -411,7 +411,10 @@ class TheDrawsTest(MeasureTestCase):
         # forecast (at today's), which is the room kept before draws 4 and 5 (ruling 6 of 21 Dec 2026).
         self.assertEqual(self.run_measure("--draws", "1"), 0)
         result = self.result()
-        self.assertEqual(result["gate"], {"question_cap_usd": "0.80", "draws_a_question": 5, "draws_needed": 3})
+        self.assertEqual(
+            result["gate"],
+            {"question_cap_usd": "0.80", "high_value_question_cap_usd": "1.60", "draws_a_question": 5, "draws_needed": 3},
+        )
         self.set_env(GLASS_EARTH_PARITY="true")
         live = self.make_bot(publish=False)
         inputs = measure.load_inputs()

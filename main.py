@@ -2175,9 +2175,14 @@ class GlassEarthBot(ForecastBot):
                 f"0 of {parity.DRAWS} draws read: its type keeps today's path; posted: today's path",
             ))
             return None
+        # The bot's own test of high value: it sets the question's cap (answer 6 of
+        # 21 Dec 2026, evening: parity.DEFAULT_HIGH_VALUE_MAX_USD) and, for a
+        # low-value question, holds back the high-value reserve (ruling 14).
+        high = is_high_value(prize_value_usd(question.tournament_slugs, question.question_weight))
+        question_cap = self.parity.question_cap(high)
         if degraded:
             # Reading 8: the cap had no room for the usual path, so none for draws.
-            return parity.single_plan("the cheaper path keeps today's single call", max_usd=self.parity.max_usd)
+            return parity.single_plan("the cheaper path keeps today's single call", max_usd=question_cap)
         draw_worst = self._forecast_worst(question, self.parity.model, PARITY_DRAW_MAX_TOKENS)
         if self.meter.parity_stopped(draw_worst, _question_tag(question)):
             # Ruling 8 of 21 Dec 2026: failed draws have booked their quarter of
@@ -2187,11 +2192,10 @@ class GlassEarthBot(ForecastBot):
                 failed=self.meter.failed_draws_today,
                 allowance=self.meter.failed_draw_allowance,
                 draw_worst=draw_worst,
-                max_usd=self.parity.max_usd,
+                max_usd=question_cap,
             )
         to_come = parity.questions_to_come(waiting, history.busiest_day, done_today)
         reserve = history.single_call_price_usd * to_come
-        high = is_high_value(prize_value_usd(question.tournament_slugs, question.question_weight))
         kept = ZERO if high else self.meter.reserve
         # What is left after everything committed, this question on today's
         # path at its worst case, and both amounts kept back (ruling 14).
@@ -2202,7 +2206,7 @@ class GlassEarthBot(ForecastBot):
             room=room,
             draw_worst=draw_worst,
             old_worst=self._forecast_worst(question, route.model or DEFAULT_FORECASTER, FORECASTER_MAX_TOKENS),
-            max_usd=self.parity.max_usd,
+            max_usd=question_cap,
             reserve=reserve,
             to_come=to_come,
             single_call_price=history.single_call_price_usd,
@@ -2211,7 +2215,8 @@ class GlassEarthBot(ForecastBot):
         logger.info(
             f"Parity for question {question_id} (post {question.id_of_post}): {plan.level} ({plan.why}); room "
             f"US${money_display(room)} after a reserve of US${money_display(reserve)} for {to_come} question(s) "
-            f"still to come and US${money_display(kept)} kept for high-value questions."
+            f"still to come and US${money_display(kept)} kept for high-value questions; its cap "
+            f"US${money_display(question_cap)} ({'high' if high else 'low'} value)."
         )
         return plan
 

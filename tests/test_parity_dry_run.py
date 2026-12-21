@@ -112,7 +112,22 @@ class DryRunTests(unittest.TestCase):
         self.assertIn("anthropic/claude-opus-5.5 high", text)
         self.assertIn("A 2-question MiniBench day", text)
         # Today's bot, then parity with draws at today's tokens, then at their output limit: at US$0.33 a
-        # draw the per-question cap of US$0.80 stops each question at two draws, which are aggregated.
+        # draw the per-question cap stops each question short of five draws, and those made are aggregated.
+        # Every MiniBench question at full value is high value, so the cap is the high-value one (answer 6
+        # of 21 Dec 2026, evening), and the table says so.
         self.assertRegex(text, r"parity off\s+0 of 2 ")
         self.assertRegex(text, r"today's tokens\s+2 of 2 ")
         self.assertRegex(text, r"output limit\s+0 of 2 ")
+        self.assertIn("per-question cap US$0.80, US$1.60 for a high-value question, which every question here is", text)
+
+    def test_every_question_of_the_dry_day_has_the_high_value_cap(self):
+        inputs = dry.measure(self.spend)
+        day = dry.run_day(inputs, spend_path=self.spend, cap="50.00", questions=2, scenario=dry.SCENARIOS[1])
+        as_before = dry.run_day(inputs, spend_path=self.spend, cap="50.00", questions=2, scenario=dry.SCENARIOS[1],
+                                high_value_max_usd="0.80")
+        # (c) At US$0.33 a draw the 1.60 cap leaves room for four draws (three calls each, with their
+        # parsing) and the unposted single forecast, where 0.80 left two draws and no single forecast.
+        self.assertEqual((day.five_draws, as_before.five_draws), (0, 0))
+        calls = [found.per_level[parity.LEVEL_FULL][0] for found in (day, as_before)]
+        self.assertEqual([c[parity.FORECASTER_PURPOSE] for c in calls], [12, 6])
+        self.assertEqual([c[parity.OLD_FORECAST_PURPOSE] for c in calls], [3, 0])

@@ -48,10 +48,12 @@ class SettingsTests(OfflineTestCase):
         import asknews_source
 
         names = {
-            parity.PARITY_ENV, parity.MODEL_ENV, parity.MAX_USD_ENV, asknews_source.SWITCH_ENV, asknews_source.PRICE_ENV,
+            parity.PARITY_ENV, parity.MODEL_ENV, parity.MAX_USD_ENV, parity.HIGH_VALUE_MAX_USD_ENV,
+            asknews_source.SWITCH_ENV, asknews_source.PRICE_ENV,
             asknews_source.API_KEY_ENV, asknews_source.CLIENT_ID_ENV, asknews_source.SECRET_ENV,
         }
-        self.assertEqual(len(names), 8)
+        # Nine since Alex's answer 6 of 21 Dec 2026, evening (the high-value cap).
+        self.assertEqual(len(names), 9)
         top = Path(__file__).resolve().parent.parent
         source = (top / "tests" / "support.py").read_text(encoding="utf-8")
         cleared = re.search(r"for _name in \((.*?)\):\s*\n\s*os\.environ\.pop\(_name, None\)", source, re.S)
@@ -142,6 +144,7 @@ class SettingsTests(OfflineTestCase):
             ("GLASS_EARTH_PARITY", "maybe"),
             ("GLASS_EARTH_PARITY_MODEL", "openai/gpt-6-luna"),
             ("GLASS_EARTH_PARITY_MAX_USD", "0"),
+            ("GLASS_EARTH_PARITY_HIGH_VALUE_MAX_USD", "0"),
         ):
             with self.subTest(name=name):
                 self.set_env(GLASS_EARTH_PARITY="true", OPENROUTER_API_KEY="sk-or-synthetic-key")
@@ -166,7 +169,8 @@ class SettingsTests(OfflineTestCase):
     def test_the_tournament_workflow_passes_the_settings(self):
         workflow = (Path(parity.__file__).resolve().parent / ".github" / "workflows" / "run_bot_on_tournament.yaml")
         text = workflow.read_text(encoding="utf-8")
-        for name in (parity.PARITY_ENV, parity.MODEL_ENV, parity.MAX_USD_ENV, "GLASS_EARTH_ASKNEWS", "GLASS_EARTH_ASKNEWS_USD_PER_CALL"):
+        for name in (parity.PARITY_ENV, parity.MODEL_ENV, parity.MAX_USD_ENV, parity.HIGH_VALUE_MAX_USD_ENV,
+                     "GLASS_EARTH_ASKNEWS", "GLASS_EARTH_ASKNEWS_USD_PER_CALL"):
             self.assertIn(f"{name}: ${{{{ vars.{name} }}}}", text)
 
 

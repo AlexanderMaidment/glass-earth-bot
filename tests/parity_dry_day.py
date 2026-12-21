@@ -17,7 +17,9 @@ Inputs, each labelled in the table:
 - (e) A draw at its reasoning effort (parity.DRAW_EFFORT) writes as many
   tokens as today's forecast call does. The second scenario takes the draw's
   output limit instead (main.PARITY_DRAW_MAX_TOKENS), its worst case. Every question of the day is binary, from
-  MiniBench, at full value (GLASS_EARTH_MINIBENCH_FULL_VALUE, as live).
+  MiniBench, at full value (GLASS_EARTH_MINIBENCH_FULL_VALUE, as live). So every question is high value by the
+  bot's own test, and its per-question cap is the high-value one (GLASS_EARTH_PARITY_HIGH_VALUE_MAX_USD; Alex's
+  answer 6 of 21 Dec 2026, evening).
 """
 
 from __future__ import annotations
@@ -184,6 +186,7 @@ def run_day(
     model: str = parity.DEFAULT_MODEL,
     max_usd: str | None = None,
     on: bool = True,
+    high_value_max_usd: str | None = None,
 ) -> DayResult:
     """
     The bot on fakes for one day of `questions` binary MiniBench questions
@@ -201,7 +204,10 @@ def run_day(
         harness.set_env(GLASS_EARTH_MINIBENCH_FULL_VALUE="true")
         harness.fakes.costs = {kind: str(inputs.cost[kind]) for kind in KINDS.values()}
         harness.fakes.costs["draw"] = str(draw_cost(inputs, "openrouter/" + model, scenario))
-        bot = harness.parity_bot(cap=cap, reserve="2.00", at_once=at_once, model=model, max_usd=max_usd, on=on)
+        bot = harness.parity_bot(
+            cap=cap, reserve="2.00", at_once=at_once, model=model, max_usd=max_usd, on=on,
+            high_value_max_usd=high_value_max_usd,
+        )
         reports = harness.forecast(bot, [binary(n) for n in range(1, questions + 1)])
         notes = harness.notes()
         lines = [line for line in harness.read_jsonl(log) if line.get("dry_run")]
@@ -252,6 +258,7 @@ def table(
     *,
     questions: int,
     max_usd: Decimal,
+    high_value_max_usd: Decimal = parity.DEFAULT_HIGH_VALUE_MAX_USD,
 ) -> str:
     """The dry run's table, as text."""
     history = inputs.history
@@ -306,7 +313,8 @@ def table(
             out.append(f"  {other:<28} US${cost:.4f} a question, US${cost * questions:.2f} a {questions}-question day")
     out += [
         "",
-        f"The day under the daily cap, with the reserve, per-question cap US${money_text(max_usd)} "
+        f"The day under the daily cap, with the reserve, per-question cap US${money_text(max_usd)}, "
+        f"US${money_text(high_value_max_usd)} for a high-value question, which every question here is "
         f"(dry run of {questions} questions, {model}):",
         "  cap       at once  draw cost        five draws  levels (five_and_old/five/three/single)  spent (c)  skipped  failed",
     ]

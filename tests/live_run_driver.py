@@ -115,9 +115,13 @@ def main() -> int:
         os.environ["GLASS_EARTH_DAILY_CAP_USD"] = "20.00"
     if scenario == "parity":
         # One question at a time, so the draws come in the questions' order,
-        # and a cap with room for every question's draws.
+        # and a cap with room for every question's draws. The questions are
+        # high value: their per-question cap is set to 0.80, the cap they had
+        # before Alex's answer 6 of 21 Dec 2026, evening, so a failed draw
+        # still leaves one question short of its draws by its own cap.
         os.environ.update(
-            GLASS_EARTH_PARITY="true", GLASS_EARTH_PARALLEL_QUESTIONS="1", GLASS_EARTH_DAILY_CAP_USD="20.00"
+            GLASS_EARTH_PARITY="true", GLASS_EARTH_PARALLEL_QUESTIONS="1", GLASS_EARTH_DAILY_CAP_USD="20.00",
+            GLASS_EARTH_PARITY_HIGH_VALUE_MAX_USD="0.80",
         )
 
     import requests

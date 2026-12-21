@@ -1379,7 +1379,8 @@ class Ruling10LiveConsoleTests(unittest.TestCase):
 
     def test_ruling_10_the_parity_lines_stay_in_the_console(self):
         own = [line for line in self.console if line.startswith("Parity")]
-        self.assertEqual(own[0], parity.ParitySettings(on=True).describe())
+        # The driver sets the high-value cap to 0.80 (tests/live_run_driver.py).
+        self.assertEqual(own[0], parity.ParitySettings(on=True, high_value_max_usd=Decimal("0.80")).describe())
         fewer = [line for line in own if line.startswith("Parity: question ")]
         # One question lost draws to a failed call and its own cap, one to a draw cut off at its limit.
         self.assertEqual(len(fewer), 2, own)

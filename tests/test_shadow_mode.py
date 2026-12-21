@@ -1962,12 +1962,13 @@ class Forecaster(ShadowCase):
         self.assertEqual(first["messages"][: len(research) - 1], research[:-1])
         self.assertEqual(run.answer.payloads, {6001: {"probability_yes": 0.35}})
 
-    # Parity's three settings (parity.py) and the AskNews source's two and its key (asknews_source.py), at
+    # Parity's four settings (parity.py) and the AskNews source's two and its key (asknews_source.py), at
     # values the live bot takes. The key and the amounts are SYNTHETIC.
     PARITY_AND_ASKNEWS_ON = {
         "GLASS_EARTH_PARITY": "true",
         "GLASS_EARTH_PARITY_MODEL": "anthropic/claude-opus-5.5",
         "GLASS_EARTH_PARITY_MAX_USD": "0.50",
+        "GLASS_EARTH_PARITY_HIGH_VALUE_MAX_USD": "1.00",
         "GLASS_EARTH_ASKNEWS": "true",
         "GLASS_EARTH_ASKNEWS_USD_PER_CALL": "0.01",
         "ASKNEWS_API_KEY": "SYNTHETIC-asknews-key-not-real",
@@ -1991,6 +1992,7 @@ class Forecaster(ShadowCase):
             ("GLASS_EARTH_PARITY", ParitySettingError),
             ("GLASS_EARTH_PARITY_MODEL", ParitySettingError),
             ("GLASS_EARTH_PARITY_MAX_USD", ParitySettingError),
+            ("GLASS_EARTH_PARITY_HIGH_VALUE_MAX_USD", ParitySettingError),
             ("GLASS_EARTH_ASKNEWS", AskNewsSettingError),
             ("GLASS_EARTH_ASKNEWS_USD_PER_CALL", AskNewsSettingError),
         ):

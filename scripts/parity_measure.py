@@ -1087,6 +1087,8 @@ def main(
             # What the bot's gate works with for a live question (parity.Gate), for the report.
             "gate": {
                 "question_cap_usd": money_text(bot.parity.max_usd),
+                # A high-value question's cap (answer 6 of 21 Dec 2026, evening).
+                "high_value_question_cap_usd": money_text(bot.parity.high_value_max_usd),
                 "draws_a_question": parity.DRAWS,
                 "draws_needed": parity.MIN_DRAWS,
             },

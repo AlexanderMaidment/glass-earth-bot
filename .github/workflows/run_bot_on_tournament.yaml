@@ -164,11 +164,14 @@ jobs:
           # Parity (parity.py): true gives a binary or multiple choice
           # question five forecasts from GLASS_EARTH_PARITY_MODEL (unset:
           # anthropic/claude-opus-5.5) at reasoning effort high, at
-          # most GLASS_EARTH_PARITY_MAX_USD a question (unset: 0.80), beside
-          # today's single forecast, kept unposted. Unset or false: off.
+          # most GLASS_EARTH_PARITY_MAX_USD a question (unset: 0.80) and
+          # GLASS_EARTH_PARITY_HIGH_VALUE_MAX_USD a high-value one (unset:
+          # 1.60), beside today's single forecast, kept unposted. Unset or
+          # false: off.
           GLASS_EARTH_PARITY: ${{ vars.GLASS_EARTH_PARITY }}
           GLASS_EARTH_PARITY_MODEL: ${{ vars.GLASS_EARTH_PARITY_MODEL }}
           GLASS_EARTH_PARITY_MAX_USD: ${{ vars.GLASS_EARTH_PARITY_MAX_USD }}
+          GLASS_EARTH_PARITY_HIGH_VALUE_MAX_USD: ${{ vars.GLASS_EARTH_PARITY_HIGH_VALUE_MAX_USD }}
           # The optional AskNews source (asknews_source.py): true adds
           # AskNews's articles to each question's research, each search
           # booked at GLASS_EARTH_ASKNEWS_USD_PER_CALL (unset: 0). It uses

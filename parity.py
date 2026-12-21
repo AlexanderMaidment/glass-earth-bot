@@ -47,6 +47,11 @@ more limits apply, both on worst cases:
   when it is on), and the gate's worst cases do not count those extra
   tries, so a call that fails can take the question past the cap by its
   worst case for each extra try.
+- GLASS_EARTH_PARITY_HIGH_VALUE_MAX_USD (default 1.60) is that cap for a
+  question the bot calls high value (routing.is_high_value; answer 6 of 21
+  Dec 2026, evening, below), whatever model its calls use. Under it the
+  draws of a question at the worst cases above make the pair and run draws
+  4 and 5. Every other limit holds for it as for any question.
 - The reserve. Before a question, today's single-call price (the mean cost
   of a question over the 7 UTC days before today, at least US$0.15) is held
   back for every question still to come today: those waiting in this batch
@@ -213,6 +218,20 @@ of 10 (the same file in the desk, under "Monday 21 Dec, evening"):
    whole_answers_from).
 5. (rule) "As built: parity stays stopped until the next UTC day." (ruling 8
    above; raising the daily cap the same day does not start it again)
+6. (rule) "A higher cap for high-value questions only: 1.60 USD, so the pair
+   is made and draws 4 and 5 can run. The daily cap and its reserve still
+   apply." A question the bot calls high value (routing.is_high_value of
+   routing.prize_value_usd, the test that also lets it leave the high-value
+   reserve alone) has GLASS_EARTH_PARITY_HIGH_VALUE_MAX_USD (unset: 1.60) as
+   its per-question cap in place of GLASS_EARTH_PARITY_MAX_USD, whatever
+   model its calls use (ParitySettings.question_cap; main.py,
+   _parity_plan_for). That cap is the plan's, so the gate, the room kept for
+   the unposted single forecast and the sealed note use it. Nothing else
+   moves: the daily cap is one hard total, the reserve for questions still
+   to come is held back as before, and failed draws keep their quarter of
+   the daily cap. Each cap is used as set. While MiniBench counts at full
+   value (GLASS_EARTH_MINIBENCH_FULL_VALUE), its questions are high value by
+   this test.
 """
 
 from __future__ import annotations
@@ -248,6 +267,7 @@ logger = logging.getLogger(__name__)
 PARITY_ENV = "GLASS_EARTH_PARITY"
 MODEL_ENV = "GLASS_EARTH_PARITY_MODEL"
 MAX_USD_ENV = "GLASS_EARTH_PARITY_MAX_USD"
+HIGH_VALUE_MAX_USD_ENV = "GLASS_EARTH_PARITY_HIGH_VALUE_MAX_USD"
 
 DRAWS = 5
 MIN_DRAWS = 3
@@ -259,6 +279,15 @@ BINARY_LOW = 0.01
 BINARY_HIGH = 0.99
 # (rule) The per-question cap, unless set.
 DEFAULT_MAX_USD = Decimal("0.80")
+# (rule) The per-question cap of a high-value question, unless set. Alex's
+# answer 6 of 21 Dec 2026, evening: "A higher cap for high-value questions
+# only: 1.60 USD, so the pair is made and draws 4 and 5 can run. The daily
+# cap and its reserve still apply." High value is the bot's own test
+# (routing.is_high_value of routing.prize_value_usd), whatever model the
+# question's calls use. Each cap is used as set: neither is held to the
+# other, so a low-value cap set above this one leaves high-value questions
+# the lower cap.
+DEFAULT_HIGH_VALUE_MAX_USD = Decimal("1.60")
 # (rule) The reserve: the single-call price is at least this, from the mean
 # of this many complete UTC days, for the busiest of this many.
 SINGLE_CALL_FLOOR_USD = Decimal("0.15")
@@ -330,17 +359,23 @@ class ParitySettings:
     model: str = "openrouter/" + DEFAULT_MODEL
     effort: str = DRAW_EFFORT[DEFAULT_MODEL]
     max_usd: Decimal = DEFAULT_MAX_USD
+    high_value_max_usd: Decimal = DEFAULT_HIGH_VALUE_MAX_USD
 
     @property
     def model_label(self) -> str:
         return self.model.removeprefix("openrouter/")
+
+    def question_cap(self, high_value: bool) -> Decimal:
+        """The per-question cap of a question: the high-value one's when it is high value (answer 6)."""
+        return self.high_value_max_usd if high_value else self.max_usd
 
     def describe(self) -> str:
         """One line for the run log. It holds settings only."""
         return (
             f"Parity: on ({PARITY_ENV}). A binary or multiple choice question gets {DRAWS} forecasts from "
             f"{self.model_label} at reasoning effort {self.effort} ({MODEL_ENV}), at most "
-            f"US${money_text(self.max_usd)} a question ({MAX_USD_ENV}), plus today's single forecast, unposted."
+            f"US${money_text(self.max_usd)} a question ({MAX_USD_ENV}) and US${money_text(self.high_value_max_usd)} "
+            f"a high-value one ({HIGH_VALUE_MAX_USD_ENV}), plus today's single forecast, unposted."
         )
 
 
@@ -376,25 +411,35 @@ def parity_model_from_env(environ: Mapping[str, str] | None = None) -> str:
     return name
 
 
-def parity_max_usd_from_env(environ: Mapping[str, str] | None = None) -> Decimal:
-    """GLASS_EARTH_PARITY_MAX_USD: an amount above zero; unset is US$0.80."""
-    raw = (os.environ if environ is None else environ).get(MAX_USD_ENV)
+def _cap_from_env(environ: Mapping[str, str] | None, name: str, default: Decimal) -> Decimal:
+    """A per-question cap setting: an amount above zero; unset is the default."""
+    raw = (os.environ if environ is None else environ).get(name)
     if _unset(raw):
-        return DEFAULT_MAX_USD
+        return default
     assert raw is not None
     try:
-        amount = amount_setting(raw, MAX_USD_ENV)
+        amount = amount_setting(raw, name)
     except ValueError as error:
         raise ParitySettingError(str(error)) from error
     if amount <= ZERO:
-        raise ParitySettingError(f"{MAX_USD_ENV} must be above zero, but it is {raw!r}.")
+        raise ParitySettingError(f"{name} must be above zero, but it is {raw!r}.")
     return amount
+
+
+def parity_max_usd_from_env(environ: Mapping[str, str] | None = None) -> Decimal:
+    """GLASS_EARTH_PARITY_MAX_USD: an amount above zero; unset is US$0.80."""
+    return _cap_from_env(environ, MAX_USD_ENV, DEFAULT_MAX_USD)
+
+
+def parity_high_value_max_usd_from_env(environ: Mapping[str, str] | None = None) -> Decimal:
+    """GLASS_EARTH_PARITY_HIGH_VALUE_MAX_USD: an amount above zero; unset is US$1.60 (answer 6)."""
+    return _cap_from_env(environ, HIGH_VALUE_MAX_USD_ENV, DEFAULT_HIGH_VALUE_MAX_USD)
 
 
 def settings_from_env(environ: Mapping[str, str] | None = None) -> ParitySettings:
     """
-    The parity settings. With the switch off the other two are not read, so
-    a value left in them cannot stop a run that does not use them.
+    The parity settings. With the switch off the others are not read, so a
+    value left in them cannot stop a run that does not use them.
     """
     if not parity_on_from_env(environ):
         return ParitySettings()
@@ -404,6 +449,7 @@ def settings_from_env(environ: Mapping[str, str] | None = None) -> ParitySetting
         model="openrouter/" + model,
         effort=DRAW_EFFORT[model],
         max_usd=parity_max_usd_from_env(environ),
+        high_value_max_usd=parity_high_value_max_usd_from_env(environ),
     )
 
 

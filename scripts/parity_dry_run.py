@@ -36,18 +36,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--caps", nargs="+", default=["4.30", "19.40"])
     parser.add_argument("--at-once", nargs="+", type=int, default=[1, 8], help="questions side by side")
     parser.add_argument("--max-usd", default=None, help="the per-question cap (default: GLASS_EARTH_PARITY_MAX_USD's default)")
+    parser.add_argument(
+        "--high-value-max-usd", default=None,
+        help="a high-value question's cap, which every question of the day here has "
+        "(default: GLASS_EARTH_PARITY_HIGH_VALUE_MAX_USD's default)",
+    )
     args = parser.parse_args(argv)
     spend = args.spend.resolve()
     inputs = dry.measure(spend, args.day)
     days = [
         dry.run_day(inputs, spend_path=spend, cap=cap, questions=args.questions, at_once=at_once,
-                    scenario=scenario, max_usd=args.max_usd, on=on)
+                    scenario=scenario, max_usd=args.max_usd, on=on, high_value_max_usd=args.high_value_max_usd)
         for on, scenario in ((False, dry.SCENARIOS[0]), *((True, scenario) for scenario in dry.SCENARIOS))
         for cap in args.caps
         for at_once in args.at_once
     ]
     max_usd = Decimal(args.max_usd) if args.max_usd else parity.DEFAULT_MAX_USD
-    print(dry.table(inputs, spend, days, questions=args.questions, max_usd=max_usd))
+    high = Decimal(args.high_value_max_usd) if args.high_value_max_usd else parity.DEFAULT_HIGH_VALUE_MAX_USD
+    print(dry.table(inputs, spend, days, questions=args.questions, max_usd=max_usd, high_value_max_usd=high))
     return 0
 
 
