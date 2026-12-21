@@ -168,7 +168,11 @@ jobs:
           # GLASS_EARTH_PARITY_HIGH_VALUE_MAX_USD a high-value one (unset:
           # 1.60), beside today's single forecast, kept unposted. Unset or
           # false: off.
+          # GLASS_EARTH_PARITY_NUMERIC: true gives numeric and discrete
+          # questions five forecasts too, on P2's path; it acts only while
+          # GLASS_EARTH_PARITY is on. Unset or false: off.
           GLASS_EARTH_PARITY: ${{ vars.GLASS_EARTH_PARITY }}
+          GLASS_EARTH_PARITY_NUMERIC: ${{ vars.GLASS_EARTH_PARITY_NUMERIC }}
           GLASS_EARTH_PARITY_MODEL: ${{ vars.GLASS_EARTH_PARITY_MODEL }}
           GLASS_EARTH_PARITY_MAX_USD: ${{ vars.GLASS_EARTH_PARITY_MAX_USD }}
           GLASS_EARTH_PARITY_HIGH_VALUE_MAX_USD: ${{ vars.GLASS_EARTH_PARITY_HIGH_VALUE_MAX_USD }}

@@ -2088,7 +2088,7 @@ class GlassEarthBot(ForecastBot):
         )
         if source is not None:
             return (
-                f"the mean of {source} ({words}), "
+                f"the mean of {source}, each giving {words}, "
                 f"taken point by point along their cumulative distributions{even}{tail_text}."
             )
         if prediction.members == 1:

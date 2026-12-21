@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections import Counter
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
@@ -21,11 +22,11 @@ from typing import Any
 import support  # noqa: F401  First: it blocks the network and keeps litellm on its local price list.
 
 import forecasting_tools.ai_models.general_llm as general_llm
-from forecasting_tools import BinaryQuestion, MultipleChoiceQuestion
+from forecasting_tools import BinaryQuestion, DiscreteQuestion, MultipleChoiceQuestion, NumericQuestion
 from litellm.types.utils import Message
 
 import parity
-from support import OfflineTestCase, SyntheticModels, prompt_text
+from support import OfflineTestCase, SyntheticModels, _between, prompt_text
 from virtual_time import VirtualTimeLoop, run_virtual
 
 NOW = datetime(2026, 12, 21, 9, 0, tzinfo=timezone.utc)
@@ -70,6 +71,75 @@ def choice(n: int, *, slug: str = "minibench", options: list[str] | None = None)
     )
     q.already_forecasted = False
     return q
+
+
+def numeric_q(n: int, *, slug: str = "minibench", **fields: Any) -> NumericQuestion:
+    """A numeric question on 0 to 100, both bounds open; `fields` changes any of it."""
+    return _ranged(NumericQuestion, n, 9700, slug, dict(cdf_size=201), fields)
+
+
+def discrete_q(n: int, *, outcomes: int = 11, slug: str = "minibench", **fields: Any) -> DiscreteQuestion:
+    """A discrete question whose outcomes are 0, 1, 2 and so on, both bounds closed; `fields` changes any of it."""
+    shape = dict(
+        lower_bound=-0.5, upper_bound=outcomes - 0.5, open_lower_bound=False, open_upper_bound=False,
+        cdf_size=outcomes + 1, unit_of_measure="storms",
+    )
+    return _ranged(DiscreteQuestion, n, 9800, slug, shape, fields)
+
+
+def _ranged(kind: Any, n: int, first_post: int, slug: str, shape: dict[str, Any], fields: dict[str, Any]) -> Any:
+    values = dict(
+        question_text=f"SYNTHETIC: How high will made-up gauge number {n} read?",
+        id_of_post=first_post + n,
+        id_of_question=first_post * 10 + n,
+        page_url=f"https://www.metaculus.com/questions/{first_post + n}/",
+        background_info="SYNTHETIC background.",
+        resolution_criteria="SYNTHETIC criteria.",
+        fine_print="SYNTHETIC fine print.",
+        tournament_slugs=[slug],
+        close_time=FAR + timedelta(minutes=n),
+        lower_bound=0.0,
+        upper_bound=100.0,
+        open_lower_bound=True,
+        open_upper_bound=True,
+        zero_point=None,
+        unit_of_measure="points",
+    )
+    q = kind(**{**values, **shape, **fields})
+    q.already_forecasted = False
+    return q
+
+
+def is_p2_prompt(prompt: str) -> bool:
+    """P2's prompt, or its re-ask, which repeats it (the markers of tests/p2_mix.py, MixAnswers)."""
+    return "Percentile 99:" in prompt or "Give one probability for each outcome below" in prompt
+
+
+def p2_answer(prompt: str, shift: float = 0.0) -> str:
+    """
+    A SYNTHETIC answer P2 can use, in the lines its prompt asks for, for a range from 0 up whose top the
+    prompt states: a middle that moves by `shift` (a share of the range), and 2% beyond each open bound.
+    """
+    asked = [line.strip() for line in prompt.split("as a percent such as 3%:", 1)[1].split('"')[1].splitlines()]
+    out = ["Reference class and base rate: SYNTHETIC."]
+    levels = [line for line in asked if re.fullmatch(r"Percentile \d+: XX", line)]
+    if levels:
+        low, high = SyntheticModels.bounds_in(prompt)
+        out.append(f"Unit: {_between(prompt, 'Units for answer: ', chr(10)).strip()}")
+        for line in levels:
+            p = int(line.split()[1].rstrip(":"))
+            out.append(f"Percentile {p}: {round(low + (0.15 + 0.6 * p / 100 + shift) * (high - low), 4)}")
+        out += [line.replace("XX%", "0.5%") for line in asked if line.startswith("Probability ")]
+        return "\n".join(out)
+    outcomes = [line for line in asked if re.fullmatch(r"-?[\d.]+: XX%", line)]
+    beyond = [line for line in asked if line.startswith(("Below ", "Above "))]
+    middle = (0.5 + shift) * (len(outcomes) - 1)
+    weights = [1 / (1 + abs(i - middle)) for i in range(len(outcomes))]
+    whole = (100 - 2 * len(beyond)) / sum(weights)
+    out += [line.replace("XX%", "2%") for line in beyond if line.startswith("Below ")]
+    out += [line.replace("XX%", f"{w * whole:.6f}%") for line, w in zip(outcomes, weights)]
+    out += [line.replace("XX%", "2%") for line in beyond if line.startswith("Above ")]
+    return "\n".join(out)
 
 
 def yes(percent: float) -> str:
@@ -187,6 +257,8 @@ class ParityModels:
             return self.draw_answers[number]
         if kind == "forecast" and self.single_answer is not None:
             return self.single_answer
+        if is_p2_prompt(prompt):
+            return p2_answer(prompt, shift=(number % 5) * 0.02)
         return SyntheticModels.default_forecast_answer(model, prompt, n)
 
     def of(self, kind: str) -> list[dict[str, Any]]:
