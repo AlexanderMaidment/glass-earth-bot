@@ -37,6 +37,12 @@ from test_parity_rulings import binary_post  # a SYNTHETIC open post of the test
 from virtual_time import run_virtual
 
 OPUS = "openrouter/anthropic/claude-opus-5.5"
+
+
+def main_module():
+    import main
+
+    return main
 LUNA = "openrouter/openai/gpt-6-luna"
 
 
@@ -1004,8 +1010,11 @@ class Ruling10NoValueShownTests(ParityTestCase):
         self.fakes.draw_answers = {n: yes(percent) for n, percent in enumerate(DRAW_PERCENTS, start=1)}
         self.fakes.single_answer = yes(SINGLE_PERCENT)
 
-    def run_and_read(self, bot, questions):
-        """The reports, and the lines of the run: (logger's name, text) for each line logged, and what it printed."""
+    def run_and_read(self, bot, questions, every_level: bool = False):
+        """
+        The reports, and the lines of the run: (logger's name, text) for each line logged, and what it printed.
+        With every_level, the DEBUG lines of other code too.
+        """
         records: list[logging.LogRecord] = []
 
         class Keep(logging.Handler):
@@ -1025,7 +1034,7 @@ class Ruling10NoValueShownTests(ParityTestCase):
         lines = [
             (record.name, record.getMessage())
             for record in records
-            if record.levelno >= logging.INFO or not record.name.startswith(THIRD_PARTY)
+            if every_level or record.levelno >= logging.INFO or not record.name.startswith(THIRD_PARTY)
         ]
         lines += [("printed", line) for line in printed.getvalue().splitlines() if line.strip()]
         return reports, lines
@@ -1200,6 +1209,72 @@ class Ruling10NoValueShownTests(ParityTestCase):
         for pair in (*lines, *more):
             self.assertNotIn("parity call", pair[1])
             self.assertFalse(pair[1].startswith("Parity"), pair)
+
+    # Finding 4 of the check of 21 Dec: forecasting-tools logs a reply it could not parse whole, its value
+    # included, and each retry's error, which holds the reply too.
+    PARSING_LOGGER = "forecasting_tools.ai_models.model_interfaces.outputs_text"
+    NOT_PARSED = "Reference class and base rate: SYNTHETIC.\nCurrent evidence: SYNTHETIC.\nProbability: about {}%"
+
+    def test_ruling_10_a_draw_whose_parsing_fails_shows_its_value_in_no_line(self):
+        self.fakes.draw_answers = {n: yes(percent) for n, percent in enumerate(DRAW_PERCENTS, start=1)}
+        self.fakes.draw_answers[2] = self.NOT_PARSED.format(DRAW_PERCENTS[1])
+        bot = self.parity_bot(max_usd="5.00")
+        [report], lines = self.run_and_read(bot, [binary(1)], every_level=True)
+        draws = self.notes()[90001]["draws"]
+        self.assertEqual([(draw["n"], draw["outcome"]) for draw in draws][:2], [(1, "ok"), (2, "failed")])
+        self.assert_no_value(lines, marks_of(*DRAW_PERCENTS, SINGLE_PERCENT))
+        # The library's lines are there, each a fixed sentence.
+        library = [line for name, line in lines if name == self.PARSING_LOGGER]
+        self.assertTrue(library)
+        self.assertEqual(set(library), {main_module().PARITY_LIBRARY_LINE.format(name=self.PARSING_LOGGER)})
+
+    def test_ruling_10_an_unposted_single_forecast_whose_parsing_fails_shows_its_value_in_no_line(self):
+        self.fakes.single_answer = self.NOT_PARSED.format(SINGLE_PERCENT)
+        bot = self.parity_bot(max_usd="5.00")
+        [report], lines = self.run_and_read(bot, [binary(1)], every_level=True)
+        note = self.notes()[90001]
+        self.assertEqual((note["posted"]["source"], note["old"]["made"], note["old"]["why"]), ("draws", False, "failed (ValueError)"))
+        self.assert_no_value(lines, marks_of(*DRAW_PERCENTS, SINGLE_PERCENT))
+        self.assertTrue([line for name, line in lines if name == self.PARSING_LOGGER])
+
+    def test_ruling_10_with_parity_off_a_library_line_is_as_before(self):
+        # Today's posted path: the reply the parser could not read is logged whole, as before this build.
+        self.fakes.single_answer = self.NOT_PARSED.format(SINGLE_PERCENT)
+        bot = self.parity_bot(on=False)
+        _, lines = self.run_and_read(bot, [binary(1)])
+        library = [line for name, line in lines if name == self.PARSING_LOGGER]
+        self.assertTrue(library)
+        self.assertTrue(all("86.42" in line for line in library), library[:1])
+        self.assertEqual([line for _, line in lines if "parity call" in line], [])
+
+    def test_ruling_10_the_record_factory_changes_other_loggers_lines_on_the_parity_path_only(self):
+        import main
+        from metered_llm import booked_as
+
+        def made(name, message, *args, **more):
+            return logging.getLogRecordFactory()(name, logging.WARNING, "x.py", 1, message, args or None, None, **more)
+
+        self.assertIsInstance(logging.getLogRecordFactory(), main._ParityLibraryLines)
+        text = f"SYNTHETIC reply: {yes(13.57)}"
+        try:
+            raise ValueError(text)
+        except ValueError:
+            error = sys.exc_info()
+        for name in ("forecasting_tools.util.misc", "LiteLLM", "root", "synthetic"):
+            record = made(name, "Retrying: %s", text)
+            self.assertEqual(record.getMessage(), "Retrying: " + text)
+        token = booked_as.set(parity.FORECASTER_PURPOSE)
+        try:
+            for name in ("forecasting_tools.util.misc", "LiteLLM", "root", "synthetic", "mainline"):
+                record = logging.getLogRecordFactory()(name, logging.WARNING, "x.py", 1, "Retrying: %s", (text,), error, None, "SYNTHETIC stack")
+                self.assertEqual(record.getMessage(), main.PARITY_LIBRARY_LINE.format(name=name))
+                self.assertEqual((record.args, record.exc_info, record.stack_info), (None, None, None))
+                self.assertNotIn("1357", logging.Formatter().format(record))
+            # The bot's own lines pass as made: main's two forecast lines have their filter.
+            for name in ("main", "__main__", "parity", "spend", "metered_llm", "option_parsing"):
+                self.assertEqual(made(name, "Parity draw %s dropped: %s", 2, "ValueError").getMessage(), "Parity draw 2 dropped: ValueError")
+        finally:
+            booked_as.reset(token)
 
     def test_ruling_10_the_filter_changes_two_lines_on_the_parity_path_and_nothing_off_it(self):
         import main

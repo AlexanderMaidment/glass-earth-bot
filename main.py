@@ -622,6 +622,45 @@ class _ParityLogFilter(logging.Filter):
 logger.addFilter(_ParityLogFilter())
 
 
+# The bot's own modules that can log while a parity call runs. Their lines
+# hold IDs, money, counts, option names and error types; main's two
+# forecast lines are rewritten above. "__main__" is main.py run as a script.
+_OWN_LOGGERS = frozenset(
+    {
+        "__main__", "main", "parity", "spend", "metered_llm", "option_parsing", "alerts", "run_log",
+        "credit", "ledger", "sealed_ledger", "shadow", "bot_helpers",
+    }
+)
+PARITY_LIBRARY_LINE = "A line of {name} on a parity call, not shown: it can hold the call's text."
+
+
+class _ParityLibraryLines:
+    """
+    A record factory: on the parity path, every log line of a logger that is
+    not the bot's own is made, as it is made, into a fixed sentence that names
+    its logger, with no arguments, no error and no stack. forecasting-tools
+    logs the whole reply it could not parse, a draw's value included, and the
+    error of each retry, which holds the reply too: main's filter above sits
+    on main's own logger and never sees those lines. A factory holds for every
+    handler (the runner's log file, the console, a test's), whatever logger
+    the line comes from. (rule) Ruling 10 of 21 Dec 2026: "as long as they
+    never show a probability or a draw's value". Off the parity path, as with
+    parity off and for today's single call, it makes every line as before.
+    """
+
+    def __init__(self, make: Callable[..., logging.LogRecord]) -> None:
+        self.make = make
+
+    def __call__(self, name, level, fn, lno, msg, args, exc_info, func=None, sinfo=None, **kwargs):  # type: ignore[no-untyped-def]
+        if _on_parity_path() and str(name).split(".", 1)[0] not in _OWN_LOGGERS:
+            msg, args, exc_info, sinfo = PARITY_LIBRARY_LINE.format(name=name), None, None, None
+        return self.make(name, level, fn, lno, msg, args, exc_info, func, sinfo, **kwargs)
+
+
+if not isinstance(logging.getLogRecordFactory(), _ParityLibraryLines):
+    logging.setLogRecordFactory(_ParityLibraryLines(logging.getLogRecordFactory()))
+
+
 def _last_forecast_on_metaculus(question: MetaculusQuestion) -> datetime | None:
     try:
         return question.timestamp_of_my_last_forecast
