@@ -282,6 +282,8 @@ DRAWS = 5
 MIN_DRAWS = 3
 # How the spend log names the calls parity adds.
 FORECASTER_PURPOSE = "parity_forecaster"
+# P2's calls (main.py), read only to count the questions a day held (read_history).
+P2_FORECASTER_PURPOSE = "p2_forecaster"
 OLD_FORECAST_PURPOSE = "parity_old_shadow"
 # (rule) The median of a binary question's draws is held between these.
 BINARY_LOW = 0.01
@@ -592,10 +594,11 @@ def draw_label(model_label: str, number: int) -> str:
 # ------------------------------------------------------------------ the reserve
 
 # A question counts as done on a day when the spend log has one of these
-# calls for it, and its single-call cost is everything booked for it but its
-# draws (their calls are the extra that parity adds).
+# calls for it (P2's own forecasts count too: the question was forecast), and
+# its single-call cost is everything booked for it but its draws (their calls
+# are the extra that parity adds).
 _SINGLE_FORECAST_PURPOSES = frozenset({"forecaster", "forecaster_fallback", OLD_FORECAST_PURPOSE})
-_QUESTION_PURPOSES = _SINGLE_FORECAST_PURPOSES | {FORECASTER_PURPOSE}
+_QUESTION_PURPOSES = _SINGLE_FORECAST_PURPOSES | {FORECASTER_PURPOSE, P2_FORECASTER_PURPOSE}
 
 
 @dataclass(frozen=True)
