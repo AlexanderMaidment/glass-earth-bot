@@ -724,6 +724,78 @@ class ReaskTests(NumericCase):
             self.assertLessEqual(D(line["worst_case_usd"]), D(plans[line["question_id"]][limit]))
 
 
+class FailedDrawTests(NumericCase):
+    """A draw that failed, however it failed, is never counted as read and never reaches the posted mean."""
+
+    # Room for five draws side by side, so requests 1 to 5 are the draws' first asks, whatever fails.
+    ROOM = {"max_usd": "9", "cap": "60"}
+    OUTSIDE = [99.5, 105, 110, 120, 130, 140, 150, 160, 170, 180, 190]
+    # By the word a failed draw's note gives: what its calls answer, how they end, and its answer's reason.
+    WAYS = {
+        "nothing to read": (UNREADABLE, None, "DrawNotUsed", "invalid"),
+        "percentiles that fall": (line_up([90 - 5 * i for i in range(11)]), None, "DrawNotUsed", "invalid"),
+        "a slip of units": (line_up([1e6 + i for i in range(11)]), None, "DrawNotUsed", "units"),
+        "refused by the floors": (line_up(OUTSIDE, None, "98%"), None, "DrawNotUsed", "floors"),
+        "refused by the floors, its lines at fault too": (line_up(OUTSIDE, None, None), None, "DrawNotUsed", "floors"),
+        "a call that fails": (RuntimeError("SYNTHETIC outage"), None, "RuntimeError", None),
+        "cut off": (GOOD[0], CUT, "CutOffAtLimit", None),
+        "no answer text": (GOOD[0], {"reasoning": GOOD[0]}, "NoAnswerText", None),
+        "refused": (GOOD[0], {"finish_reason": "content_filter"}, "RefusedReply", None),
+    }
+
+    def failing(self, way: str, good: dict[int, str]) -> dict[str, Any]:
+        """One question whose every draw call ends this way but the `good` ones: its record and its posted CDF."""
+        answer, ending, _, _ = self.WAYS[way]
+        case = _Today("runTest")
+        case.setUp()
+        try:
+            bad = [n for n in range(1, 30) if n not in good]
+            case.fakes.draw_answers = dict.fromkeys(bad, answer) | good
+            case.fakes.draw_endings = {} if ending is None else dict.fromkeys(bad, ending)
+            _, cdf, _, record = case.one(**self.ROOM)
+        finally:
+            case.tearDown()
+            case.doCleanups()
+        return {"cdf": cdf, "parity": record["parity"], "members": record["model_forecasts"]}
+
+    def assert_failed(self, draw: dict[str, Any], way: str) -> None:
+        _, _, error, reason = self.WAYS[way]
+        self.assertEqual((draw["outcome"], draw["error"]), ("failed", error))
+        self.assertNotIn("forecast", draw)
+        self.assertEqual((draw.get("answer") or {}).get("reason"), reason)
+
+    def test_two_failed_and_three_read_post_the_mean_of_the_three(self):
+        question = numeric_q(1)
+        heights = [cdf_of(GOOD[n], question) for n in (2, 3, 4)]
+        grid = numeric.Grid(p2_numeric.bounds_for(question)[0])
+        wanted = numeric.to_submission_p2(numeric.mixture(heights), grid, even_floor=numeric.EVEN_FLOOR_DEFAULT)
+        for way in self.WAYS:
+            with self.subTest(way):
+                found = self.failing(way, {3: GOOD[2], 4: GOOD[3], 5: GOOD[4]})
+                made = found["parity"]
+                self.assertEqual((made["draws_read"], made["posted"]["source"]), (3, "draws"))
+                for draw in made["draws"][:2]:
+                    self.assert_failed(draw, way)
+                self.assertEqual([draw["outcome"] for draw in made["draws"][2:]], ["ok"] * 3)
+                self.assertEqual(len(found["members"]), 3)
+                for got, want in zip(found["cdf"], wanted, strict=True):
+                    self.assertAlmostEqual(got, want, places=12)
+
+    def test_two_read_are_never_three_whatever_failed_beside_them(self):
+        todays = self.todays_cdf()
+        for way in self.WAYS:
+            with self.subTest(way):
+                found = self.failing(way, {4: GOOD[3], 5: GOOD[4]})
+                made = found["parity"]
+                self.assertEqual((made["draws_read"], made["posted"]["source"]), (2, "single call"))
+                failed = [draw for draw in made["draws"] if draw["outcome"] != "ok"]
+                # Three of the five, and the one of the retry round.
+                self.assertEqual((len(failed), made["retried"]), (4, True))
+                for draw in failed:
+                    self.assert_failed(draw, way)
+                self.assertEqual(found["cdf"], todays)
+
+
 class NeverTwoSinglesTests(NumericCase):
     """The unposted single forecast made for the pair is the posted one when the draws then do not stand."""
 
