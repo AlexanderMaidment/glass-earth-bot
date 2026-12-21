@@ -13,6 +13,21 @@ the fingerprint, then add a line at the top of the list:
 A model chosen by a repository variable is a setting, not code: log a change
 of one here by hand. Earlier changes are in the git history and LESSONS.md.
 
+- 2026-12-21 (fingerprint ddaf292c8c80): Parity with the public bot
+  template (GLASS_EARTH_PARITY, off by default). When on, a yes/no or
+  multiple choice question gets five forecasts from the same research,
+  each from GLASS_EARTH_PARITY_MODEL (unset: Claude Opus 5.5) at reasoning
+  effort high, writing at most 16,000 tokens. The posted forecast is the
+  median (yes/no) or the mean (multiple choice) of those that could be
+  read. With fewer than 3 read after one more round, the question gets
+  today's single forecast, unless a money limit stopped the draws: then
+  the 1 or 2 read are used. A forecast cut off at its token limit is
+  dropped. Today's single forecast is made as well from the same research,
+  never posted, and sealed beside the posted one, so the two can be
+  compared. Money: at most US$0.80 a question (GLASS_EARTH_PARITY_MAX_USD)
+  and US$1.60 a high-value one (GLASS_EARTH_PARITY_HIGH_VALUE_MAX_USD),
+  inside the daily cap. Other question types, and the prompts and model
+  ids of today's path, are unchanged: the draws use today's prompt.
 - 2026-12-21 (fingerprint ddaf292c8c80): P2 numeric and the multiple choice
   parsing change, joined. Both are described below (10, 11 and 20
   December); P2 is still off by default. Joining them changed no prompt

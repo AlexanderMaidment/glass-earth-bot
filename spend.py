@@ -167,13 +167,54 @@ class ModelRested(RuntimeError):
 #   next UTC day.
 # A model that is answering is never rested. So the most failed calls can book
 # in a day is FAILED_CALL_LIMIT_SHARE of the cap plus one more failed call for
-# each model.
+# each model. Parity's draws are not rested this way: what failed draws may
+# book has its own limit (FAILED_DRAW_SHARE below).
 FAILED_CALL_SHARE = Decimal("0.25")
 FAILED_CALL_LIMIT_SHARE = Decimal("0.50")
 REST_MINUTES = 60
 # The two ways a model is rested (SpendMeter.rest_state).
 RESTED_FOR_NOW = "for now"
 RESTED_FOR_THE_DAY = "for the day"
+# Purposes whose calls are kept apart from every other call to the same
+# model (rest_key): parity's draws (parity.FORECASTER_PURPOSE), with the
+# parsing calls booked as a draw. Each such purpose is a rest group of its
+# own, and every other call is the other group (rest_group). The other
+# group's models are rested by their own last calls and by what that group's
+# failed calls have booked today against the two shares above, never by a
+# draw's. So a failed draw never pauses today's single forecast call to the
+# same model, however much failed draws have booked, and a failed single call
+# never stops the draws (Alex's ruling 33 of 20 Dec 2026: "a failed draw
+# never pauses the live single call"). failed_today still counts every
+# failed call. Since his ruling 8 of 21 Dec 2026 a draw's own model is never
+# rested (SpendMeter.rest_state): FAILED_DRAW_SHARE is the draws' limit.
+RESTED_APART = frozenset({"parity_forecaster"})
+# What failed parity draws may book of a day's cap. (rule) Alex's ruling 8 of
+# 21 Dec 2026: "The daily cap stays one hard total for everything. Inside it,
+# failed draws may book at most a quarter of the cap; past that, parity stops
+# for the day and questions get today's single call."
+# - A failed draw is one that gave no forecast: its call failed or timed out,
+#   its reply ended at the token limit or held no answer text, or its answer
+#   could not be read. Everything it booked counts, its parsing included,
+#   whether its calls were booked as failed (at their worst case) or as
+#   answered (at their cost).
+# - It is checked on worst cases before each draw starts
+#   (SpendMeter.open_draw): a draw starts only if what failed draws have
+#   booked today, the worst cases of the draws now running (in this run, for
+#   any question) and its own worst case fit in the quarter. So failed draws
+#   never book more than the quarter, as far as a draw's worst case holds
+#   (parity.py says where it does not: a parsing call's second try).
+# - A draw that fits only once others have ended waits for one of them
+#   (parity.run_draws). When a draw would not fit even with none running,
+#   parity is stopped for the rest of the UTC day
+#   (SpendMeter.parity_stopped): every later question, in this run and in
+#   later ones, takes today's single call.
+# - The spend log keeps a line for each failed draw (DRAW_FAILED_EVENT) and
+#   one for the stop (PARITY_STOPPED_EVENT), each with cap_basis_usd 0: the
+#   calls' own lines hold the money. A run reads them back as it reads the
+#   day's spending, so the quarter holds across runs as the cap does.
+FAILED_DRAW_SHARE = Decimal("0.25")
+DRAW_FAILED_EVENT = "parity_draw_failed"
+PARITY_STOPPED_EVENT = "parity_stopped"
 
 
 # The least one unreadable line of a spend log counts as against today's cap
@@ -245,6 +286,27 @@ MODEL_PRICES: dict[str, ModelPrice] = {
         cache_read=Decimal("0.00000025"),
         web_search=Decimal("0.01"),
     ),
+    # The two models below are for parity (parity.DRAW_EFFORT) and were
+    # read from the same public list on 2026-12-19T21:44:49Z, 479 models
+    # listed, later than PRICES_RETRIEVED_AT_UTC above, which still dates the
+    # rest. anthropic/claude-opus-5.5 listed 0.000004 and 0.00002 then too.
+    # US$8 per million input tokens, US$40 per million output tokens.
+    "anthropic/claude-fable-5.2": ModelPrice(
+        prompt=Decimal("0.000008"),
+        completion=Decimal("0.00004"),
+        cache_read=Decimal("0.0000002"),
+        web_search=Decimal("0.01"),
+    ),
+    # US$8 / US$40 per million, US$16 / US$60 from 272,000 prompt tokens.
+    "openai/gpt-6.3-astra": ModelPrice(
+        prompt=Decimal("0.000008"),
+        completion=Decimal("0.00004"),
+        cache_read=Decimal("0.0000004"),
+        web_search=Decimal("0.01"),
+        long_prompt_from_tokens=272000,
+        long_prompt=Decimal("0.000016"),
+        long_completion=Decimal("0.00006"),
+    ),
     # US$1 / US$5 per million, doubled from 272,000 prompt tokens.
     "openai/gpt-6.1-terra": ModelPrice(
         prompt=Decimal("0.000001"),
@@ -307,13 +369,37 @@ def is_web_search_model(model: str) -> bool:
     return model.endswith(":online")
 
 
-def rest_key(model: str) -> str:
+def rest_key(model: str, purpose: object = None) -> str:
     """
     What a model is rested as (FAILED_CALL_SHARE): its price key, and apart
     from it the same model with web search, whose calls can fail on their own.
+    A call for a purpose in RESTED_APART is rested apart again, as the same
+    key with its purpose added.
     """
     key = price_key(model)
-    return f"{key}:online" if is_web_search_model(model) else key
+    return _rest_name(f"{key}:online" if is_web_search_model(model) else key, purpose)
+
+
+def rest_group(purpose: object = None) -> str | None:
+    """
+    The rest group of a call (RESTED_APART): its purpose when that purpose
+    rests apart, or None, the group of every other call.
+    """
+    return purpose if isinstance(purpose, str) and purpose in RESTED_APART else None
+
+
+def _rest_name(key: str, purpose: object) -> str:
+    """A rest key with the purpose added when it rests apart (RESTED_APART)."""
+    group = rest_group(purpose)
+    return key if group is None else f"{key} ({group})"
+
+
+def _failed_calls_text(purpose: object) -> str:
+    """Whose failed calls rest a call for this purpose, in words (SpendMeter.failed_today_in)."""
+    group = rest_group(purpose)
+    if group is not None:
+        return f"failed {group} calls"
+    return "failed calls" + (f" other than {', '.join(sorted(RESTED_APART))}" if RESTED_APART else "")
 
 
 def estimate_tokens(text: str) -> int:
@@ -447,6 +533,23 @@ class QuestionTag:
 current_question: ContextVar[QuestionTag | None] = ContextVar(
     "current_question", default=None
 )
+
+
+@dataclass
+class DrawSlot:
+    """One parity draw, from the check before it starts until it ends (SpendMeter.open_draw, close_draw)."""
+
+    worst_case: Decimal
+    tag: QuestionTag | None
+    # What its calls have booked against the cap so far, its parsing included.
+    booked: Decimal = ZERO
+    closed: bool = False
+
+
+# The parity draw the current task is making, so that each call it makes is
+# counted to it (SpendMeter.reserve_call). Set in the draw's own task
+# (parity.run_draws); None everywhere else.
+current_draw: ContextVar[DrawSlot | None] = ContextVar("current_draw", default=None)
 
 
 def _tag_key(tag: QuestionTag) -> tuple[str, int]:
@@ -665,6 +768,8 @@ class Reservation:
     over_cap_allowance: Decimal = ZERO
     # The running question whose hold this call draws on, or None.
     hold_key: Any = None
+    # The parity draw this call is part of, or None (current_draw).
+    draw: DrawSlot | None = None
 
 
 @dataclass
@@ -758,10 +863,18 @@ class SpendMeter:
         # Calls now being made, by model: a rested model's one call after
         # its rest must end before it gets another.
         self._calls_in_flight: dict[str, int] = {}
+        # For FAILED_DRAW_SHARE: the worst cases of the parity draws now
+        # running, what failed draws have booked in this run, and whether
+        # this run stopped parity for the day.
+        self._draws_open = ZERO
+        self.failed_draws_this_run = ZERO
+        self._parity_stopped_this_run = False
         self.spent_before_run = self._read_spent_today()
         self.spent_this_run = ZERO
-        # What failed calls have booked in this run (see FAILED_CALL_SHARE).
+        # What failed calls have booked in this run (see FAILED_CALL_SHARE),
+        # in all and by rest group (rest_group).
         self.failed_this_run = ZERO
+        self._failed_this_run_by_group: dict[str | None, Decimal] = {}
         self.in_flight = ZERO
         self.by_question: dict[int | None, QuestionCost] = {}
         self.skips: list[dict[str, Any]] = []
@@ -817,7 +930,8 @@ class SpendMeter:
         FAILED_CALL_SHARE); and what runs of this run's kind have booked
         today (self.part_before_run, see SIDE_ALLOWANCE_ENV). A lost line
         that is counted is counted in both parts, and so is a line whose run
-        mode cannot be read.
+        mode cannot be read. And what today's failed parity draws have
+        booked, and whether parity was stopped today (FAILED_DRAW_SHARE).
 
         A line of P2's shadow (SHADOW_CALL_EVENT) is paid from its own
         allowance (ShadowAllowance): it is read for its day only, so the
@@ -839,6 +953,12 @@ class SpendMeter:
         # The dearest worst case of one call on record, on any day.
         dearest_call = ZERO
         self.failed_before_run = ZERO
+        # The same by rest group (rest_group): what rests a group's models.
+        self._failed_before_run_by_group: dict[str | None, Decimal] = {}
+        # What failed parity draws booked today before this run, and whether
+        # an earlier run stopped parity today (FAILED_DRAW_SHARE).
+        self.failed_draws_before_run = ZERO
+        self._parity_stopped_before_run = False
         # Per model: (when its last call today was recorded, whether it failed).
         last_call: dict[str, tuple[datetime, bool]] = {}
         started = self.clock()
@@ -868,10 +988,18 @@ class SpendMeter:
                     is_call = event == "model_call"
                     model = record.get("model")
                     web_search = record.get("web_search") is True
+                    purpose = record.get("purpose")
                     failed = str(record.get("outcome") or "").startswith("failed")
                     worst_case = record.get("worst_case_usd")
                     recorded_at = record.get("recorded_at_utc")
                     mode = record.get("run_mode")
+                    failed_draw = (
+                        to_decimal(record.get("failed_draw_usd", "0"))
+                        if day == self.day and event == DRAW_FAILED_EVENT
+                        else ZERO
+                    )
+                    if not failed_draw.is_finite() or failed_draw < ZERO:
+                        raise ValueError("A failed draw's money must be an amount, zero or more")
                 except (json.JSONDecodeError, ValueError, TypeError, AttributeError, ArithmeticError):
                     days.append((line_number, None))
                     continue
@@ -885,6 +1013,9 @@ class SpendMeter:
                         days.append((line_number, day))
                     continue
                 total += booked
+                self.failed_draws_before_run += failed_draw
+                if day == self.day and event == PARITY_STOPPED_EVENT:
+                    self._parity_stopped_before_run = True
                 if not isinstance(mode, str) or is_side_run(mode) == self.is_side_run:
                     in_part += booked
                 if isinstance(event, str) and event in _CALL_EVENTS:
@@ -892,8 +1023,12 @@ class SpendMeter:
                 if day == self.day and is_call:
                     if failed:
                         self.failed_before_run += booked
+                        group = rest_group(purpose)
+                        self._failed_before_run_by_group[group] = (
+                            self._failed_before_run_by_group.get(group, ZERO) + booked
+                        )
                     if isinstance(model, str):
-                        key = f"{model}:online" if web_search else model
+                        key = _rest_name(f"{model}:online" if web_search else model, purpose)
                         # A time that cannot be read counts as now: the rest then lasts its whole length.
                         moment = _moment_or(recorded_at, started)
                         if key not in last_call or moment >= last_call[key][0]:
@@ -937,6 +1072,10 @@ class SpendMeter:
             self.spent_before_run = self._read_spent_today()
             self.spent_this_run = ZERO
             self.failed_this_run = ZERO
+            self._failed_this_run_by_group = {}
+            # The quarter for failed draws is the new day's, and so is the stop.
+            self.failed_draws_this_run = ZERO
+            self._parity_stopped_this_run = False
 
     # ------------------------------------------------------------ totals
 
@@ -975,6 +1114,16 @@ class SpendMeter:
         """What failed calls have booked against today's cap."""
         return self.failed_before_run + self.failed_this_run
 
+    def failed_today_in(self, purpose: str | None = None) -> Decimal:
+        """
+        What the failed calls of this purpose's rest group (rest_group) have
+        booked against today's cap: for a purpose in RESTED_APART its own
+        failed calls, for any other purpose every failed call outside
+        RESTED_APART. This is what rests the group's models (rest_state).
+        """
+        group = rest_group(purpose)
+        return self._failed_before_run_by_group.get(group, ZERO) + self._failed_this_run_by_group.get(group, ZERO)
+
     @property
     def failed_call_allowance(self) -> Decimal:
         """What failed calls may book of today's cap before a failing model is rested (FAILED_CALL_SHARE)."""
@@ -985,31 +1134,160 @@ class SpendMeter:
         """What failed calls may book of today's cap before a failing model is rested for the day."""
         return self.cap * FAILED_CALL_LIMIT_SHARE
 
-    def is_failing(self, model: str) -> bool:
-        """Whether this model's last call today failed."""
-        return rest_key(model) in self._last_failed_at
+    def is_failing(self, model: str, purpose: str | None = None) -> bool:
+        """Whether this model's last call today failed (for a purpose that rests apart: its last such call)."""
+        return rest_key(model, purpose) in self._last_failed_at
 
-    def rest_state(self, model: str) -> str | None:
+    def rest_state(self, model: str, purpose: str | None = None) -> str | None:
         """
         None when this model may be called. RESTED_FOR_NOW when a call to it
         would be refused and it gets one call again REST_MINUTES after its
         last failed call; RESTED_FOR_THE_DAY when it is refused until the
-        next UTC day (see FAILED_CALL_SHARE).
+        next UTC day (see FAILED_CALL_SHARE). A call goes by the calls
+        outside RESTED_APART and by what their failed calls have booked
+        (failed_today_in).
+
+        A call for a purpose in RESTED_APART (a parity draw, its parsing
+        included) is never rested: what failed draws may book is held to
+        its own quarter of the cap before each draw starts, and past it
+        parity stops for the day (FAILED_DRAW_SHARE, Alex's ruling 8 of 21
+        Dec 2026, in place of the draws' own rest of his ruling 33).
         """
-        key = rest_key(model)
-        failed_at = self._last_failed_at.get(key)
-        if failed_at is None or self.failed_today < self.failed_call_allowance:
+        if rest_group(purpose) is not None:
             return None
-        if self.failed_today >= self.failed_call_limit:
+        return self.rest_state_by_share(model, purpose)
+
+    def rest_state_by_share(self, model: str, purpose: str | None = None) -> str | None:
+        """
+        rest_state by the two shares alone (FAILED_CALL_SHARE), for a call
+        of any purpose: a purpose in RESTED_APART goes by its own calls to
+        the model and by what its own failed calls have booked. The bot's
+        own meter asks this for calls outside RESTED_APART only. The parity
+        measurement asks it for its draws as well, as its stop for a model
+        that is down (scripts/parity_measure.py).
+        """
+        key = rest_key(model, purpose)
+        failed_at = self._last_failed_at.get(key)
+        failed = self.failed_today_in(purpose)
+        if failed_at is None or failed < self.failed_call_allowance:
+            return None
+        if failed >= self.failed_call_limit:
             return RESTED_FOR_THE_DAY
         rested_long_enough = self.clock() - failed_at >= timedelta(minutes=REST_MINUTES)
         if rested_long_enough and not self._calls_in_flight.get(key):
             return None
         return RESTED_FOR_NOW
 
-    def is_rested(self, model: str) -> bool:
-        """Whether a call to this model would be refused as rested."""
-        return self.rest_state(model) is not None
+    def is_rested(self, model: str, purpose: str | None = None) -> bool:
+        """Whether a call to this model (for this purpose) would be refused as rested."""
+        return self.rest_state(model, purpose) is not None
+
+    # ------------------------------------------------------------ parity's failed draws
+
+    @property
+    def failed_draws_today(self) -> Decimal:
+        """What failed parity draws have booked against today's cap, their parsing included (FAILED_DRAW_SHARE)."""
+        with self._lock:
+            # A run still going at midnight UTC counts the new day's.
+            self.refresh_day()
+            return self.failed_draws_before_run + self.failed_draws_this_run
+
+    @property
+    def failed_draw_allowance(self) -> Decimal:
+        """What failed parity draws may book of today's cap: a quarter of it (FAILED_DRAW_SHARE)."""
+        return self.cap * FAILED_DRAW_SHARE
+
+    @property
+    def draws_running(self) -> Decimal:
+        """The worst cases of the parity draws now running in this run, summed."""
+        return self._draws_open
+
+    def parity_stopped(self, worst_case: Decimal | None = None, tag: QuestionTag | None = None) -> bool:
+        """
+        Whether parity is stopped for the rest of the UTC day
+        (FAILED_DRAW_SHARE). Given a draw's worst case, that draw is checked
+        first: when failed draws have booked so much today that it could
+        not start even with no draw running, parity stops now, and the
+        spend log gets the line that stops it for later runs too. `tag`
+        names the question the draw was for, when the caller is not inside
+        that question's own calls.
+        """
+        with self._lock:
+            self.refresh_day()
+            if self._parity_stopped_before_run or self._parity_stopped_this_run:
+                return True
+            if worst_case is None or self.failed_draws_today + worst_case <= self.failed_draw_allowance:
+                return False
+            self._parity_stopped_this_run = True
+            tag = tag if tag is not None else current_question.get()
+            self._append(
+                {
+                    "event": PARITY_STOPPED_EVENT,
+                    "question_id": tag.question_id if tag else None,
+                    "post_id": tag.post_id if tag else None,
+                    # The draw that could not start, and what it was checked against.
+                    "worst_case_usd": money_text(worst_case),
+                    "failed_draws_usd": money_text(self.failed_draws_today),
+                    "failed_draw_allowance_usd": money_text(self.failed_draw_allowance),
+                    "cap_basis_usd": "0",
+                }
+            )
+            return True
+
+    def open_draw(self, worst_case: Decimal) -> DrawSlot | None:
+        """
+        The check before a parity draw starts (FAILED_DRAW_SHARE). A slot
+        when what failed draws have booked today, the worst cases of the
+        draws now running and this draw's worst case fit in the quarter of
+        the cap; the draw then counts at its worst case until close_draw.
+        Otherwise None: either parity is stopped for the day
+        (parity_stopped() says so), or the draws now running are in the way
+        and one that ends may leave room.
+        """
+        if not isinstance(worst_case, Decimal):
+            raise TypeError("Money must be Decimal")
+        with self._lock:
+            if self.parity_stopped(worst_case):
+                return None
+            if self.failed_draws_today + self._draws_open + worst_case > self.failed_draw_allowance:
+                return None
+            self._draws_open += worst_case
+            return DrawSlot(worst_case=worst_case, tag=current_question.get())
+
+    def close_draw(
+        self, slot: DrawSlot, *, failed: bool, number: int | None = None, error_type: str | None = None
+    ) -> None:
+        """
+        A parity draw has ended. A failed draw's bookings, its parsing
+        included, count toward the quarter from now on (FAILED_DRAW_SHARE),
+        and the spend log gets a line so that later runs count them too. A
+        draw that booked nothing (refused before its call) leaves no line.
+        Closing a slot again does nothing.
+        """
+        with self._lock:
+            if slot.closed:
+                return
+            slot.closed = True
+            self._draws_open = max(ZERO, self._draws_open - slot.worst_case)
+            if not failed or slot.booked <= ZERO:
+                return
+            self.refresh_day()
+            self.failed_draws_this_run += slot.booked
+            self._append(
+                {
+                    "event": DRAW_FAILED_EVENT,
+                    "question_id": slot.tag.question_id if slot.tag else None,
+                    "post_id": slot.tag.post_id if slot.tag else None,
+                    "draw": number,
+                    # The exception's type only: its message can hold model output.
+                    "error_type": error_type,
+                    "failed_draw_usd": money_text(slot.booked),
+                    "worst_case_usd": money_text(slot.worst_case),
+                    "failed_draws_usd": money_text(self.failed_draws_today),
+                    "failed_draw_allowance_usd": money_text(self.failed_draw_allowance),
+                    "cap_basis_usd": "0",
+                }
+            )
 
     def remaining(self) -> Decimal:
         return self.cap - self.counted_today - self.in_flight
@@ -1161,7 +1439,7 @@ class SpendMeter:
 
     def _ensure_affordable(self, amount: Decimal, model: str, purpose: str) -> Decimal:
         self.refresh_day()
-        rest = self.rest_state(model)
+        rest = self.rest_state(model, purpose)
         if rest is not None:
             self._record_rest(amount, model, purpose, rest)
             until = (
@@ -1170,9 +1448,9 @@ class SpendMeter:
                 else f"until {REST_MINUTES} minutes after that call"
             )
             raise ModelRested(
-                f"Refused a {purpose} call to {rest_key(model)}: its last call today failed, and "
-                f"failed calls have booked US${money_display(self.failed_today)} of today's "
-                f"US${money_display(self.cap)} cap. It is rested {until}."
+                f"Refused a {purpose} call to {rest_key(model, purpose)}: its last call today failed, and "
+                f"{_failed_calls_text(purpose)} have booked US${money_display(self.failed_today_in(purpose))} "
+                f"of today's US${money_display(self.cap)} cap. It is rested {until}."
             )
         if self.max_questions_at_once <= 1:
             # One question at a time: the check as it always was.
@@ -1210,7 +1488,7 @@ class SpendMeter:
         with self._lock:
             allowance = self._ensure_affordable(amount, model, purpose)
             self.in_flight += amount
-            key = rest_key(model)
+            key = rest_key(model, purpose)
             self._calls_in_flight[key] = self._calls_in_flight.get(key, 0) + 1
             hold_key = self._hold_key_for_call()
             hold = self._holds.get(hold_key)
@@ -1223,6 +1501,7 @@ class SpendMeter:
                 tag=current_question.get(),
                 over_cap_allowance=allowance,
                 hold_key=hold_key if hold is not None else None,
+                draw=current_draw.get(),
             )
 
     def settle(self, reservation: Reservation, usage: CallUsage) -> Decimal | None:
@@ -1238,6 +1517,19 @@ class SpendMeter:
             outcome=f"failed ({error_type})",
             usage=CallUsage(None, None, None, None),
         )
+
+    def settle_at_price(self, reservation: Reservation, cost: Decimal, *, outcome: str = "ok") -> None:
+        """
+        Books a call at a set price, not by tokens: an AskNews search
+        (asknews_source.py). Its outcome is "ok" or "no result (...)", never
+        "failed": a search that gives nothing is booked at its price and is no
+        failed model call, so it never rests the source for later questions.
+        """
+        if not isinstance(cost, Decimal) or not cost.is_finite() or cost < ZERO:
+            raise ValueError("A set price must be a Decimal amount, zero or more")
+        if outcome.startswith("failed"):
+            raise ValueError("A call booked at a set price is never booked as failed")
+        self._finish(reservation, cost, "fixed_price", outcome=outcome, usage=CallUsage(None, None, None, None))
 
     def _finish(
         self,
@@ -1267,18 +1559,23 @@ class SpendMeter:
             hold.in_flight -= reservation.amount
             hold.booked += cap_basis
         self.spent_this_run += cap_basis
+        if reservation.draw is not None:
+            # A parity draw's call: what the draw has booked (FAILED_DRAW_SHARE).
+            reservation.draw.booked += cap_basis
         tag = reservation.tag
         question_id = tag.question_id if tag else None
         totals = self.question_cost(question_id)
         totals.calls += 1
         totals.cap_basis += cap_basis
         key = price_key(reservation.model)
-        # For FAILED_CALL_SHARE: what failed calls have booked, and whether
-        # this model's last call failed.
-        rested_as = rest_key(reservation.model)
+        # For FAILED_CALL_SHARE: what failed calls have booked, in all and by
+        # rest group, and whether this model's last call failed.
+        rested_as = rest_key(reservation.model, reservation.purpose)
         self._calls_in_flight[rested_as] = max(0, self._calls_in_flight.get(rested_as, 0) - 1)
         if outcome.startswith("failed"):
             self.failed_this_run += cap_basis
+            group = rest_group(reservation.purpose)
+            self._failed_this_run_by_group[group] = self._failed_this_run_by_group.get(group, ZERO) + cap_basis
             self._last_failed_at[rested_as] = self.clock()
         else:
             self._last_failed_at.pop(rested_as, None)
@@ -1324,8 +1621,9 @@ class SpendMeter:
 
     def _record_rest(self, amount: Decimal, model: str, purpose: str, rest: str) -> None:
         tag = current_question.get()
-        if self.rested.get(rest_key(model)) != RESTED_FOR_THE_DAY:
-            self.rested[rest_key(model)] = rest
+        rested_as = rest_key(model, purpose)
+        if self.rested.get(rested_as) != RESTED_FOR_THE_DAY:
+            self.rested[rested_as] = rest
         self._append(
             {
                 "event": "call_rested",
@@ -2056,7 +2354,7 @@ class ShadowSpendMeter(SpendMeter):
         """Nothing: the run budget is the run's, whatever the UTC day (the base class would start it again)."""
         return None
 
-    def rest_state(self, model: str) -> str | None:
+    def rest_state(self, model: str, purpose: str | None = None) -> str | None:
         """
         None, always. The live rule (FAILED_CALL_SHARE) rests a model once
         failed calls have booked a quarter of a day's cap. Here the cap is

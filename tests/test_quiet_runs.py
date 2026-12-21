@@ -301,9 +301,13 @@ class OnceADayTests(OfflineTestCase):
         # question is forecast, and question_given_up (GLASS_EARTH_MAX_FAILED_RUNS)
         # in every run after it, so each is said once a day per question;
         # credit_runway (credit.py, L6) stays true until the key is topped up.
+        # setting_ignored (parity on beside an ensemble above one) stays true
+        # until a setting is changed: Alex's ruling 9 of 21 Dec 2026.
         self.assertEqual(
-            ONCE_A_DAY, frozenset({"season_empty", "forecast_overdue", "question_given_up", "credit_runway"})
+            ONCE_A_DAY,
+            frozenset({"season_empty", "forecast_overdue", "question_given_up", "credit_runway", "setting_ignored"}),
         )
+        self.assertEqual(KINDS["setting_ignored"][0], "warning")
         self.assertEqual(KINDS["credit_runway"][0], "error")
         self.assertEqual(KINDS["question_given_up"][0], "error")
         self.assertEqual(KINDS["season_empty"][0], "warning")

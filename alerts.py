@@ -18,7 +18,8 @@ Every such event is now an alert, raised inside the run it happened in:
   the cap skips in every run of a day sends one email, not 72.
 
 A warning that is the same news in every run of a day (ONCE_A_DAY: the season
-tournament has no open question) is raised at most once per UTC day. The
+tournament has no open question; a setting the bot could not use, which is
+parity on beside an ensemble above one) is raised at most once per UTC day. The
 first run of the day that meets it says it, writes its line and commits it.
 Every later run of that day writes nothing for it, so a run with nothing new
 to record leaves nothing for the workflow's last step to commit
@@ -110,8 +111,14 @@ KINDS: dict[str, tuple[str, str]] = {
 # time it happens, as before.
 # An overdue question (the watchdog) is said once a day per question too: a
 # question the cap skips stays overdue in every run until it is forecast.
+# A setting the bot could not use (setting_ignored) is raised for one thing
+# only: parity on beside an ensemble above one, where parity is off for the
+# run and every question takes today's path (parity.fit_to_ensemble, Alex's
+# ruling 17 of 20 Dec 2026). It stays true run after run until a setting is
+# changed. (rule) Alex's ruling 9 of 21 Dec 2026, on that alert: "Once a
+# day, as a warning."
 ONCE_A_DAY: frozenset[str] = frozenset(
-    {"season_empty", "forecast_overdue", "question_given_up", "credit_runway"}
+    {"season_empty", "forecast_overdue", "question_given_up", "credit_runway", "setting_ignored"}
 )
 
 _SAFE_DETAIL = re.compile(r"[^A-Za-z0-9 .,:;()$%/_=+\-']")

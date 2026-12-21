@@ -81,6 +81,9 @@ import shadow_seal
 import spend
 import web_tools
 from agent_loop import LoopLimits, NoPostClient, ShadowForecaster, ShadowMustNotPost, metered_completion
+from asknews_source import PURPOSE as ASKNEWS_PURPOSE
+from asknews_source import AskNewsSettingError
+from parity import FORECASTER_PURPOSE, OLD_FORECAST_PURPOSE, ParitySettingError, ParitySettings
 from python_tool import SandboxStatus
 from season import season_from_env
 from sealed_ledger import SEALED_LINE_FIELDS, append_json_line
@@ -1958,6 +1961,66 @@ class Forecaster(ShadowCase):
         research = model.research_requests[-1]["messages"]
         self.assertEqual(first["messages"][: len(research) - 1], research[:-1])
         self.assertEqual(run.answer.payloads, {6001: {"probability_yes": 0.35}})
+
+    # Parity's four settings (parity.py) and the AskNews source's two and its key (asknews_source.py), at
+    # values the live bot takes. The key and the amounts are SYNTHETIC.
+    PARITY_AND_ASKNEWS_ON = {
+        "GLASS_EARTH_PARITY": "true",
+        "GLASS_EARTH_PARITY_MODEL": "anthropic/claude-opus-5.5",
+        "GLASS_EARTH_PARITY_MAX_USD": "0.50",
+        "GLASS_EARTH_PARITY_HIGH_VALUE_MAX_USD": "1.00",
+        "GLASS_EARTH_ASKNEWS": "true",
+        "GLASS_EARTH_ASKNEWS_USD_PER_CALL": "0.01",
+        "ASKNEWS_API_KEY": "SYNTHETIC-asknews-key-not-real",
+    }
+
+    def test_constructor_turns_parity_and_asknews_off_whatever_the_environment(self):
+        self.set_env(**self.PARITY_AND_ASKNEWS_ON)
+        live = main.GlassEarthBot(run_mode="offline-test", spend_meter=self.make_meter(),
+                                  publish_reports_to_metaculus=False)
+        self.assertTrue(live.parity.on)
+        self.assertIsNotNone(live._parity_llm)
+        self.assertIsNotNone(live._asknews)
+        # The shadow forecaster ignores them: parity off, so no draw model, and no AskNews source.
+        bot = ShadowForecaster(meter=shadow_meter(), alerts=shadow_alerts(), clock=lambda: NOW, parallel=1)
+        self.assertEqual(bot.parity, ParitySettings())
+        self.assertFalse(bot.parity.on)
+        self.assertIsNone(bot._parity_llm)
+        self.assertIsNone(bot._asknews)
+        # A value one of them cannot take stops the live bot. The shadow forecaster never reads it.
+        for name, error in (
+            ("GLASS_EARTH_PARITY", ParitySettingError),
+            ("GLASS_EARTH_PARITY_MODEL", ParitySettingError),
+            ("GLASS_EARTH_PARITY_MAX_USD", ParitySettingError),
+            ("GLASS_EARTH_PARITY_HIGH_VALUE_MAX_USD", ParitySettingError),
+            ("GLASS_EARTH_ASKNEWS", AskNewsSettingError),
+            ("GLASS_EARTH_ASKNEWS_USD_PER_CALL", AskNewsSettingError),
+        ):
+            with self.subTest(setting=name):
+                self.set_env(**{name: "SYNTHETIC-junk"})
+                with self.assertRaises(error):
+                    main.GlassEarthBot(run_mode="offline-test", spend_meter=self.make_meter(),
+                                       publish_reports_to_metaculus=False)
+                bot = ShadowForecaster(meter=shadow_meter(), alerts=shadow_alerts(), clock=lambda: NOW, parallel=1)
+                self.assertEqual((bot.parity, bot._parity_llm, bot._asknews), (ParitySettings(), None, None))
+                self.set_env(**{name: self.PARITY_AND_ASKNEWS_ON[name]})
+
+    def test_a_question_asks_parity_and_asknews_nothing_whatever_the_environment(self):
+        self.set_env(**self.PARITY_AND_ASKNEWS_ON)
+        # Parity takes these two types on the live path (parity.takes_parity).
+        for name in ("binary", "multiple_choice"):
+            with self.subTest(card=name):
+                question = shadow.question_from_card(card_of(name))
+                run = self.forecast(question, ResearchingModel())
+                self.assertEqual(run.state.stop_reason, "done")
+                self.assertEqual(sorted(run.answer.payloads), IDS[name])
+        # No draw, no unposted single forecast and no AskNews search: no call to the live forecaster's
+        # models, and nothing booked for parity or AskNews on the shadow's meter.
+        self.assertEqual(self.models.forecast_calls, [])
+        booked = [line for path in sorted(Path("out").glob("forecast-*.jsonl")) for line in self.read_jsonl(path)]
+        self.assertTrue(booked)
+        purposes = {line.get("purpose") for line in booked}
+        self.assertEqual(purposes & {FORECASTER_PURPOSE, OLD_FORECAST_PURPOSE, ASKNEWS_PURPOSE}, set())
 
 
 # ==================================================================== the runner

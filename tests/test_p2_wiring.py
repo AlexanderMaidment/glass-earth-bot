@@ -731,7 +731,7 @@ class LedgerTests(P2Case):
         entry = ledger_entry(question_id=7, final_forecast={"continuous_cdf": [0.0, 1.0]}, context={"p2": note},
                              run_mode="x")
         self.assertEqual(entry["p2"], note)
-        self.assertEqual(sl.OPTIONAL_RECORD_FIELDS, ("p2",))
+        self.assertEqual(sl.OPTIONAL_RECORD_FIELDS, ("p2", "parity"))
         bare = ledger_entry(question_id=7, final_forecast={}, context={}, run_mode="x")
         self.assertNotIn("p2", bare)
         self.assertEqual(set(entry) - set(bare), {"p2"})
@@ -771,6 +771,44 @@ class SpendTests(P2Case):
                 self.assertEqual(bots["true"]._worst_case_question_cost(binary, model),
                                  bots["false"]._worst_case_question_cost(binary, model))
                 self.assertEqual(bots["true"]._question_reservation(question), bots["false"]._question_reservation(question))
+
+    def test_the_worst_case_holds_the_reask_and_the_searches_when_p2_and_asknews_are_both_on(self):
+        """
+        main.py's _worst_case_question_cost keeps one total: P2's re-ask, then the AskNews source's searches. With
+        both on, each side's amount is still in it (parity's rebase onto main with P2, 21 December 2026; the P2T
+        checker's T41, T42 and T43). This pins today's behaviour: P2's re-ask is priced without the AskNews tokens
+        (_p2_reask_cost), a gap Alex has not ruled on. If that changes, the first equality below grows by the news
+        tokens of one re-ask a member.
+        """
+        import asknews_source
+        import main
+        from test_asknews_source import CLIENT_ID, SECRET, FakeAskNews
+
+        def bot_with(mode, news, ensemble):
+            self.set_env(GLASS_EARTH_ASKNEWS="true" if news else "false", ASKNEWS_CLIENT_ID=CLIENT_ID,
+                         ASKNEWS_SECRET=SECRET, GLASS_EARTH_ASKNEWS_USD_PER_CALL="0.01")
+            fake = FakeAskNews(lambda: 0.0)
+            real, asknews_source._sdk_for = asknews_source._sdk_for, (lambda credentials: fake)
+            self.addCleanup(setattr, asknews_source, "_sdk_for", real)
+            bot = self.bot(mode, ensemble=ensemble, publish=False)
+            self.assertEqual(bot._asknews is not None, news)
+            return bot
+
+        question = numeric_question()
+        model = main.DEFAULT_FORECASTER
+        for ensemble in (1, 3):
+            with self.subTest(ensemble=ensemble):
+                cost = {
+                    (mode, news): bot_with(mode, news, ensemble)._worst_case_question_cost(question, model)
+                    for mode in ("false", "true") for news in (False, True)
+                }
+                p2_adds = cost[("true", False)] - cost[("false", False)]
+                news_adds = cost[("false", True)] - cost[("false", False)]
+                self.assertGreater(p2_adds, Decimal(0))
+                self.assertGreater(news_adds, Decimal(0))
+                # Both on: each side's amount is still there, once.
+                self.assertEqual(cost[("true", True)] - cost[("false", True)], p2_adds)
+                self.assertEqual(cost[("true", True)] - cost[("true", False)], news_adds)
 
     def test_the_alert_on_a_fallback_holds_no_numbers(self):
         bot, _, _, _ = self.run_one("true", Script(first=UNITS, again=UNITS))

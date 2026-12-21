@@ -17,7 +17,12 @@ Scenarios:
   exception's message (the run carries on and ends on an alert);
 - crash: choosing the questions raises, with question text in the exception's
   message, which ends the run;
-- local: like batch, but not on GitHub Actions.
+- local: like batch, but not on GitHub Actions;
+- parity: parity is on (GLASS_EARTH_PARITY) for three yes/no questions, one
+  at a time. Every draw and every single forecast gives a made-up value of
+  its own (PARITY_DRAW_PERCENTS, PARITY_SINGLE_PERCENT), one draw's call
+  fails and one draw ends at its token limit, so some questions get fewer
+  than five draws. tests/test_parity_rulings_dec21.py reads its console.
 """
 
 from __future__ import annotations
@@ -36,6 +41,15 @@ import support  # noqa: E402  (blocks the network and keeps real keys out first)
 
 MARKER = "SYNTHETIC-CONTENT-MARKER"
 OPTIONS = ["SYNTHETIC Amberflow", "SYNTHETIC Brightwater", "SYNTHETIC Coldbrook"]
+# The parity scenario: what each draw answers, by its number among the draw
+# calls of the run, and what every single forecast answers. Percent.
+PARITY_DRAW_PERCENTS = (
+    13.57, 24.68, 35.79, 46.81, 57.93, 12.34, 23.45, 34.56, 45.67, 56.78,
+    17.29, 28.31, 39.42, 41.53, 52.64, 14.26, 25.37, 36.48, 47.59, 58.61,
+)
+PARITY_SINGLE_PERCENT = 86.42
+PARITY_FAILED_DRAW = 2
+PARITY_CUT_OFF_DRAW = 12
 
 
 def binary_post(n: int) -> dict:
@@ -99,6 +113,16 @@ def main() -> int:
         # case, so no model is rested as well (spend.py, FAILED_CALL_SHARE;
         # tests/test_failed_calls.py tests that).
         os.environ["GLASS_EARTH_DAILY_CAP_USD"] = "20.00"
+    if scenario == "parity":
+        # One question at a time, so the draws come in the questions' order,
+        # and a cap with room for every question's draws. The questions are
+        # high value: their per-question cap is set to 0.80, the cap they had
+        # before Alex's answer 6 of 21 Dec 2026, evening, so a failed draw
+        # still leaves one question short of its draws by its own cap.
+        os.environ.update(
+            GLASS_EARTH_PARITY="true", GLASS_EARTH_PARALLEL_QUESTIONS="1", GLASS_EARTH_DAILY_CAP_USD="20.00",
+            GLASS_EARTH_PARITY_HIGH_VALUE_MAX_USD="0.80",
+        )
 
     import requests
 
@@ -108,6 +132,18 @@ def main() -> int:
     models = support.SyntheticModels()
     metaculus = support.FakeMetaculus(page())
     answer = models.acompletion
+    if scenario == "parity":
+        import parity_fakes
+
+        metaculus = support.FakeMetaculus(
+            {"next": None, "previous": None, "results": [binary_post(n) for n in (1, 2, 3)]}
+        )
+        fakes = parity_fakes.ParityModels(models)
+        fakes.draw_answers = {n: parity_fakes.yes(percent) for n, percent in enumerate(PARITY_DRAW_PERCENTS, start=1)}
+        fakes.draw_answers[PARITY_FAILED_DRAW] = RuntimeError(f"{MARKER} model output")
+        fakes.draw_endings = {PARITY_CUT_OFF_DRAW: {"finish_reason": "length"}}
+        fakes.single_answer = parity_fakes.yes(PARITY_SINGLE_PERCENT)
+        answer = fakes.acompletion
 
     async def acompletion(messages, **kwargs):
         prompt = support.prompt_text(messages)

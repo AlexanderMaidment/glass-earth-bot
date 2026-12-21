@@ -12,7 +12,10 @@ to Metaculus) shows only content-free lines, by allow-list:
 - note(): for each tournament, how many questions were found, selected,
   skipped (by reason) and forecast, and for each question its ID, its
   address, its outcome (posted; failed, with the exception's type; or
-  skipped, with the reason) and its cost.
+  skipped, with the reason) and its cost. With parity on (parity.py), for
+  each question that got fewer than five draws, its IDs and why: money,
+  counts, a limit's name and exception types (parity.draws_line), and
+  never a probability or a draw's value (Alex's ruling 10 of 21 Dec 2026).
 
 An error shows as its exception's type (error_kind), never its message,
 which can hold model output. Everything else that the bot, forecasting-tools,

@@ -100,7 +100,9 @@ from ledger import (
     ledger_entry,
     payload_for,
 )
-from metered_llm import CONNECTION_RETRY_WAITS, AnswerWatch, MeteredLlm
+import asknews_source
+import parity
+from metered_llm import CONNECTION_RETRY_WAITS, AnswerWatch, MeteredLlm, booked_as, dropped_reply, whole_answers_from
 import numeric
 import p2_numeric as p2
 from guardrails import P2_TAIL_FLOOR
@@ -334,6 +336,16 @@ def parallel_text(at_once: int, max_failed_runs: int | None) -> str:
 
 # The model making the current forecast when it is not the route's own.
 _forecaster_override: ContextVar[GeneralLlm | None] = ContextVar("forecaster_override", default=None)
+# Parity (parity.py): what the question being forecast gets, decided when it
+# starts. None with the switch off and for a question that keeps today's path.
+_parity_plan: ContextVar[parity.Plan | None] = ContextVar("parity_plan", default=None)
+# The most output one parity draw may write, its thinking included. (rule)
+# Alex's ruling 4 of 21 Dec 2026: "Lower the draws' effort to high (what the
+# template's evidence used) and set max_tokens to 16,000." It is the draws'
+# own limit: today's single call keeps FORECASTER_MAX_TOKENS and asks for no
+# reasoning effort. Every worst case of a draw follows from it
+# (_forecast_worst), so the plan, the gate and the measurement use it too.
+PARITY_DRAW_MAX_TOKENS = 16000
 
 
 def _caused_by(error: BaseException, kind: type[BaseException]) -> bool:
@@ -352,6 +364,15 @@ def _caused_by(error: BaseException, kind: type[BaseException]) -> bool:
 def _caused_by_cap(error: BaseException) -> bool:
     """Whether the daily cap's refusal is this error or anywhere in what caused it."""
     return _caused_by(error, SpendCapReached)
+
+
+def _meter_refusal(error: BaseException) -> str | None:
+    """The name of the meter's limit that refused a call, or None when the error is something else."""
+    if _caused_by(error, ModelRested):
+        return "model rest"
+    if _caused_by(error, SpendCapReached):
+        return "daily cap"
+    return None
 
 
 class EmptyForecast(RuntimeError):
@@ -551,6 +572,95 @@ def _question_tag(question: MetaculusQuestion) -> QuestionTag:
     )
 
 
+def _on_parity_path() -> bool:
+    """
+    Whether the code running now is a parity draw or parity's unposted single
+    forecast: their calls, and only theirs, are booked under parity's two
+    purposes (booked_as, set in _parity_draw and _parity_old_forecast).
+    Today's single call, posted or as the fall-back from parity, is not.
+    """
+    return booked_as.get() in (parity.FORECASTER_PURPOSE, parity.OLD_FORECAST_PURPOSE)
+
+
+class _ParityLogFilter(logging.Filter):
+    """
+    Today's forecast code logs each forecast in two lines: its text
+    ("Reasoning for URL ..."), then its value ("Forecasted URL ... with
+    prediction: ..."). On the parity path each of the two says only that
+    it happened: a draw's text ends in its value. (rule) Alex's ruling 10 of
+    21 Dec 2026 keeps parity's lines "as long as they never show a
+    probability or a draw's value". The text and the value stay in the
+    sealed record, and a posted forecast's in its comment.
+
+    A filter on this module's logger, so the forecast functions themselves
+    are as they were, for every question type, and off the parity path
+    every line is written as before. It never drops a line.
+    """
+
+    REASONING = "Reasoning for URL "
+    FORECAST = "Forecasted URL "
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not _on_parity_path():
+            return True
+        try:
+            text = record.getMessage()
+        except Exception:
+            # A line that cannot be put together is not one to pass on from here.
+            text, record.msg, record.args = "", "A log line of a parity call could not be read.", None
+        for start, rest in (
+            (self.REASONING, "not logged (a parity call)."),
+            (self.FORECAST, "read, and its value is not logged (a parity call)."),
+        ):
+            if text.startswith(start):
+                # The address is the line's next word; it holds the post's ID and nothing of the answer.
+                address = text[len(start):].split(None, 1)[0].rstrip(":") if text[len(start):].strip() else "?"
+                record.msg, record.args = f"{start}{address}: {rest}", None
+        return True
+
+
+logger.addFilter(_ParityLogFilter())
+
+
+# The bot's own modules that can log while a parity call runs. Their lines
+# hold IDs, money, counts, option names and error types; main's two
+# forecast lines are rewritten above. "__main__" is main.py run as a script.
+_OWN_LOGGERS = frozenset(
+    {
+        "__main__", "main", "parity", "spend", "metered_llm", "option_parsing", "alerts", "run_log",
+        "credit", "ledger", "sealed_ledger", "bot_helpers",
+    }
+)
+PARITY_LIBRARY_LINE = "A line of {name} on a parity call, not shown: it can hold the call's text."
+
+
+class _ParityLibraryLines:
+    """
+    A record factory: on the parity path, every log line of a logger that is
+    not the bot's own is made, as it is made, into a fixed sentence that names
+    its logger, with no arguments, no error and no stack. forecasting-tools
+    logs the whole reply it could not parse, a draw's value included, and the
+    error of each retry, which holds the reply too: main's filter above sits
+    on main's own logger and never sees those lines. A factory holds for every
+    handler (the runner's log file, the console, a test's), whatever logger
+    the line comes from. (rule) Ruling 10 of 21 Dec 2026: "as long as they
+    never show a probability or a draw's value". Off the parity path, as with
+    parity off and for today's single call, it makes every line as before.
+    """
+
+    def __init__(self, make: Callable[..., logging.LogRecord]) -> None:
+        self.make = make
+
+    def __call__(self, name, level, fn, lno, msg, args, exc_info, func=None, sinfo=None, **kwargs):  # type: ignore[no-untyped-def]
+        if _on_parity_path() and str(name).split(".", 1)[0] not in _OWN_LOGGERS:
+            msg, args, exc_info, sinfo = PARITY_LIBRARY_LINE.format(name=name), None, None, None
+        return self.make(name, level, fn, lno, msg, args, exc_info, func, sinfo, **kwargs)
+
+
+if not isinstance(logging.getLogRecordFactory(), _ParityLibraryLines):
+    logging.setLogRecordFactory(_ParityLibraryLines(logging.getLogRecordFactory()))
+
+
 def _last_forecast_on_metaculus(question: MetaculusQuestion) -> datetime | None:
     try:
         return question.timestamp_of_my_last_forecast
@@ -692,6 +802,9 @@ class _Batch:
     # Side by side only: said to whenever a question ends.
     changed: asyncio.Condition | None = None
     ended: int = 0
+    # Questions of this batch that hold no money yet: not taken up, or taken
+    # up and waiting for room (parity's reserve counts them, ruling 35).
+    waiting: int = 0
 
     async def question_ended(self) -> None:
         self.ended += 1
@@ -883,6 +996,8 @@ class GlassEarthBot(ForecastBot):
         clock: Callable[[], datetime] | None = None,
         parallel_questions: int | None = None,
         max_failed_runs: int | None | str = "from the environment",
+        parity_settings: parity.ParitySettings | None = None,
+        asknews: asknews_source.AskNewsSource | None | str = "from the environment",
         **kwargs: Any,
     ) -> None:
         # The time now, in UTC. Tests give a fake clock; the watchdog on
@@ -1128,6 +1243,51 @@ class GlassEarthBot(ForecastBot):
             watch=self.answer_watch,
             retry_waits=retry_waits,
         )
+        # Parity (parity.py) and the AskNews source (asknews_source.py): both
+        # off unless given or set in the environment, and then nothing below
+        # is built and no question takes another path.
+        # With an ensemble above one, parity is off and every question takes
+        # today's path, with an alert (ruling 17). run() has done this before
+        # it builds the bot, and said it.
+        self.parity, ensemble_clash = parity.fit_to_ensemble(
+            parity_settings if parity_settings is not None else parity.settings_from_env(),
+            self.ensemble_size,
+            ENSEMBLE_SIZE_ENV,
+        )
+        if ensemble_clash is not None:
+            self.alerts.add("setting_ignored", detail=ensemble_clash)
+        self._parity_llm: MeteredLlm | None = None
+        self._parity_notes: dict[int, dict[str, Any]] = {}
+        self._parity_history: parity.History | None = None
+        self._parity_done: set[int] = set()
+        # The quarter of the day's cap that failed draws may book (ruling 8 of
+        # 21 Dec 2026): one for the bot, so that questions side by side share
+        # it and a draw can wait for another question's draw to end.
+        self._draw_room = parity.DrawRoom(self.meter)
+        if self.parity.on:
+            # One try a draw: a draw that fails is dropped, not made again,
+            # also after a dropped connection (no retry_waits, whatever
+            # GLASS_EARTH_CONNECTION_RETRY says): the gate counts one worst
+            # case a draw (parity.Gate). A draw that ends at its token limit,
+            # or gives no answer text, fails once it is booked
+            # (whole_answers_only: ruling 5 of 21 Dec 2026, metered_llm.py).
+            self._parity_llm = MeteredLlm(
+                self.parity.model,
+                purpose=parity.FORECASTER_PURPOSE,
+                meter=spend_meter,
+                max_tokens=PARITY_DRAW_MAX_TOKENS,
+                timeout=300,
+                allowed_tries=1,
+                watch=self.answer_watch,
+                retry_waits=(),
+                whole_answers_only=True,
+                **parity.reasoning_request(self.parity.effort),
+            )
+        self._asknews: asknews_source.AskNewsSource | None = (
+            asknews_source.build(asknews_source.settings_from_env(), spend_meter)
+            if isinstance(asknews, str)
+            else asknews
+        )
         super().__init__(**kwargs)
         unmetered = [
             purpose for purpose, llm in self._llms.items() if not isinstance(llm, MeteredLlm)
@@ -1290,6 +1450,13 @@ class GlassEarthBot(ForecastBot):
         research_to_use = (
             summary_report if self.use_research_summary_to_forecast else research
         )
+        # Parity (parity.py): the draws from this research text. None with the
+        # switch off, and whenever the question gets today's single call below.
+        draws = await self._parity_predictions(question, research_to_use)
+        if draws is not None:
+            return ResearchWithPredictions(
+                research_report=research, summary_report=summary_report, errors=[], predictions=draws
+            )
 
         tasks = [
             self._make_prediction_with(member, question, research_to_use)
@@ -1956,6 +2123,338 @@ class GlassEarthBot(ForecastBot):
             rationales.append(new_rationale)
         return "\n".join(rationales)
 
+    ##################################### PARITY #####################################
+    #
+    # The rules are in parity.py. What follows joins them to the bot: the
+    # plan when a question starts, the draws, today's single forecast kept
+    # unposted, and the note sealed with the posted forecast.
+
+    def _news_tokens(self) -> int:
+        """The most tokens the AskNews source's articles add to the research text: 0 when it is off."""
+        return asknews_source.most_tokens() if self._asknews is not None else 0
+
+    def _forecast_worst(self, question: MetaculusQuestion, model: str, max_tokens: int) -> Decimal:
+        """One forecast with its parsing at its worst case, as _worst_case_question_cost counts a member."""
+        question_tokens = estimate_tokens(
+            self._get_research_prompt(question, self.get_llm("researcher"))
+            + (question.background_info or "")
+        )
+        research_out = math.ceil(RESEARCH_MAX_TOKENS * 4 / 3) + self._news_tokens()
+        forecast = worst_case_call_cost(
+            model, question_tokens + research_out + FORECAST_TEMPLATE_TOKENS, max_tokens
+        )
+        parser = worst_case_call_cost(
+            HELPER_MODEL, math.ceil(max_tokens * 4 / 3) + FORECAST_TEMPLATE_TOKENS, HELPER_MAX_TOKENS
+        )
+        return forecast + self._structure_output_validation_samples * STRUCTURE_OUTPUT_TRIES * parser
+
+    def _parity_plan_for(
+        self, question: MetaculusQuestion, route: Route, worst_case: Decimal, degraded: bool, waiting: int
+    ) -> parity.Plan | None:
+        """
+        What parity gives this question, from money and counts only, so that
+        arrival order decides and never the question's content. None with
+        the switch off and for a type that keeps today's path. `waiting` is
+        how many other questions of the batch hold no money yet: not taken
+        up, or waiting for room (ruling 35).
+        """
+        if not self.parity.on:
+            return None
+        day = self.meter.day
+        if self._parity_history is None or self._parity_history.day != day:
+            self._parity_history = parity.read_history(self.meter.read_paths, day)
+            self._parity_done = set()
+        history = self._parity_history
+        question_id = question.id_of_question
+        done_today = len((history.done_today | self._parity_done) - {question_id})
+        if isinstance(question_id, int):
+            self._parity_done.add(question_id)
+        if not parity.takes_parity(question):
+            note(parity.draws_line(
+                question_id, question.id_of_post,
+                f"0 of {parity.DRAWS} draws read: its type keeps today's path; posted: today's path",
+            ))
+            return None
+        # The bot's own test of high value: it sets the question's cap (answer 6 of
+        # 21 Dec 2026, evening: parity.DEFAULT_HIGH_VALUE_MAX_USD) and, for a
+        # low-value question, holds back the high-value reserve (ruling 14).
+        high = is_high_value(prize_value_usd(question.tournament_slugs, question.question_weight))
+        question_cap = self.parity.question_cap(high)
+        if degraded:
+            # Reading 8: the cap had no room for the usual path, so none for draws.
+            return parity.single_plan("the cheaper path keeps today's single call", max_usd=question_cap)
+        draw_worst = self._forecast_worst(question, self.parity.model, PARITY_DRAW_MAX_TOKENS)
+        if self.meter.parity_stopped(draw_worst, _question_tag(question)):
+            # Ruling 8 of 21 Dec 2026: failed draws have booked their quarter of
+            # the day's cap (spend.FAILED_DRAW_SHARE), so this question and every
+            # later one today takes today's single call, posted as today.
+            return parity.stopped_plan(
+                failed=self.meter.failed_draws_today,
+                allowance=self.meter.failed_draw_allowance,
+                draw_worst=draw_worst,
+                max_usd=question_cap,
+            )
+        to_come = parity.questions_to_come(waiting, history.busiest_day, done_today)
+        reserve = history.single_call_price_usd * to_come
+        kept = ZERO if high else self.meter.reserve
+        # What is left after everything committed, this question on today's
+        # path at its worst case, and both amounts kept back (ruling 14).
+        room = parity.room_after_reserves(
+            cap=self.meter.cap, committed=self.meter.committed, worst_case=worst_case, reserve=reserve, kept=kept
+        )
+        plan = parity.choose_plan(
+            room=room,
+            draw_worst=draw_worst,
+            old_worst=self._forecast_worst(question, route.model or DEFAULT_FORECASTER, FORECASTER_MAX_TOKENS),
+            max_usd=question_cap,
+            reserve=reserve,
+            to_come=to_come,
+            single_call_price=history.single_call_price_usd,
+            kept=kept,
+            # A high-value question takes the low-value cap's plan where its own cap's gives less.
+            low_value_cap=self.parity.question_cap(False) if high else None,
+        )
+        held_lower = (
+            f"; its own US${money_display(question_cap)} had room for less" if plan.max_usd != question_cap else ""
+        )
+        logger.info(
+            f"Parity for question {question_id} (post {question.id_of_post}): {plan.level} ({plan.why}); room "
+            f"US${money_display(room)} after a reserve of US${money_display(reserve)} for {to_come} question(s) "
+            f"still to come and US${money_display(kept)} kept for high-value questions; its cap "
+            f"US${money_display(plan.max_usd)} ({'high' if high else 'low'} value{held_lower})."
+        )
+        return plan
+
+    def _parity_draws_stand(self, question: MetaculusQuestion) -> bool:
+        """Whether this question's posted forecast is parity's aggregate of its draws."""
+        made = self._parity_notes.get(question.id_of_question)
+        return made is not None and made["posted"]["source"] == parity.SOURCE_DRAWS
+
+    async def _parity_predictions(
+        self, question: MetaculusQuestion, research: str
+    ) -> list[ReasonedPrediction[PredictionTypes]] | None:
+        """
+        The draws of this question that were read, when at least 3 were: they
+        are then the question's forecasts, and _aggregate_predictions takes
+        parity's median or mean of them. None when the question gets today's
+        single call: the switch is off, the plan has no draws, or fewer than
+        3 draws were read after the one retry round. The note for the sealed
+        record is kept either way. Any other error leaves the question to
+        today's single call too, with no paired record: every question gets
+        a forecast (ruling 36). A cancelled question stays cancelled.
+        """
+        plan = _parity_plan.get()
+        if plan is None:
+            return None
+        try:
+            return await self._parity_draws_for(question, research, plan)
+        except Exception as error:
+            self._parity_notes.pop(question.id_of_question, None)
+            # The type only: the message can hold model output.
+            note(parity.draws_line(
+                question.id_of_question, question.id_of_post,
+                f"its draws are not used: an error parity did not plan for ({type(error).__name__}); "
+                "posted: today's single call",
+            ))
+            return None
+
+    async def _parity_draws_for(
+        self, question: MetaculusQuestion, research: str, plan: parity.Plan
+    ) -> list[ReasonedPrediction[PredictionTypes]] | None:
+        """_parity_predictions with a plan, before its net for errors."""
+        question_id = question.id_of_question
+        timer = asyncio.get_running_loop().time
+        began = timer()
+
+        def booked() -> Decimal:
+            return self.meter.question_cost(question_id).cap_basis
+
+        gate = parity.Gate(plan, booked)
+        run: parity.DrawRun | None = None
+        old_cost = ZERO
+
+        async def make_old() -> dict[str, Any]:
+            # Today's single forecast, unposted. No draw of this question is
+            # running while it is made, so what the question books meanwhile
+            # is its cost. Made before the note exists, so
+            # _aggregate_predictions treats it as today's forecast.
+            nonlocal old_cost
+            before = booked()
+            try:
+                return await self._parity_old_forecast(question, research, plan, gate, timer)
+            finally:
+                gate.old_settled = True
+                old_cost += booked() - before
+
+        if plan.draws:
+            run = await parity.run_draws(
+                plan=plan,
+                gate=gate,
+                make_draw=lambda number: self._parity_draw(question, research, number),
+                refusal_of=_meter_refusal,
+                timer=timer,
+                # Ruling 6 of 21 Dec 2026: room for it before draws 4 and 5 (parity.Gate).
+                make_old=make_old if plan.old_forecast else None,
+                # Ruling 8: each draw needs its place in the failed draws' quarter.
+                room=self._draw_room,
+            )
+        stands = run is not None and run.stands
+        if run is not None and run.old is not None:
+            # Made between the draws, once three were read (parity.run_draws).
+            old: dict[str, Any] = run.old
+        elif not stands:
+            old = {"made": False, "why": "the posted forecast is today's single call"}
+        elif not plan.old_forecast:
+            old = {"made": False, "why": "dropped by the plan"}
+        elif run is not None and run.limited in parity.LIMITS_THAT_DROP_OLD:
+            # The day's money stopped the draws: the unposted forecast is left out too.
+            old = {"made": False, "why": run.limited, "tries": 0}
+        else:
+            # Also when the question's own cap or plan stopped the draws: finding
+            # 6 of 20 Dec 2026 was that this forecast was dropped then, and so
+            # never made (parity.py, ruling 6). Each try still needs its room.
+            old = await make_old()
+        after_all = booked()
+        self._parity_notes[question_id] = parity.note(
+            settings=self.parity,
+            plan=plan,
+            run=run,
+            source=parity.SOURCE_DRAWS if stands else parity.SOURCE_SINGLE,
+            old=old,
+            cost_usd={
+                "before_the_draws": gate.base,
+                parity.FORECASTER_PURPOSE: after_all - gate.base - old_cost,
+                parity.OLD_FORECAST_PURPOSE: old_cost,
+            },
+            seconds=timer() - began,
+        )
+        predictions = None
+        if stands:
+            assert run is not None
+            predictions = [draw.prediction for draw in run.read]
+            # The posted forecast is parity's aggregate of these
+            # (_aggregate_predictions). Made once here as well, so that draws it
+            # cannot take fall back under the net above, not fail the question.
+            parity.aggregate(question, [prediction.prediction_value for prediction in predictions])
+        # Fewer than five draws read: the run says why, by IDs (ruling 15).
+        why = parity.why_fewer_draws(plan, run)
+        if why is not None:
+            note(parity.draws_line(question_id, question.id_of_post, why))
+        # The unposted single forecast dropped whole: the run says so, by its error type (answer 4).
+        no_pair = parity.why_no_pair(old)
+        if no_pair is not None:
+            note(parity.draws_line(question_id, question.id_of_post, no_pair))
+        return predictions
+
+    async def _parity_draw(
+        self, question: MetaculusQuestion, research: str, number: int
+    ) -> ReasonedPrediction[PredictionTypes]:
+        """
+        One draw: today's forecast prompt and today's parsing, answered by the
+        parity model at the draws' reasoning effort (parity.DRAW_EFFORT) and
+        token limit (PARITY_DRAW_MAX_TOKENS). Each draw runs in its
+        own task, so what is set here holds for this draw only. Its calls,
+        the parsing included, are booked under parity_forecaster (reading 4).
+        """
+        _forecaster_override.set(self._parity_llm)
+        booked_as.set(parity.FORECASTER_PURPOSE)
+        parity.start_draw()
+        prediction = await self._make_prediction(question, research)
+        label = parity.draw_label(self.parity.model_label, number)
+        return prediction.model_copy(
+            update={"reasoning": f"{_MODEL_MARKER}{label}\n\n{prediction.reasoning}"}
+        )
+
+    async def _parity_old_forecast(
+        self,
+        question: MetaculusQuestion,
+        research: str,
+        plan: parity.Plan,
+        gate: parity.Gate,
+        timer: Callable[[], float],
+    ) -> dict[str, Any]:
+        """
+        Today's single forecast from the same research, never posted: the
+        route's model with today's tries (_forecast_steps), each try only if
+        the per-question cap and the plan still have room for it. Its calls
+        are booked under parity.OLD_FORECAST_PURPOSE. It raises no alert and never
+        fails the question: what happened goes in the note.
+
+        (rule) Alex's answer 4 of 21 Dec 2026, evening: "Yes: drop a cut-off
+        reply for the unposted single forecast too. That question then has
+        no pair." So its model's reply is held to the draws' rule
+        (metered_llm.whole_answers_from): one that ended at its token limit,
+        or that holds no answer text, is dropped. No value from it is used,
+        it never reaches the parsing, its money stays booked, it is not tried
+        again, and the note holds no forecast but why, by the error's type
+        (CutOffAtLimit, NoAnswerText). Its parsing, and today's single call
+        when it is the posted forecast, are read as they always were.
+        """
+        started = timer()
+        tries = 0
+        last = "no try"
+        purpose = booked_as.set(parity.OLD_FORECAST_PURPOSE)
+        try:
+            for forecaster, _ in self._forecast_steps():
+                refusal = gate.refusal(plan.old_worst_usd)
+                if refusal is not None:
+                    return {"made": False, "why": refusal, "tries": tries}
+                tries += 1
+                override = _forecaster_override.set(forecaster)
+                # Answer 4: this model's reply is dropped whole as a draw's is; its parsing is not.
+                whole = whole_answers_from.set(self._ensemble_llm())
+                try:
+                    model = _model_label(self._ensemble_llm().model)
+                    prediction = await self._make_prediction(question, research)
+                    value = await self._aggregate_predictions([prediction.prediction_value], question)
+                except Exception as error:
+                    # The type only: the message can hold model output.
+                    logger.warning(f"Parity: the unposted single forecast failed on try {tries}: {type(error).__name__}")
+                    refusal = _meter_refusal(error)
+                    if refusal is not None:
+                        return {"made": False, "why": refusal, "tries": tries}
+                    dropped = dropped_reply(error)
+                    if dropped is not None:
+                        # No value, no other try: the question has no pair (answer 4).
+                        return {"made": False, "why": dropped, "tries": tries}
+                    last = type(error).__name__
+                    continue
+                finally:
+                    whole_answers_from.reset(whole)
+                    _forecaster_override.reset(override)
+                return {
+                    "made": True,
+                    "forecast": parity.forecast_values(value),
+                    "model": model,
+                    "tries": tries,
+                    "seconds": round(timer() - started, 1),
+                }
+            return {"made": False, "why": f"failed ({last})", "tries": tries}
+        finally:
+            booked_as.reset(purpose)
+
+    def _parity_seal(
+        self, question: MetaculusQuestion, context: dict[str, Any], aggregated_prediction: PredictionTypes
+    ) -> None:
+        """
+        Puts the question's parity note in what the ledger is told (the
+        "parity" field of its sealed line). When the draws stand, the record
+        names the parity model as the forecaster and the dropped draws as the
+        ones without a forecast.
+        """
+        made = self._parity_notes.get(question.id_of_question)
+        if made is None:
+            return
+        made["posted"]["forecast"] = parity.forecast_values(aggregated_prediction)
+        context["parity"] = made
+        if made["posted"]["source"] == parity.SOURCE_DRAWS:
+            context["forecaster_model"] = self.parity.model_label
+            context["models_without_forecast"] = [
+                parity.draw_label(self.parity.model_label, draw["n"])
+                for draw in made["draws"]
+                if draw["outcome"] == "failed"
+            ]
+
     ##################################### COMMENT #####################################
 
     async def _aggregate_predictions(
@@ -1969,6 +2468,9 @@ class GlassEarthBot(ForecastBot):
             # Every member is P2's: their mean, with P2's floors once
             # (_research_and_make_predictions has shown it can be made).
             return self._p2_pool(question, predictions)
+        if self._parity_draws_stand(question):
+            # Parity's own rule and bounds (parity.py), not the ones below.
+            return parity.aggregate(question, predictions)
         if isinstance(question, MultipleChoiceQuestion):
             # The template averages; Glass Earth takes the median, like the
             # other question types (already floored, see the function).
@@ -1990,6 +2492,11 @@ class GlassEarthBot(ForecastBot):
     def _combination_rule(self, question: MetaculusQuestion, prediction: Any = None) -> str:
         if self.p2_numeric != "off" and isinstance(prediction, p2.P2NumericDistribution):
             return self._p2_rule_text(question, prediction)
+        if self._parity_draws_stand(question):
+            made = self._parity_notes[question.id_of_question]
+            return parity.combination_rule(
+                question, self.parity, made["draws_read"], sum(1 for d in made["draws"] if d["outcome"] != "not started")
+            )
         model = _model_label(self._forecaster_llm().model)
         binary_guardrail = f"held between {_percent(BINARY_MIN)} and {_percent(BINARY_MAX)}"
         option_guardrail = ""
@@ -2354,7 +2861,8 @@ class GlassEarthBot(ForecastBot):
         )
         # Text written by one model is read by the next. estimate_tokens
         # counts 3 characters a token where models write about 4, so scale up.
-        research_out = math.ceil(RESEARCH_MAX_TOKENS * 4 / 3)
+        # The AskNews source's articles, when it is on, follow the research.
+        research_out = math.ceil(RESEARCH_MAX_TOKENS * 4 / 3) + self._news_tokens()
         member_out = math.ceil(FORECASTER_MAX_TOKENS * 4 / 3)
         research = worst_case_call_cost(
             research_model,
@@ -2403,6 +2911,9 @@ class GlassEarthBot(ForecastBot):
                 * forecasts_per_member
                 * self._p2_reask_cost(forecaster_model, question_tokens)
             )
+        if self._asknews is not None:
+            # The question's AskNews searches, each at its price with its second try.
+            total += self._asknews.worst_case_usd
         return total
 
     def _degraded_route(self, question: MetaculusQuestion) -> Route | None:
@@ -2506,6 +3017,7 @@ class GlassEarthBot(ForecastBot):
                 skip_counts=skip_counts,
             )
             order = soonest_to_close_first(selected)
+            batch.waiting = len(order)
             if self.parallel_questions <= 1:
                 for question, reason in order:
                     await self._forecast_one(question, reason, batch)
@@ -2691,19 +3203,40 @@ class GlassEarthBot(ForecastBot):
                 raise
             batch.reports.append(e)
             return
+        finally:
+            # Decided now. While it waited for room (wait_for_a_question_to_end)
+            # it held no money and still counted here, so parity's reserve kept
+            # its single call for it (ruling 35).
+            batch.waiting -= 1
         if start is None:
             return
         route, worst_case, degraded = start
         tag = _question_tag(question)
+        # Parity (parity.py): what this question gets, decided now. What the
+        # plan may add is held of the cap like the rest of the question.
+        try:
+            plan = self._parity_plan_for(question, route, worst_case, degraded, batch.waiting)
+        except Exception as error:
+            # Never skip a question: with no plan it takes today's path, with
+            # no draws and no paired record. The type only, as elsewhere.
+            note(parity.draws_line(
+                question.id_of_question, question.id_of_post,
+                f"0 of {parity.DRAWS} draws read: no plan ({type(error).__name__}); posted: today's path",
+            ))
+            plan = None
+        reserved = route.reserved_usd
+        if plan is not None and plan.extra_usd > ZERO:
+            reserved, worst_case = reserved + plan.extra_usd, worst_case + plan.extra_usd
         tokens = (
             _current_route.set(route),
             _forecast_reason.set(reason),
             current_question.set(tag),
             _degraded.set(degraded),
+            _parity_plan.set(plan),
         )
         try:
             with self.meter.question_running(
-                reservation=route.reserved_usd,
+                reservation=reserved,
                 worst_case=worst_case,
                 whole=self._fits_whole(question, route, worst_case),
             ):
@@ -2729,6 +3262,7 @@ class GlassEarthBot(ForecastBot):
             _forecast_reason.reset(tokens[1])
             current_question.reset(tokens[2])
             _degraded.reset(tokens[3])
+            _parity_plan.reset(tokens[4])
             await batch.question_ended()
 
     async def _forecast_side_by_side(
@@ -2784,6 +3318,7 @@ class GlassEarthBot(ForecastBot):
                 self._ledger_contexts.pop(question_id, None)
             self._fallback_forecasts.pop(question.id_of_question, None)
             self._p2_notes.pop(question.id_of_question, None)
+            self._parity_notes.pop(question.id_of_question, None)
 
     def _create_unified_explanation(
         self,
@@ -2804,6 +3339,7 @@ class GlassEarthBot(ForecastBot):
         context = self._ledger_context(
             question, research_prediction_collections, aggregated_prediction
         )
+        self._parity_seal(question, context, aggregated_prediction)
         for question_id in _question_ids_submitted_for(question):
             self._ledger_contexts[question_id] = context
         return explanation
@@ -3261,6 +3797,10 @@ class GlassEarthBot(ForecastBot):
                 research = ""
             else:
                 research = await self.get_llm("researcher", "llm").invoke(prompt)
+            if self._asknews is not None:
+                # The optional AskNews source (asknews_source.py): its articles
+                # follow the research. It never fails or holds up the question.
+                research = await self._asknews.add_to(research, question.question_text)
             research, dropped = _without_metaculus_lines(research)
             if dropped:
                 logger.info(
@@ -4181,6 +4721,14 @@ def run(
         p2_floor = p2.p2_even_floor_from_env() if p2_mode != "off" else None
         # P2's shadow allowance: read only while the switch is at shadow.
         p2_allowance = p2.p2_shadow_allowance_from_env() if p2_mode == "shadow" else None
+        # Parity and the AskNews source (parity.py, asknews_source.py): off
+        # unless set. Parity on beside an ensemble above one does not stop the
+        # run: parity is off for it, said below and raised as an alert once
+        # the alert book exists (ruling 17).
+        parity_settings, ensemble_clash = parity.fit_to_ensemble(
+            parity.settings_from_env(), ensemble_size, ENSEMBLE_SIZE_ENV
+        )
+        asknews_settings = asknews_source.settings_from_env()
     except ValueError as error:
         raise SystemExit(f"Stopped before forecasting: {error}") from error
 
@@ -4198,6 +4746,13 @@ def run(
     show(second_lab_text(second_lab))
     show(connection_retry_text(connection_retry))
     show(p2.p2_text(p2_mode, p2_floor, p2_allowance))
+    # Said only when on, so a run with both off shows what it always did.
+    if parity_settings.on:
+        show(parity_settings.describe())
+    if ensemble_clash is not None:
+        show(f"Parity: {ensemble_clash}.")
+    if asknews_settings.on:
+        show(asknews_settings.describe())
     show(describe_season(season, pulse_on))
     # The run's clock starts here, so the budget covers every target.
     run_budget = RunBudget(run_budget_minutes)
@@ -4244,6 +4799,8 @@ def run(
         # The bot's clock, so that a once-a-day alert keeps the bot's day.
         clock=_utc_now,
     )
+    if ensemble_clash is not None:
+        alert_book.add("setting_ignored", detail=ensemble_clash)
     # A spend-log line that cannot be read no longer stops the run (spend.py):
     # it is skipped, counted against today's cap if it could be today's, and
     # said here so that it gets fixed.
@@ -4302,6 +4859,8 @@ def run(
         p2_numeric=p2_mode,
         p2_even_floor=p2_floor,
         p2_shadow_allowance=p2_allowance,
+        parity_settings=parity_settings,
+        asknews=asknews_source.build(asknews_settings, meter),
         research_reports_per_question=1,
         use_research_summary_to_forecast=False,
         publish_reports_to_metaculus=publish_to_metaculus,
