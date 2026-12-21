@@ -628,7 +628,7 @@ logger.addFilter(_ParityLogFilter())
 _OWN_LOGGERS = frozenset(
     {
         "__main__", "main", "parity", "spend", "metered_llm", "option_parsing", "alerts", "run_log",
-        "credit", "ledger", "sealed_ledger", "shadow", "bot_helpers",
+        "credit", "ledger", "sealed_ledger", "bot_helpers",
     }
 )
 PARITY_LIBRARY_LINE = "A line of {name} on a parity call, not shown: it can hold the call's text."
