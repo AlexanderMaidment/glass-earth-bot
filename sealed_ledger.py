@@ -109,8 +109,10 @@ RECORD_FIELDS = (
 )
 # Fields a record has only when the entry has them, placed after
 # RECORD_FIELDS: "p2" is P2's note (p2_numeric.question_note), numbers and
-# fixed words only, written only for a question P2 was asked about.
-OPTIONAL_RECORD_FIELDS = ("p2",)
+# fixed words only, written only for a question P2 was asked about; "parity"
+# is parity's note (parity.note), numbers and fixed words only, written only
+# for a question parity planned.
+OPTIONAL_RECORD_FIELDS = ("p2", "parity")
 # Of each model forecast, the record keeps the model and the forecast, not
 # its readable form (which, like final_forecast_readable, can spell out
 # multiple choice options).
@@ -121,10 +123,6 @@ MODEL_FORECAST_FIELDS = ("model", "forecast")
 # by its 0-based index in the question's option order, as text ("0", "1",
 # ...), never by its label, which is site text.
 RECORD_EXTRA_FIELDS = ("option_count", "salt")
-# Fields a record has only when the entry has them, placed after
-# RECORD_FIELDS: "parity" is parity's note (parity.note), numbers and fixed
-# words only, written only for a question parity planned.
-OPTIONAL_RECORD_FIELDS = ("parity",)
 # A sealed line is revealed only once Metaculus reports its question with one
 # of these statuses, never because its scheduled close time has passed:
 # Metaculus can move a close.

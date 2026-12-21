@@ -731,7 +731,7 @@ class LedgerTests(P2Case):
         entry = ledger_entry(question_id=7, final_forecast={"continuous_cdf": [0.0, 1.0]}, context={"p2": note},
                              run_mode="x")
         self.assertEqual(entry["p2"], note)
-        self.assertEqual(sl.OPTIONAL_RECORD_FIELDS, ("p2",))
+        self.assertEqual(sl.OPTIONAL_RECORD_FIELDS, ("p2", "parity"))
         bare = ledger_entry(question_id=7, final_forecast={}, context={}, run_mode="x")
         self.assertNotIn("p2", bare)
         self.assertEqual(set(entry) - set(bare), {"p2"})
