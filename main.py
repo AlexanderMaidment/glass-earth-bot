@@ -2631,7 +2631,7 @@ class GlassEarthBot(ForecastBot):
         predictions: list[PredictionTypes],
         question: MetaculusQuestion,
     ) -> PredictionTypes:
-        if (self.p2_numeric != "off" or self.parity.takes_numeric) and predictions and all(
+        if (self.p2_numeric == "on" or self.parity.takes_numeric) and predictions and all(
             isinstance(p, p2.P2NumericDistribution) for p in predictions
         ):
             # Every member is P2's, or every one a numeric parity draw (made on

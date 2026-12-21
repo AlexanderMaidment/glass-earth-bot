@@ -938,6 +938,25 @@ class BesideP2Tests(NumericCase):
         self.assertNotIn("p2_forecaster", self.calls_by_purpose())
         self.assertEqual(len(self.metaculus.forecasts()), 2)
 
+    def test_with_this_switch_unset_p2s_forecasts_are_pooled_only_with_p2_on(self):
+        # The checker's finding 5 of 22 Dec 2026: at shadow two P2 forecasts are combined by today's median, as before
+        # this switch was built, never by P2's mean.
+        question = numeric_q(1)
+        grid = numeric.Grid(p2_numeric.bounds_for(question)[0])
+        for mode, pooled in (("shadow", False), ("true", True)):
+            with self.subTest(p2=mode):
+                bot = self.bot(numeric_on="", p2=mode)
+                made = []
+                for answer in (GOOD[0], MOSTLY_ABOVE):
+                    heights = cdf_of(answer, question)
+                    floored = numeric.to_submission_p2(heights, grid, even_floor=bot._p2_even_floor)
+                    made.append(p2_numeric.p2_distribution(
+                        floored, question, even_floor=bot._p2_even_floor, member_heights=heights
+                    ))
+                with mock.patch.object(bot, "_p2_pool", wraps=bot._p2_pool) as pool:
+                    asyncio.run(bot._aggregate_predictions(made, question))
+                self.assertEqual(pool.called, pooled)
+
     def test_shadow_is_asked_after_the_run_with_the_posted_forecast_as_its_live_one(self):
         self.set_env(GLASS_EARTH_P2_SHADOW_ALLOWANCE_USD="50.00")
         bot = self.bot(p2="shadow")
