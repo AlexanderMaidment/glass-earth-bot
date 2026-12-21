@@ -11,8 +11,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import faulthandler
 import io
 import json
+import os
+import re
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -25,9 +28,10 @@ from forecasting_tools import NumericQuestion, PredictedOption, PredictedOptionL
 
 import parity
 from guardrails import guard_binary
-from parity_fakes import NOW, OPTIONS, TODAY, UNREADABLE, ParityTestCase, binary, choice, history_lines, shares, write_history, yes
+import test_p2_wiring as p2w
+from parity_fakes import NOW, OPTIONS, TODAY, UNREADABLE, ParityTestCase, _call, binary, choice, history_lines, shares, write_history, yes
 from spend import SpendCapReached
-from support import OfflineTestCase, load_fixture
+from support import OfflineTestCase, SyntheticModels, load_fixture
 from virtual_time import VirtualTimeLoop, run_virtual
 
 OPUS = "openrouter/anthropic/claude-opus-5.5"
@@ -35,6 +39,32 @@ DRAW_EFFORT = {"reasoning": {"effort": "high"}}
 
 
 class SettingsTests(OfflineTestCase):
+    def test_the_tests_start_with_every_parity_and_asknews_setting_unset(self):
+        """
+        Each name parity.py and asknews_source.py read is cleared by tests/support.py, so a value set in the shell
+        never reaches a test (parity's rebase onto main with P2, the P2T checker's T101 of 21 December 2026), and
+        every such name the bot's code holds is one of them.
+        """
+        import asknews_source
+
+        names = {
+            parity.PARITY_ENV, parity.MODEL_ENV, parity.MAX_USD_ENV, asknews_source.SWITCH_ENV, asknews_source.PRICE_ENV,
+            asknews_source.API_KEY_ENV, asknews_source.CLIENT_ID_ENV, asknews_source.SECRET_ENV,
+        }
+        self.assertEqual(len(names), 8)
+        top = Path(__file__).resolve().parent.parent
+        source = (top / "tests" / "support.py").read_text(encoding="utf-8")
+        cleared = re.search(r"for _name in \((.*?)\):\s*\n\s*os\.environ\.pop\(_name, None\)", source, re.S)
+        self.assertIsNotNone(cleared)
+        for name in sorted(names):
+            with self.subTest(name=name):
+                self.assertIn(f'"{name}"', cleared.group(1))
+                self.assertNotIn(name, os.environ)
+        held = set()
+        for path in sorted(top.glob("*.py")) + sorted(top.glob("scripts/*.py")):
+            held |= set(re.findall(r'"((?:GLASS_EARTH_(?:PARITY|ASKNEWS)|ASKNEWS_)[A-Z_]*)"', path.read_text(encoding="utf-8")))
+        self.assertEqual(held, names)
+
     def test_parity_is_off_unless_set_to_true(self):
         for raw in (None, "", "  ", "false", "FALSE"):
             env = {} if raw is None else {parity.PARITY_ENV: raw}
@@ -1143,3 +1173,44 @@ class ReserveTests(ParityTestCase):
                 seen.append(self.levels(self.parity_bot(cap="2.40"), questions))
         self.assertEqual(seen[0], seen[1])
         self.assertEqual((seen[0][0], seen[0][-1]), ("five_and_old", "single"))
+
+
+class WithP2Tests(ParityTestCase):
+    """
+    Parity and P2 on together, on main with P2 (parity's rebase, 21 December 2026). P2 forecasts the numeric
+    question, parity the binary and the multiple choice one; fakes and a virtual clock only.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        faulthandler.dump_traceback_later(120, exit=True)
+        self.addCleanup(faulthandler.cancel_dump_traceback_later)
+
+        def answer(model: str, prompt: str, n: int) -> str:
+            kind, number = _call.get()
+            # P2's first ask and its re-ask: eleven SYNTHETIC percentiles that P2 can use.
+            if "There is a problem with your answer:" in prompt or "Percentile 99:" in prompt:
+                return p2w.FINE
+            if kind == "draw" and number in self.fakes.draw_answers:
+                return self.fakes.draw_answers[number]
+            return SyntheticModels.default_forecast_answer(model, prompt, n)
+
+        self.models.forecast_answer = answer
+
+    def test_no_note_of_a_finished_question_stays_in_the_bot(self):
+        """
+        At the end of each question the bot drops its P2 notes and its parity notes (main.py,
+        _run_individual_question). The P2T checker's T50 and T51: either left in place fails here.
+        """
+        self.set_env(GLASS_EARTH_P2_NUMERIC="true")
+        bot = self.parity_bot()
+        numeric_question = p2w.numeric_question()
+        questions = [binary(1), choice(1), numeric_question]
+        reports = self.forecast(bot, questions)
+        self.assertEqual([r for r in reports if isinstance(r, BaseException)], [])
+        # Each note was made: parity planned the binary and the multiple choice question, P2 answered the numeric one.
+        self.assertEqual(sorted(self.notes()), sorted(q.id_of_question for q in questions[:2]))
+        lines = {line["question_id"]: line for line in self.read_jsonl("forecasts/dry_run/ledger.jsonl")}
+        self.assertIn("p2", lines[numeric_question.id_of_question])
+        self.assertEqual(sorted(bot._p2_notes), [], "P2 notes left behind, by question ID")
+        self.assertEqual(sorted(bot._parity_notes), [], "parity notes left behind, by question ID")
