@@ -204,13 +204,14 @@ class UnpostedForecastTriesTests(ParityTestCase):
             self.assertNotIn("HIGH_VALUE", str(caught.exception))
 
     # ---------------------------------------------------------------- K6: CH06, CH07, CH08, CH09
-    def test_k6_the_newest_dated_line_holds_the_codes_figures(self):
+    def test_k6_the_dated_line_of_parity_holds_the_codes_figures(self):
         from pathlib import Path
 
         import main
 
         text = (Path(parity.__file__).resolve().parent / "CHANGES.md").read_text(encoding="utf-8").replace("\r\n", "\n")
-        newest = " ".join(text.split("\n- ")[1].split())
+        # The newest line is the numeric switch's (test_parity_numeric.py); parity's own is the one below it.
+        newest = " ".join(text.split("\n- ")[2].split())
         self.assertTrue(newest.startswith("2026-12-21 (fingerprint ddaf292c8c80): Parity with the public bot template"))
         for claim in (
             f"({parity.PARITY_ENV}, off by default)",

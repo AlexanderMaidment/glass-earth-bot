@@ -11,6 +11,7 @@ only: set PARITY_GOLDEN=record and run this class.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import shutil
 import sys
@@ -270,6 +271,12 @@ class SettingTests(NumericCase):
     def test_the_workflow_passes_the_repository_variable(self):
         text = (support.REPO / ".github" / "workflows" / "run_bot_on_tournament.yaml").read_text(encoding="utf-8")
         self.assertIn(f"{NUMERIC_ENV}: ${{{{ vars.{NUMERIC_ENV} }}}}", text)
+
+    def test_the_change_log_has_a_dated_line_for_it(self):
+        text = (support.REPO / "CHANGES.md").read_text(encoding="utf-8").replace("\r\n", "\n")
+        line = " ".join(text.split("\n- ")[1].split())
+        self.assertIn(f"Parity for numeric and discrete questions ({NUMERIC_ENV}, off by default", line)
+        self.assertIn(f"At least {parity.MIN_DRAWS} of the {parity.DRAWS} must be read", line)
 
     def test_with_parity_off_the_switch_changes_no_forecast(self):
         _, cdf, _, record = self.one(on=False)
@@ -625,6 +632,37 @@ class ReaskTests(NumericCase):
         booked[0] = D("1.30")
         self.assertFalse(gate.start_reask(4, fits))
         self.assertTrue(gate.start_reask(6, fits))
+
+    def test_a_draw_does_not_start_in_the_room_a_running_reask_holds(self):
+        plan = parity.Plan(
+            level=parity.LEVEL_FIVE, draws=5, old_forecast=False, extra_usd=D("1.20"), why="", max_usd=D("1.20"),
+            draw_worst_usd=D("0.36"), old_worst_usd=D("0.26"), reask_worst_usd=D("0.45"),
+        )
+        loop = VirtualTimeLoop()
+        booked = [D(0)]
+        started: dict[int, float] = {}
+        gate = parity.Gate(plan, lambda: booked[0])
+
+        async def make_draw(number: int) -> Any:
+            started[number] = loop.time()
+            await asyncio.sleep(10 if number == 1 else 20)
+            booked[0] += D("0.02")
+            if number == 1:
+                self.assertTrue(gate.start_reask(1, lambda worst: True))
+                await asyncio.sleep(100)
+                booked[0] += D("0.02")
+            return type("Draw", (), {"prediction_value": 0.3})()
+
+        run = run_virtual(
+            parity.run_draws(
+                plan=plan, gate=gate, make_draw=make_draw, refusal_of=lambda error: None, timer=loop.time, needs_three=True
+            ),
+            loop,
+        )
+        self.assertEqual((len(run.read), run.limited), (5, None))
+        # Draws 2 and 3 end at 20 s with 0.06 booked. Beside the re-ask (0.45) one draw's 0.36 fits 1.20 and two
+        # (1.23) do not. Counted at a draw's 0.36, the re-ask would have let both start (1.14).
+        self.assertEqual(started, {1: 0, 2: 0, 3: 0, 4: 20, 5: 40})
 
     def test_a_widened_slot_is_given_back_when_the_draw_ends(self):
         meter = self.make_meter(cap="4.00", reserve="0", clock=self.now)

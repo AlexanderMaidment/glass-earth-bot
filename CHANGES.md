@@ -13,7 +13,7 @@ the fingerprint, then add a line at the top of the list:
 A model chosen by a repository variable is a setting, not code: log a change
 of one here by hand. Earlier changes are in the git history and LESSONS.md.
 
-- 2026-12-22 (fingerprint ddaf292c8c80): Parity for numeric and discrete
+- 2026-12-21 (fingerprint ddaf292c8c80): Parity for numeric and discrete
   questions (GLASS_EARTH_PARITY_NUMERIC, off by default; it acts only while
   GLASS_EARTH_PARITY is on). When on, such a question gets five forecasts
   from the same research, each asked with P2's prompt and read by P2's
