@@ -158,7 +158,7 @@ def line_up(values: list[float], below: str | None = "0.5%", above: str | None =
 
 
 GOOD = [line_up([12 + 5 * i + shift for i in range(11)]) for shift in (0, 2, 4, 6, 8)]
-MOSTLY_ABOVE = line_up([60, 70, 80, 90, 98, 104, 110, 115, 120, 125, 130], None, None)
+MOSTLY_ABOVE = line_up([60, 70, 80, 90, 98, 104, 110, 115, 120, 125, 130], above="60%")
 NONE_READ = {n: UNREADABLE for n in range(1, 60)}
 
 
@@ -274,7 +274,7 @@ class SettingTests(NumericCase):
 
     def test_the_change_log_has_a_dated_line_for_it(self):
         text = (support.REPO / "CHANGES.md").read_text(encoding="utf-8").replace("\r\n", "\n")
-        line = " ".join(text.split("\n- ")[1].split())
+        line = next(e for e in (" ".join(entry.split()) for entry in text.split("\n- ")) if f"({NUMERIC_ENV}, " in e)
         self.assertIn(f"Parity for numeric and discrete questions ({NUMERIC_ENV}, off by default", line)
         self.assertIn(f"At least {parity.MIN_DRAWS} of the {parity.DRAWS} must be read", line)
 
@@ -600,6 +600,38 @@ class ReaskTests(NumericCase):
         self.assertEqual(
             (first["outcome"], first["answer"]["first_problem"], first["answer"]["asked_again"]), ("ok", "range", True)
         )
+
+    def test_a_draw_with_a_missing_line_is_asked_again_and_is_never_lost(self):
+        # The first answer can be used as it is, so whatever becomes of its re-ask the draw is read.
+        for name, second, ending, options in (
+            ("a whole second answer", GOOD[0], None, self.ONE_AT_A_TIME),
+            ("a second answer that cannot be read", UNREADABLE, None, self.ONE_AT_A_TIME),
+            ("a re-ask that fails", RuntimeError("SYNTHETIC outage"), None, self.ONE_AT_A_TIME),
+            ("a re-ask cut off", GOOD[0], CUT, self.ONE_AT_A_TIME),
+            ("no room for a re-ask in the failed draws' quarter", GOOD[0], None, {"cap": "1.80"}),
+        ):
+            with self.subTest(name):
+                case = _Today("runTest")
+                case.setUp()
+                try:
+                    case.fakes.draw_answers = {1: line_up([12 + 5 * i for i in range(11)], above=None)}
+                    asked_again = options is self.ONE_AT_A_TIME
+                    later = [second, *GOOD[1:]] if asked_again else GOOD[1:]
+                    case.fakes.draw_answers |= dict(enumerate(later, start=2))
+                    case.fakes.draw_endings = {} if ending is None else {2: ending}
+                    _, _, _, record = case.one(**options)
+                finally:
+                    case.tearDown()
+                    case.doCleanups()
+                made = record["parity"]
+                first = made["draws"][0]
+                self.assertEqual((first["outcome"], first["answer"]["first_problem"]), ("ok", "tails"))
+                # A call that fails is booked at its worst case, as ever, and under this cap that is the room of the
+                # draws after it: two are read then, five otherwise.
+                self.assertEqual(made["draws_read"], 2 if name == "a re-ask that fails" else 5)
+                self.assertEqual(first["answer"]["asked_again"], asked_again)
+                # Its stated chance above says which answer it stands on.
+                self.assertEqual(first["answer"]["above"], 0.005 if name == "a whole second answer" else None)
 
     def test_the_gate_counts_a_running_reask_against_every_other_draw(self):
         plan = parity.Plan(

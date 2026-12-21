@@ -588,7 +588,7 @@ class FlowTests(P2Case):
         self.assertIn("eleven percentiles", self.rule_line(comment))
 
     def test_a_valid_first_answer_with_only_a_range_problem_survives_a_bad_reask(self):
-        wide = p2_answer([-4, 2, 8, 18, 30, 101, 110, 120, 130, 140, 150], above=None)
+        wide = p2_answer([-4, 2, 8, 18, 30, 101, 110, 120, 130, 140, 150], above="60%")
         _, _, [forecast], [comment] = self.run_one("true", script := Script(first=wide, again=MISSING))
         self.assertEqual([k for k, _ in script.calls], ["first", "again"])
         [member] = self.sealed_records()[-1]["p2"]["members"]

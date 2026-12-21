@@ -25,7 +25,7 @@ HARD_LIMIT_SECONDS = 120
 OPEN = numeric.Bounds(0.0, 100.0, True, True)
 WORDS = "Percentile 50 has words after its number; give plain numbers in the question's unit"
 # A first answer whose only problem is range (half of it above the open upper bound), which the floors accept.
-WIDE = p2_answer([-4, 2, 8, 18, 30, 101, 110, 120, 130, 140, 150], above=None)
+WIDE = p2_answer([-4, 2, 8, 18, 30, 101, 110, 120, 130, 140, 150], above="60%")
 # Today's six-percentile answers for the 0 to 10 discrete questions and the 0 to 0.5 question below.
 LIVE11 = "SYNTHETIC live.\n" + "\n".join(f"Percentile {p}: {v}" for p, v in zip((10, 20, 40, 60, 80, 90), (1, 2, 4, 6, 8, 9)))
 LIVE_HALF = "SYNTHETIC live.\n" + "\n".join(
@@ -244,7 +244,7 @@ class R3_3_ASlipOfAThousandOnALogScale(Case):
     BELIEF = [100, 300, 1000, 3000, 12000, 50000, 120000, 300000, 600000, 800000, 950000]
 
     def test_the_right_answer_passes_and_the_slip_is_units(self):
-        self.assertIsNone(problem(lines(self.BELIEF), self.LOG))
+        self.assertIsNone(problem(lines(self.BELIEF, tails=["Probability above 1000000: 0.5%"]), self.LOG))
         slip = lines([1000 * v for v in self.BELIEF])
         self.assertEqual(problem(slip, self.LOG)[0], "units")
         self.assertEqual(problem(slip, numeric.Bounds(0.0, 1e6, False, True))[0], "units")
@@ -269,12 +269,12 @@ class R3_4_AValueAtTheZeroPointUnderAnOpenLowerBound(Case):
         self.assertGreater(live.get_cdf()[0].percentile, 0.1)
 
     def test_the_answer_is_used_and_keeps_its_mass_below_the_lower_bound(self):
-        text = lines(self.WITH_ZEROS, tails=["Probability above 1000: 0.5%"])
+        text = lines(self.WITH_ZEROS, tails=["Probability below 1: 7%", "Probability above 1000: 0.5%"])
         found = problem(text, self.LOG_COUNT)
         self.assertTrue(found is None or found[0] == "range", found)
         result, calls = member(self.LOG_COUNT, [text])
         self.assertTrue(result.used, result.note)
-        self.assertGreaterEqual(result.submission[0], 0.05 - 1e-9)
+        self.assertAlmostEqual(result.submission[0], 0.07, places=9)
 
     def test_alone_below_the_first_value_it_still_holds_its_share(self):
         values = [0, 0, 2, 3, 4, 8, 15, 30, 60, 100, 300]

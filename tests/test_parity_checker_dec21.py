@@ -210,8 +210,10 @@ class UnpostedForecastTriesTests(ParityTestCase):
         import main
 
         text = (Path(parity.__file__).resolve().parent / "CHANGES.md").read_text(encoding="utf-8").replace("\r\n", "\n")
-        # The newest line is the numeric switch's (test_parity_numeric.py); parity's own is the one below it.
-        newest = " ".join(text.split("\n- ")[2].split())
+        # Newer lines, the numeric switch's among them (test_parity_numeric.py), stand above parity's own.
+        newest = next(
+            line for line in (" ".join(entry.split()) for entry in text.split("\n- ")) if "Parity with the public bot" in line
+        )
         self.assertTrue(newest.startswith("2026-12-21 (fingerprint ddaf292c8c80): Parity with the public bot template"))
         for claim in (
             f"({parity.PARITY_ENV}, off by default)",

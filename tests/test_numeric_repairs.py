@@ -158,8 +158,12 @@ class SettleTests(unittest.TestCase):
         }
         firsts = (None, *numeric.PROBLEM_KINDS)
         seconds = (not_asked, None, *numeric.PROBLEM_KINDS)
+        # Every soft problem leaves its answer usable, as range does: a table of the same shape.
+        for kind in numeric.SOFT_KINDS:
+            table |= {(kind if a == "range" else a, kind if b == "range" else b): won for (a, b), won in table.items()}
+        for a, b in itertools.product(numeric.SOFT_KINDS, repeat=2):
+            table[a, b] = "second"
         self.assertEqual(set(table), set(itertools.product(firsts, seconds)))
-        self.assertEqual(len(table), 20)
         for (first, second), expected in table.items():
             with self.subTest(first=first, second=second):
                 asked = second != not_asked

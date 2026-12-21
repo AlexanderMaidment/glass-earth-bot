@@ -13,6 +13,14 @@ the fingerprint, then add a line at the top of the list:
 A model chosen by a repository variable is a setting, not code: log a change
 of one here by hand. Earlier changes are in the git history and LESSONS.md.
 
+- 2026-12-22 (fingerprint 0c0c5a95aced): How P2 reads a numeric answer, for
+  parity's numeric draws and for P2 itself, both off by default. An answer
+  with no line for an open bound, or whose chance beyond a bound contradicts
+  its percentiles, is now asked about once. The second answer is then read
+  as before, and the first one stands if the second cannot be used. That
+  second ask is the only prompt that changed. Percentiles tied at an open
+  lower bound now count in the first bin, where an outcome on the bound
+  scores, not below the range.
 - 2026-12-21 (fingerprint ddaf292c8c80): Parity for numeric and discrete
   questions (GLASS_EARTH_PARITY_NUMERIC, off by default; it acts only while
   GLASS_EARTH_PARITY is on). When on, such a question gets five forecasts

@@ -610,6 +610,19 @@ class RowTests(OfflineTestCase):
         self.assertTrue(r1b.verdict.startswith("FOR INFORMATION"))
         self.assertEqual(r1b.rule, f1.RULES["info"])
 
+    def test_notes_with_and_without_a_fault_in_the_answers_lines_are_read_alike(self) -> None:
+        # An old note, and one for each kind of problem a used member can have had, with no line for the upper bound.
+        def noted(kind: str | None) -> dict[str, Any]:
+            again = {"asked_again": kind is not None, "first_problem": kind}
+            return note(mode="on", members=[note_member("made-up/model-1", A, below=0.005) | again])
+
+        old = replay(*gather(numeric_question(990281, 991281, "50", p2=noted(None))))
+        for kind in f1.numeric.PROBLEM_KINDS:
+            with self.subTest(kind=kind):
+                new = replay(*gather(numeric_question(990281, 991281, "50", p2=noted(kind))))
+                self.assertEqual(row(new, "R1b").questions, 1)
+                self.assertEqual(scored(new, "R1b"), scored(old, "R1b"))
+
     def test_the_p2_row_passes_when_the_mean_is_not_negative_and_prints_the_interval(self) -> None:
         near = even_cdf(201, 0.02, 0.02, lump=(99, 100, 101), share=0.3)
         report = replay(*gather(
