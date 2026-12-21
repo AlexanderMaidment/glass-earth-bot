@@ -2211,12 +2211,17 @@ class GlassEarthBot(ForecastBot):
             to_come=to_come,
             single_call_price=history.single_call_price_usd,
             kept=kept,
+            # A high-value question takes the low-value cap's plan where its own cap's gives less.
+            low_value_cap=self.parity.question_cap(False) if high else None,
+        )
+        held_lower = (
+            f"; its own US${money_display(question_cap)} had room for less" if plan.max_usd != question_cap else ""
         )
         logger.info(
             f"Parity for question {question_id} (post {question.id_of_post}): {plan.level} ({plan.why}); room "
             f"US${money_display(room)} after a reserve of US${money_display(reserve)} for {to_come} question(s) "
             f"still to come and US${money_display(kept)} kept for high-value questions; its cap "
-            f"US${money_display(question_cap)} ({'high' if high else 'low'} value)."
+            f"US${money_display(plan.max_usd)} ({'high' if high else 'low'} value{held_lower})."
         )
         return plan
 

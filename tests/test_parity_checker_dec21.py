@@ -277,17 +277,18 @@ class DryRunScriptTests(unittest.TestCase):
             spend = Path(folder) / "spend.jsonl"
             made_up_log(spend)
             for cap in (None, "0.80"):
-                argv = ["--spend", str(spend), "--questions", "2", "--caps", "7.60", "--at-once", "1"]
+                argv = ["--spend", str(spend), "--questions", "2", "--caps", "10.00", "--at-once", "1"]
                 argv += ["--high-value-max-usd", cap] if cap else []
                 with contextlib.redirect_stdout(io.StringIO()) as out:
                     self.assertEqual(script.main(argv), 0)
                 shown[cap] = out.getvalue()
-        # Unset: US$1.60, and at this daily cap neither question has room for five draws under it.
+        # Unset: US$1.60. With draws that write their whole limit, each question books up to its cap: the
+        # two spend US$2.90 in all under 1.60 (c).
         self.assertIn("per-question cap US$0.80, US$1.60 for a high-value question", shown[None])
-        self.assertRegex(shown[None], r"today's tokens\s+0 of 2 ")
-        # Given 0.80: the table says so, and the day is run under it (both questions get five draws).
+        self.assertRegex(shown[None], r"output limit\s+0 of 2\s+2/0/0/0\s+US\$2\.90 ")
+        # Given 0.80: the table says so, and the day is run under it: US$1.49 in all (c).
         self.assertIn("per-question cap US$0.80, US$0.80 for a high-value question", shown["0.80"])
-        self.assertRegex(shown["0.80"], r"today's tokens\s+2 of 2 ")
+        self.assertRegex(shown["0.80"], r"output limit\s+0 of 2\s+2/0/0/0\s+US\$1\.49 ")
 
 
 class CancelTests(ParityTestCase):
@@ -394,3 +395,102 @@ class DroppedReplyTests(unittest.TestCase):
         self.assertIsNone(dropped_reply(ExceptionGroup("SYNTHETIC", [ValueError("SYNTHETIC")])))
         self.assertIsNone(dropped_reply(asyncio.CancelledError()))
 
+
+class LowValueCapFallbackTests(ParityTestCase):
+    """
+    The checker's finding 1 (risk, answer 6): the plan holds a question's cap at worst case, so under
+    1.60 a high-value question needs room 1.60 for five draws, where 0.80 needed 0.80. (rule) Answer 6:
+    "A higher cap for high-value questions only: 1.60 USD, so the pair is made and draws 4 and 5 can
+    run." A level its own cap's room cannot hold is now tried under the low-value cap first, so the
+    higher cap never leaves a question fewer draws, or no pair, than the low-value cap would.
+    """
+
+    DRAW_WORST = Decimal("0.3851404")
+    OLD_WORST = Decimal("0.2603404")
+
+    def plan(self, room: str, *, max_usd: str = "1.60", low: str | None = "0.80", draw_worst=None, old_worst=None):
+        return parity.choose_plan(
+            room=Decimal(room),
+            draw_worst=self.DRAW_WORST if draw_worst is None else draw_worst,
+            old_worst=self.OLD_WORST if old_worst is None else old_worst,
+            max_usd=Decimal(max_usd),
+            low_value_cap=None if low is None else Decimal(low),
+        )
+
+    def test_the_plan_by_room_at_the_bots_own_worst_cases(self):
+        # (c) Under 1.60 alone: room 0.80 to 1.1554 gave no draws (three hold 1.1554212) and 1.1555 to
+        # 1.5999 three and no pair.
+        seen = {}
+        for room in ("0.79", "0.80", "1.1554", "1.1555", "1.20", "1.5999", "1.60", "3.00"):
+            plan = self.plan(room)
+            alone = self.plan(room, low=None)
+            seen[room] = (plan.level, str(plan.max_usd), str(plan.extra_usd), alone.level)
+            self.assertLessEqual(plan.extra_usd, Decimal(room))
+        self.assertEqual(
+            seen,
+            {
+                "0.79": (parity.LEVEL_SINGLE, "1.60", "0", parity.LEVEL_SINGLE),
+                "0.80": (parity.LEVEL_FULL, "0.80", "0.80", parity.LEVEL_SINGLE),
+                "1.1554": (parity.LEVEL_FULL, "0.80", "0.80", parity.LEVEL_SINGLE),
+                "1.1555": (parity.LEVEL_FULL, "0.80", "0.80", parity.LEVEL_THREE),
+                "1.20": (parity.LEVEL_FULL, "0.80", "0.80", parity.LEVEL_THREE),
+                "1.5999": (parity.LEVEL_FULL, "0.80", "0.80", parity.LEVEL_THREE),
+                "1.60": (parity.LEVEL_FULL, "1.60", "1.60", parity.LEVEL_FULL),
+                "3.00": (parity.LEVEL_FULL, "1.60", "1.60", parity.LEVEL_FULL),
+            },
+        )
+        self.assertEqual(
+            self.plan("1.20").why,
+            "room above the reserve, under the low-value cap: the room held less than the US$1.6000 this level "
+            "holds under the question's own cap",
+        )
+        self.assertEqual(self.plan("1.60").why, "room above the reserve")
+
+    def test_never_fewer_draws_or_no_pair_where_the_low_value_cap_gives_them(self):
+        rank = {parity.LEVEL_SINGLE: 0, parity.LEVEL_THREE: 1, parity.LEVEL_FIVE: 2, parity.LEVEL_FULL: 3}
+        for draw_worst in ("0.01", "0.10", "0.20", "0.3851404", "0.70"):
+            for cents in range(0, 400, 7):
+                room = str(Decimal(cents) / 100)
+                with self.subTest(draw_worst=draw_worst, room=room):
+                    plan = self.plan(room, draw_worst=Decimal(draw_worst))
+                    low = self.plan(room, max_usd="0.80", low=None, draw_worst=Decimal(draw_worst))
+                    high = self.plan(room, low=None, draw_worst=Decimal(draw_worst))
+                    self.assertGreaterEqual(rank[plan.level], max(rank[low.level], rank[high.level]))
+                    self.assertLessEqual(plan.extra_usd, Decimal(room))
+                    self.assertLessEqual(plan.extra_usd, plan.max_usd)
+                    # Its own cap's plan is kept whenever that is as good.
+                    if rank[high.level] >= rank[low.level]:
+                        self.assertEqual(plan, high)
+
+    def test_a_low_value_cap_set_at_or_above_the_high_value_one_is_never_taken(self):
+        # Each cap as set: a high-value question never holds more than its own cap.
+        for low in ("1.60", "2.00"):
+            plan = self.plan("1.20", low=low)
+            self.assertEqual((plan.level, plan.max_usd), (parity.LEVEL_THREE, Decimal("1.60")))
+
+    def test_the_bot_passes_the_low_value_cap_for_a_high_value_question_only(self):
+        bot = self.parity_bot()
+        calls = []
+        real = parity.choose_plan
+
+        def spy(**kwargs):
+            calls.append(kwargs.get("low_value_cap"))
+            return real(**kwargs)
+
+        from unittest import mock
+
+        with mock.patch.object(parity, "choose_plan", side_effect=spy):
+            for question in (binary(1), binary(2, slug=HIGH)):
+                bot._parity_plan_for(question, bot._route_for(question), Decimal("0.30"), False, 0)
+        self.assertEqual(calls, [None, Decimal("0.80")])
+
+    def test_the_plans_log_line_says_when_a_high_value_question_holds_the_low_value_cap(self):
+        # (c) Daily cap 4.00 with this question on today's path at a worst case of US$2.80: room 1.20 after
+        # it, no reserve. (A daily cap as low as 1.50 would stop parity: a quarter of it is under one draw.)
+        bot = self.parity_bot(cap="4.00", reserve="0")
+        question = binary(2, slug=HIGH)
+        with self.assertLogs("main", level="INFO") as logs:
+            plan = bot._parity_plan_for(question, bot._route_for(question), Decimal("2.80"), False, 0)
+        [line] = [r.getMessage() for r in logs.records if r.getMessage().startswith("Parity for question")]
+        self.assertEqual((plan.level, plan.max_usd), (parity.LEVEL_FULL, Decimal("0.80")))
+        self.assertTrue(line.endswith("; its cap US$0.8000 (high value; its own US$1.6000 had room for less)."), line)

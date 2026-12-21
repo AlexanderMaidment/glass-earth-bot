@@ -439,14 +439,20 @@ class Answer6HighValueCapTests(ParityTestCase):
 
     def test_answer_6_the_daily_cap_still_sets_a_high_value_questions_plan(self):
         # (c) Room 1.20 after the question on today's path (0.4638964): a plan at five draws would hold the
-        # whole 1.60, so the plan is three draws (1.1554), and the single forecast is left out by the plan.
+        # whole 1.60, and under 1.60 the room holds three draws (1.1554) and no pair. Under the low-value cap
+        # it holds the full plan (0.80), so the question takes that (the PAR4 checker's finding 1, 21 Dec):
+        # three draws and the pair at 20 Dec's mean cost, as 0.80 gave before answer 6.
         _, _, note, _, order = self.run_question(cap=str(Decimal("0.4638964") + Decimal("1.20")), reserve="0")
-        self.assertEqual((note["level"], note["plan"]["extra_usd"], note["plan"]["question_cap_usd"]), (parity.LEVEL_THREE, "1.1554212", "1.60"))
-        self.assertEqual((order, note["old"]), ("ddd", {"made": False, "why": "dropped by the plan"}))
-        # And room for the whole 1.60 gives the full plan.
+        self.assertEqual((note["level"], note["plan"]["extra_usd"], note["plan"]["question_cap_usd"]), (parity.LEVEL_FULL, "0.80", "0.80"))
+        self.assertEqual((order, note["old"]["made"], note["stopped_by"]), ("dddF", True, "question cap"))
+        # And room for the whole 1.60 gives the full plan at 1.60.
         self.fresh()
         _, _, note, _, order = self.run_question(cap=str(Decimal("0.4638964") + Decimal("1.60")), reserve="0")
         self.assertEqual((note["level"], note["plan"]["extra_usd"], order), (parity.LEVEL_FULL, "1.60", "dddddF"))
+        # Room short of even the low-value cap: today's single call, as for any question.
+        self.fresh()
+        _, _, note, _, order = self.run_question(cap=str(Decimal("0.4638964") + Decimal("0.79")), reserve="0")
+        self.assertEqual((note["level"], note["plan"]["question_cap_usd"], order), (parity.LEVEL_SINGLE, "1.60", "F"))
 
     def test_answer_6_the_daily_cap_still_stops_a_high_value_questions_draws_and_its_single_forecast(self):
         from spend import SpendCapReached
@@ -466,7 +472,8 @@ class Answer6HighValueCapTests(ParityTestCase):
         _, _, note, _, order = self.run_question(cap=str(Decimal("0.4638964") + Decimal("2.00") + Decimal("1.20")), reserve="0")
         plan = note["plan"]
         self.assertEqual((plan["reserve_usd"], plan["room_usd"], plan["high_value_reserve_usd"]), ("2.00", "1.2000000", "0"))
-        self.assertEqual((note["level"], order), (parity.LEVEL_THREE, "ddd"))
+        # Room 1.20 holds no plan at 1.60 above three draws, so the question takes the low-value cap's full plan.
+        self.assertEqual((note["level"], plan["question_cap_usd"], order), (parity.LEVEL_FULL, "0.80", "dddF"))
 
     def test_answer_6_at_the_live_reserve_a_low_value_question_holds_it_back_and_a_high_value_one_does_not(self):
         # GLASS_EARTH_HIGH_VALUE_RESERVE_USD is 1.00 in the live repository. Cap: today's path, 1.60, 0.10.

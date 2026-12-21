@@ -54,7 +54,9 @@ more limits apply, both on worst cases:
   draw (m)) makes the pair and runs draws 4 and 5; if each draw booked its
   whole worst case above, it would hold three draws, and the pair only
   while its single forecast is Opus's: the high-value model's does not fit
-  then (c). Every other limit holds for it as for any question.
+  then (c). Where the room cannot hold a level under it, the low-value cap
+  is tried for that level (choose_plan). Every other limit holds for it as
+  for any question.
 - The reserve. Before a question, today's single-call price (the mean cost
   of a question over the 7 UTC days before today, at least US$0.15) is held
   back for every question still to come today: those waiting in this batch
@@ -234,7 +236,11 @@ of 10 (the same file in the desk, under "Monday 21 Dec, evening"):
    to come is held back as before, and failed draws keep their quarter of
    the daily cap. Each cap is used as set. While MiniBench counts at full
    value (GLASS_EARTH_MINIBENCH_FULL_VALUE), its questions are high value by
-   this test.
+   this test. A level the room cannot hold under the higher cap is tried
+   under the low-value cap, when that is the smaller, before a lower level,
+   so the higher cap never leaves a question fewer draws, or no pair, than
+   the low-value cap would (choose_plan, low_value_cap; the PAR4 checker's
+   finding 1, 21 Dec 2026).
 """
 
 from __future__ import annotations
@@ -767,6 +773,7 @@ def choose_plan(
     to_come: int | None = None,
     single_call_price: Decimal | None = None,
     kept: Decimal | None = None,
+    low_value_cap: Decimal | None = None,
 ) -> Plan:
     """
     The most the money allows, in this order: five draws and the unposted
@@ -776,6 +783,15 @@ def choose_plan(
     (room_after_reserves). A level's extra is its calls at their worst
     case, and never more than the per-question cap, which stops its draws
     before they could pass it.
+
+    For a high-value question `max_usd` is its own cap and `low_value_cap`
+    the low-value one (answer 6 of 21 Dec 2026, evening, "so the pair is
+    made and draws 4 and 5 can run"). A level the room cannot hold under
+    the question's own cap is tried under the low-value cap when that cap is
+    the smaller, before a lower level: so the higher cap never leaves a
+    question fewer draws, or no pair, where the low-value cap would have
+    given them. The question then holds the low-value cap, and its gate
+    stops its draws there.
     """
     record = dict(
         draw_worst_usd=draw_worst,
@@ -787,16 +803,32 @@ def choose_plan(
         single_call_price_usd=single_call_price,
         kept_usd=kept,
     )
+    caps = [max_usd]
+    if low_value_cap is not None and low_value_cap < max_usd:
+        caps.append(low_value_cap)
     levels = (
         (LEVEL_FULL, DRAWS, True, DRAWS * draw_worst + old_worst),
         (LEVEL_FIVE, DRAWS, False, DRAWS * draw_worst),
         (LEVEL_THREE, MIN_DRAWS, False, MIN_DRAWS * draw_worst),
     )
     for level, draws, old_forecast, worst in levels:
-        extra = min(worst, max_usd)
-        if extra <= room:
-            why = "room above the reserve" if level == LEVEL_FULL else "the reserve left room for this much"
-            return Plan(level=level, draws=draws, old_forecast=old_forecast, extra_usd=extra, why=why, **record)
+        for cap in caps:
+            extra = min(worst, cap)
+            if extra <= room:
+                why = "room above the reserve" if level == LEVEL_FULL else "the reserve left room for this much"
+                if cap != max_usd:
+                    why += (
+                        f", under the low-value cap: the room held less than the US${money_display(min(worst, max_usd))} "
+                        "this level holds under the question's own cap"
+                    )
+                return Plan(
+                    level=level,
+                    draws=draws,
+                    old_forecast=old_forecast,
+                    extra_usd=extra,
+                    why=why,
+                    **{**record, "max_usd": cap},
+                )
     return single_plan("the reserve left no room for extra draws", **record)
 
 
