@@ -102,7 +102,7 @@ from ledger import (
 )
 import asknews_source
 import parity
-from metered_llm import CONNECTION_RETRY_WAITS, AnswerWatch, MeteredLlm, booked_as
+from metered_llm import CONNECTION_RETRY_WAITS, AnswerWatch, MeteredLlm, booked_as, dropped_reply, whole_answers_from
 import numeric
 import p2_numeric as p2
 from guardrails import P2_TAIL_FLOOR
@@ -2330,6 +2330,10 @@ class GlassEarthBot(ForecastBot):
         why = parity.why_fewer_draws(plan, run)
         if why is not None:
             note(parity.draws_line(question_id, question.id_of_post, why))
+        # The unposted single forecast dropped whole: the run says so, by its error type (answer 4).
+        no_pair = parity.why_no_pair(old)
+        if no_pair is not None:
+            note(parity.draws_line(question_id, question.id_of_post, no_pair))
         return predictions
 
     async def _parity_draw(
@@ -2365,6 +2369,16 @@ class GlassEarthBot(ForecastBot):
         the per-question cap and the plan still have room for it. Its calls
         are booked under parity.OLD_FORECAST_PURPOSE. It raises no alert and never
         fails the question: what happened goes in the note.
+
+        (rule) Alex's answer 4 of 21 Dec 2026, evening: "Yes: drop a cut-off
+        reply for the unposted single forecast too. That question then has
+        no pair." So its model's reply is held to the draws' rule
+        (metered_llm.whole_answers_from): one that ended at its token limit,
+        or that holds no answer text, is dropped. No value from it is used,
+        it never reaches the parsing, its money stays booked, it is not tried
+        again, and the note holds no forecast but why, by the error's type
+        (CutOffAtLimit, NoAnswerText). Its parsing, and today's single call
+        when it is the posted forecast, are read as they always were.
         """
         started = timer()
         tries = 0
@@ -2377,6 +2391,8 @@ class GlassEarthBot(ForecastBot):
                     return {"made": False, "why": refusal, "tries": tries}
                 tries += 1
                 override = _forecaster_override.set(forecaster)
+                # Answer 4: this model's reply is dropped whole as a draw's is; its parsing is not.
+                whole = whole_answers_from.set(self._ensemble_llm())
                 try:
                     model = _model_label(self._ensemble_llm().model)
                     prediction = await self._make_prediction(question, research)
@@ -2387,9 +2403,14 @@ class GlassEarthBot(ForecastBot):
                     refusal = _meter_refusal(error)
                     if refusal is not None:
                         return {"made": False, "why": refusal, "tries": tries}
+                    dropped = dropped_reply(error)
+                    if dropped is not None:
+                        # No value, no other try: the question has no pair (answer 4).
+                        return {"made": False, "why": dropped, "tries": tries}
                     last = type(error).__name__
                     continue
                 finally:
+                    whole_answers_from.reset(whole)
                     _forecaster_override.reset(override)
                 return {
                     "made": True,

@@ -220,7 +220,9 @@ class Ruling5CutOffDrawsTests(ParityTestCase):
 
     def test_ruling_5_todays_single_call_is_read_as_before(self):
         # Today's path is not parity's: a single forecast that ended at its limit with a final answer is
-        # read as it always was, posted with parity off and kept unposted with parity on.
+        # read as it always was when it is posted, here with parity off. Kept unposted with parity on, it
+        # was read so too until Alex's answer 4 of 21 Dec 2026, evening: it is now dropped
+        # (tests/test_parity_evening_dec21.py).
         self.fakes.single_ending = {"finish_reason": "length", "output_tokens": 10000}
         self.fakes.single_answer = yes(64)
         [report] = self.forecast(self.parity_bot(on=False), [binary(1)])
@@ -230,7 +232,7 @@ class Ruling5CutOffDrawsTests(ParityTestCase):
         self.fakes.single_ending = {"finish_reason": "length", "output_tokens": 10000}
         self.fakes.single_answer = yes(64)
         self.forecast(self.parity_bot(max_usd="5.00"), [binary(1)])
-        self.assertEqual(self.notes()[90001]["old"]["forecast"], {"probability_yes": 0.64})
+        self.assertEqual(self.notes()[90001]["old"], {"made": False, "why": "CutOffAtLimit", "tries": 1})
 
 
 class Ruling5ReplyChecksTests(ParityTestCase):

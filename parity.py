@@ -150,8 +150,9 @@ for it in tests/test_parity_rulings_dec21.py):
    (metered_llm.MeteredLlm, whole_answers_only). The call's money stays
    booked. A dropped draw counts as a failed draw for the 3 of 5 rule, and
    the run's line names it by its error type only (CutOffAtLimit,
-   NoAnswerText). Today's single call, posted or kept unposted, is read as
-   it always was.
+   NoAnswerText). Today's single call, when it is the posted forecast, is
+   read as it always was. (Since answer 4 of that evening, below, the
+   unposted single forecast is held to this rule too.)
 6. The per-question cap stays 0.80, and room is always made in it for the
    unposted single forecast before draws 4 and 5: before either starts,
    the gate holds back that forecast's worst case as well, until it has
@@ -194,6 +195,24 @@ for it in tests/test_parity_rulings_dec21.py):
     template's report of a posted forecast is today's and still lists the
     forecasts it was made from, in the run's log file and never in a live
     run's console.
+
+Alex's answers of the evening of 21 Dec 2026, by their numbers in his list
+of 10 (the same file in the desk, under "Monday 21 Dec, evening"):
+
+3. (rule) "As built: post from the 1 or 2 read draws, with the single
+   forecast made in the room kept for it." (reading 3 and ruling 6 above)
+4. (rule) "Yes: drop a cut-off reply for the unposted single forecast too.
+   That question then has no pair." Its reply is held to ruling 5: one that
+   ended at its token limit, or that holds no answer text, is dropped. No
+   value from it is used, it never reaches the parsing, its money stays
+   booked, it is not tried again, and the sealed note's "old" holds no
+   forecast, only why, by the error's type (DROPPED_OLD), as when a limit
+   left it out. The run's line says so by that type (why_no_pair). The
+   posted forecast is not touched, nor today's single call when it is the
+   posted forecast (main.py, _parity_old_forecast; metered_llm.py,
+   whole_answers_from).
+5. (rule) "As built: parity stays stopped until the next UTC day." (ruling 8
+   above; raising the daily cap the same day does not start it again)
 """
 
 from __future__ import annotations
@@ -213,6 +232,7 @@ from typing import Any, Awaitable, Callable, Iterable, Mapping, Sequence
 from forecasting_tools import BinaryQuestion, MetaculusQuestion, MultipleChoiceQuestion, PredictedOptionList
 
 from guardrails import binary_bounds, guard_option_list, multiple_choice_floor
+from metered_llm import DROPPED_REPLIES
 from spend import (
     FORECAST_RUN_MODES,
     SHADOW_RUN_MODE,
@@ -1034,6 +1054,23 @@ def draws_line(question_id: Any, post_id: Any, text: str) -> str:
     they never show a probability or a draw's value."
     """
     return f"Parity: question {question_id} (post {post_id}): {text}"
+
+
+# The reasons, in the sealed note, of an unposted single forecast whose reply
+# was dropped whole (answer 4 of 21 Dec 2026, evening; main.py,
+# _parity_old_forecast): its error types.
+DROPPED_OLD = frozenset(kind.__name__ for kind in DROPPED_REPLIES)
+
+
+def why_no_pair(old: Mapping[str, Any] | None) -> str | None:
+    """
+    The run's line, after the IDs, for a question whose unposted single
+    forecast was dropped whole: by its error type only, so the question has
+    no pair. None otherwise.
+    """
+    if not old or old.get("made") or old.get("why") not in DROPPED_OLD:
+        return None
+    return f"the unposted single forecast was dropped ({old['why']}): this question has no pair"
 
 
 def why_fewer_draws(plan: Plan, run: DrawRun | None) -> str | None:

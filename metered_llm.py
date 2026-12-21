@@ -26,6 +26,14 @@ cut-off reasoning as an answer." Without it, forecasting-tools answers from a
 reply's reasoning text when its answer is empty: on 20 Dec 2026 four paid
 draws that ended at their limit were read that way (m,
 research/bot/PARITY_MEASURE_2026-12-20.md in the desk).
+
+The same holds for one model, in the code running now, named by
+whole_answers_from: parity's unposted single forecast names the model it asks
+(main.py, _parity_old_forecast). (rule) Alex's answer 4 of 21 Dec 2026,
+evening: "Yes: drop a cut-off reply for the unposted single forecast too.
+That question then has no pair." A reply dropped this way is never asked
+again: forecasting-tools' own second try (allowed_tries) is not made for it,
+while any other error keeps its tries.
 """
 
 from __future__ import annotations
@@ -39,6 +47,7 @@ from typing import Any, Callable
 
 import httpx
 import openai
+import tenacity
 from forecasting_tools import GeneralLlm
 
 from spend import (
@@ -86,6 +95,18 @@ class CutOffAtLimit(RuntimeError):
 
 class NoAnswerText(RuntimeError):
     """A reply holds no answer text, and its reasoning text is not read as one (MeteredLlm, whole_answers_only)."""
+
+
+# The errors of a reply dropped whole (whole_answers_only, whole_answers_from).
+DROPPED_REPLIES: tuple[type[RuntimeError], ...] = (CutOffAtLimit, NoAnswerText)
+
+
+def dropped_reply(error: BaseException) -> str | None:
+    """The type of a reply dropped whole, when it is this error or caused it (DROPPED_REPLIES); else None."""
+    for item in _chain(error):
+        if isinstance(item, DROPPED_REPLIES):
+            return type(item).__name__
+    return None
 
 
 def ended_at_limit(response: Any, max_tokens: int) -> bool:
@@ -160,6 +181,12 @@ def _prompt_text(prompt: Any) -> str:
 # single forecast under its own name (parity.py). Unset, nothing changes.
 booked_as: ContextVar[str | None] = ContextVar("booked_as", default=None)
 
+# The model whose replies, in the code running now, are dropped whole as for
+# whole_answers_only: parity's unposted single forecast sets it to the model
+# it asks (main.py, _parity_old_forecast). Its parsing is another model, so
+# it is read as before. Unset, nothing changes.
+whole_answers_from: ContextVar[Any] = ContextVar("whole_answers_from", default=None)
+
 
 class MeteredLlm(GeneralLlm):
     def __init__(
@@ -196,6 +223,10 @@ class MeteredLlm(GeneralLlm):
     def purpose(self) -> str:
         return booked_as.get() or self._purpose
 
+    def whole_answers_now(self) -> bool:
+        """Whether a reply of this model, asked now, is dropped when cut off or with no answer text."""
+        return self.whole_answers_only or whole_answers_from.get() is self
+
     def worst_case_for_prompt(self, prompt: Any) -> Decimal:
         prompt_tokens = estimate_tokens(_prompt_text(prompt)) + self.search_context_tokens
         return worst_case_call_cost(
@@ -210,6 +241,23 @@ class MeteredLlm(GeneralLlm):
             self.worst_case_for_prompt(full_prompt), self.model, self.purpose
         )
         return await super().invoke(prompt, system_prompt)
+
+    async def _invoke_with_request_cost_time_and_token_limits_and_retry(self, prompt: Any) -> Any:
+        if not self.whole_answers_now():
+            return await super()._invoke_with_request_cost_time_and_token_limits_and_retry(prompt)
+
+        # forecasting-tools' own tries, as RetryableModel._retry_according_to_model_allowed_tries sets
+        # them in forecasting-tools 0.3.5, with one change: a reply dropped whole is not asked again.
+        @tenacity.retry(
+            wait=tenacity.wait_random_exponential(exp_base=2, multiplier=10, min=5, max=60),
+            reraise=True,
+            stop=tenacity.stop_after_attempt(self.allowed_tries),
+            retry=tenacity.retry_if_not_exception_type(DROPPED_REPLIES),
+        )
+        async def a_try() -> Any:
+            return await self._mockable_direct_call_to_model(prompt)
+
+        return await a_try()
 
     async def _call_litellm(self, prompt: Any) -> Any:
         waits = list(self.retry_waits)
@@ -233,7 +281,7 @@ class MeteredLlm(GeneralLlm):
             self.meter.settle(reservation, usage_from_response(response))
             if self.watch is not None:
                 self.watch.note(self.model, self.purpose, is_empty_answer(response))
-            if self.whole_answers_only:
+            if self.whole_answers_now():
                 # Booked above at what it cost. The messages hold no model output.
                 if ended_at_limit(response, self.max_output_tokens):
                     raise CutOffAtLimit(
