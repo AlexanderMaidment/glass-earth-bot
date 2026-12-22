@@ -23,7 +23,7 @@ What glass-earth-bot learns from the questions it has forecast, once they resolv
 
 ## Calibration so far
 
-From the 155 resolved questions reported so far.
+From the 165 resolved questions reported so far.
 
 Yes/no questions, by our forecast of Yes. Each bin holds forecasts from its lower edge up to, not including, its upper edge; the last one includes 100%.
 
@@ -33,7 +33,7 @@ Yes/no questions, by our forecast of Yes. Each bin holds forecasts from its lowe
 | 10% to 20% | 8 | 16.4% | 25% |
 | 20% to 30% | 9 | 23.2% | 44.4% |
 | 30% to 40% | 7 | 34.6% | 28.6% |
-| 40% to 50% | 7 | 42.4% | 28.6% |
+| 40% to 50% | 8 | 42.1% | 37.5% |
 | 50% to 60% | 5 | 55.8% | 40% |
 | 60% to 70% | 4 | 62% | 50% |
 | 70% to 80% | 4 | 71.5% | 100% |
@@ -44,15 +44,38 @@ By question type:
 
 | Type | Count | Mean Brier | Mean log score | Mean above uniform |
 | --- | --- | --- | --- | --- |
-| Yes/no | 48 | 0.205 | -0.594 | 0.099 |
-| Multiple choice | 23 | n/a | -1.111 | 0.511 |
-| Numeric | 46 | n/a | -4.746 | 0.444 |
-| Discrete | 38 | n/a | -3.654 | 0.408 |
+| Yes/no | 49 | 0.208 | -0.601 | 0.092 |
+| Multiple choice | 24 | n/a | -1.124 | 0.476 |
+| Numeric | 51 | n/a | -4.801 | 0.409 |
+| Discrete | 41 | n/a | -3.721 | 0.456 |
 | Date | 0 | n/a | n/a | n/a |
 
 ## Mornings
 
 Newest first.
+
+### 22 December 2026
+
+10 newly resolved questions.
+
+| Question | Type | Outcome | Our forecast | Brier | Log score | Above uniform | Metaculus baseline | Metaculus peer |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| [Question 47030](https://www.metaculus.com/questions/46773/) | Yes/no | Yes | 40% Yes | 0.360 | -0.916 | -0.223 | -30.1 | -38.8 |
+| [Question 47055](https://www.metaculus.com/questions/46010/) | Discrete | 3.65 | 1.1% in the outcome's bin | n/a | -4.509 | 1.303 | 57.4 | -5.2 |
+| [Question 46246](https://www.metaculus.com/questions/46015/) | Numeric | 27.95 | 1.2% in the outcome's bin | n/a | -4.410 | 0.993 | 36.7 | 16.5 |
+| [Question 46234](https://www.metaculus.com/questions/46013/) | Numeric | 1.26 | 0.642% in the outcome's bin | n/a | -5.048 | 0.356 | 29.0 | 13.6 |
+| [Question 46228](https://www.metaculus.com/questions/46012/) | Numeric | 4.08 | 0.581% in the outcome's bin | n/a | -5.148 | 0.255 | 5.7 | 6.2 |
+| [Question 46222](https://www.metaculus.com/questions/46011/) | Numeric | 2.838 | 0.118% in the outcome's bin | n/a | -6.742 | -1.339 | -72.3 | -49.6 |
+| [Question 47168](https://www.metaculus.com/questions/46914/) | Discrete | 3.65 | 0.939% in the outcome's bin | n/a | -4.669 | 1.144 | 53.6 | 8.1 |
+| [Question 47077](https://www.metaculus.com/questions/46819/) | Numeric | 370.0 | 0.555% in the outcome's bin | n/a | -5.194 | 0.209 | 8.6 | -7.1 |
+| [Question 47087](https://www.metaculus.com/questions/46829/) | Multiple choice | option 2 of 3 | 24% on the outcome | n/a | -1.427 | -0.329 | -28.2 | 12.6 |
+| [Question 47293](https://www.metaculus.com/questions/47042/) | Discrete | 85.6 | 1.1% in the outcome's bin | n/a | -4.553 | 0.751 | 37.2 | -1.5 |
+
+Worst misses:
+
+1. [Question 46222](https://www.metaculus.com/questions/46011/): 0.118% in the outcome's bin, outcome 2.838, log score -6.742. Cause: The forecast likely understated the chance of a sharp Nasdaq relative rally, concentrating too much probability near zero.
+2. [Question 47087](https://www.metaculus.com/questions/46829/): 24% on the outcome, outcome option 2 of 3, log score -1.427. Cause: It overestimated the chance that a site amendment would delay the decision and underestimated the risk of another CRL from unresolved manufacturing and inspection issues.
+3. [Question 47030](https://www.metaculus.com/questions/46773/): 40% Yes, outcome Yes, log score -0.916. Cause: The forecast over-weighted cautious tracking and the competing film’s IMAX impact, while underestimating the exceptional demand signaled by presales and industry projections.
 
 ### 21 December 2026
 
