@@ -13,6 +13,15 @@ the fingerprint, then add a line at the top of the list:
 A model chosen by a repository variable is a setting, not code: log a change
 of one here by hand. Earlier changes are in the git history and LESSONS.md.
 
+- 2026-12-24 (fingerprint 0c0c5a95aced): Two settings, no code. Parity for
+  numeric and discrete questions is on (GLASS_EARTH_PARITY_NUMERIC is true,
+  from 23 December, 21:20 UTC), and parity's forecasts, for every question
+  type it takes, now come from Claude Opus 5.6 (GLASS_EARTH_PARITY_MODEL),
+  not Opus 5.5. Why: on 60 past number questions with known outcomes, the
+  two together scored better than the single forecast. Yes/no and multiple
+  choice questions have had parity since 21 December. Today's single
+  forecast is still made by Opus 5.5, and is posted when too few of the
+  five can be read. No prompt changed.
 - 2026-12-22 (fingerprint 0c0c5a95aced): How P2 reads a numeric answer, for
   parity's numeric draws and for P2 itself, both off by default. An answer
   with no line for an open bound, or whose chance beyond a bound contradicts
