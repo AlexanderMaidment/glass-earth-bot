@@ -23,16 +23,16 @@ What glass-earth-bot learns from the questions it has forecast, once they resolv
 
 ## Calibration so far
 
-From the 165 resolved questions reported so far.
+From the 170 resolved questions reported so far.
 
 Yes/no questions, by our forecast of Yes. Each bin holds forecasts from its lower edge up to, not including, its upper edge; the last one includes 100%.
 
 | Forecast of Yes | Count | Mean forecast | Observed frequency of Yes |
 | --- | --- | --- | --- |
-| 0% to 10% | 1 | 3% | 0% |
+| 0% to 10% | 2 | 2.5% | 0% |
 | 10% to 20% | 8 | 16.4% | 25% |
 | 20% to 30% | 9 | 23.2% | 44.4% |
-| 30% to 40% | 7 | 34.6% | 28.6% |
+| 30% to 40% | 8 | 34.2% | 37.5% |
 | 40% to 50% | 8 | 42.1% | 37.5% |
 | 50% to 60% | 5 | 55.8% | 40% |
 | 60% to 70% | 4 | 62% | 50% |
@@ -44,15 +44,31 @@ By question type:
 
 | Type | Count | Mean Brier | Mean log score | Mean above uniform |
 | --- | --- | --- | --- | --- |
-| Yes/no | 49 | 0.208 | -0.601 | 0.092 |
-| Multiple choice | 24 | n/a | -1.124 | 0.476 |
-| Numeric | 51 | n/a | -4.801 | 0.409 |
-| Discrete | 41 | n/a | -3.721 | 0.456 |
+| Yes/no | 51 | 0.209 | -0.600 | 0.093 |
+| Multiple choice | 25 | n/a | -1.144 | 0.457 |
+| Numeric | 52 | n/a | -4.790 | 0.424 |
+| Discrete | 42 | n/a | -3.732 | 0.475 |
 | Date | 0 | n/a | n/a | n/a |
 
 ## Mornings
 
 Newest first.
+
+### 23 December 2026
+
+5 newly resolved questions.
+
+| Question | Type | Outcome | Our forecast | Brier | Log score | Above uniform | Metaculus baseline | Metaculus peer |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| [Question 47012](https://www.metaculus.com/questions/46755/) | Numeric | 78001145.0 | 1.4% in the outcome's bin | n/a | -4.238 | 1.165 | 54.7 | 6.0 |
+| [Question 46240](https://www.metaculus.com/questions/46014/) | Discrete | 4.98 | 1.6% in the outcome's bin | n/a | -4.160 | 1.244 | 63.2 | 9.9 |
+| [Question 47075](https://www.metaculus.com/questions/46817/) | Yes/no | Yes | 32% Yes | 0.462 | -1.139 | -0.446 | -60.2 | -35.4 |
+| [Question 47076](https://www.metaculus.com/questions/46818/) | Multiple choice | option 4 of 5 | 20% on the outcome | n/a | -1.609 | 0.000 | 0.0 | 70.1 |
+| [Question 47089](https://www.metaculus.com/questions/46831/) | Yes/no | No | 2% Yes | 0.000 | -0.020 | 0.673 | 91.3 | 12.5 |
+
+Worst misses:
+
+1. [Question 47075](https://www.metaculus.com/questions/46817/): 32% Yes, outcome Yes, log score -1.139. Cause: It over-weighted a temporary price stall and crude linked floor, underestimating how seasonal weakness and continued declines could push prices below the threshold.
 
 ### 22 December 2026
 

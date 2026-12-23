@@ -479,6 +479,19 @@
     47087,
     47030
    ]
+  },
+  "2026-12-23": {
+   "notes": [],
+   "questions": [
+    47012,
+    46240,
+    47075,
+    47076,
+    47089
+   ],
+   "worst": [
+    47075
+   ]
   }
  },
  "questions": {
@@ -897,6 +910,28 @@
    "question_id": 46239,
    "reported_on": "2026-12-08",
    "resolved_at_utc": "2026-12-07T22:22:00Z",
+   "score_note": null,
+   "type": "discrete"
+  },
+  "46240": {
+   "above_uniform": 1.2438663679876107,
+   "brier": null,
+   "cause": null,
+   "closed_at_utc": "2026-12-07T04:00:00Z",
+   "forecast_recorded_at_utc": "2026-12-06T20:52:58Z",
+   "forecast_source": "ledger",
+   "forecast_text": "1.6% in the outcome's bin",
+   "log_score": -4.159811514218252,
+   "metaculus_baseline_score": 63.22802639514355,
+   "metaculus_peer_score": 9.89005583200769,
+   "outcome": "4.98",
+   "outcome_text": "4.98",
+   "post_id": 46014,
+   "probability_on_outcome": 0.015610499999999972,
+   "probability_yes": null,
+   "question_id": 46240,
+   "reported_on": "2026-12-23",
+   "resolved_at_utc": "2026-12-22T14:42:00Z",
    "score_note": null,
    "type": "discrete"
   },
@@ -2858,6 +2893,28 @@
    "score_note": null,
    "type": "numeric"
   },
+  "47012": {
+   "above_uniform": 1.165405211176675,
+   "brier": null,
+   "cause": null,
+   "closed_at_utc": "2026-11-26T18:00:00Z",
+   "forecast_recorded_at_utc": "2026-11-26T15:11:02Z",
+   "forecast_source": "ledger",
+   "forecast_text": "1.4% in the outcome's bin",
+   "log_score": -4.238272671029188,
+   "metaculus_baseline_score": 54.694831679707846,
+   "metaculus_peer_score": 5.982737438030435,
+   "outcome": "78001145.0",
+   "outcome_text": "78001145.0",
+   "post_id": 46755,
+   "probability_on_outcome": 0.01443249999999996,
+   "probability_yes": null,
+   "question_id": 47012,
+   "reported_on": "2026-12-23",
+   "resolved_at_utc": "2026-12-22T18:39:00Z",
+   "score_note": null,
+   "type": "numeric"
+  },
   "47026": {
    "above_uniform": 0.18232155679395456,
    "brier": 0.16000000000000003,
@@ -3078,6 +3135,50 @@
    "score_note": null,
    "type": "numeric"
   },
+  "47075": {
+   "above_uniform": -0.44628710262841953,
+   "brier": 0.4623999999999999,
+   "cause": "It over-weighted a temporary price stall and crude linked floor, underestimating how seasonal weakness and continued declines could push prices below the threshold.",
+   "closed_at_utc": "2026-12-04T15:00:00Z",
+   "forecast_recorded_at_utc": "2026-12-04T12:11:42Z",
+   "forecast_source": "ledger",
+   "forecast_text": "32% Yes",
+   "log_score": -1.1394342831883648,
+   "metaculus_baseline_score": -60.19693692342779,
+   "metaculus_peer_score": -35.38212838908419,
+   "outcome": "yes",
+   "outcome_text": "Yes",
+   "post_id": 46817,
+   "probability_on_outcome": 0.32,
+   "probability_yes": 0.32,
+   "question_id": 47075,
+   "reported_on": "2026-12-23",
+   "resolved_at_utc": "2026-12-22T18:48:00Z",
+   "score_note": null,
+   "type": "binary"
+  },
+  "47076": {
+   "above_uniform": 0.0,
+   "brier": null,
+   "cause": null,
+   "closed_at_utc": "2026-12-05T06:00:00Z",
+   "forecast_recorded_at_utc": "2026-12-05T03:11:22Z",
+   "forecast_source": "ledger",
+   "forecast_text": "20% on the outcome",
+   "log_score": -1.6094379124341003,
+   "metaculus_baseline_score": 0.0,
+   "metaculus_peer_score": 70.06085498878036,
+   "outcome": null,
+   "outcome_text": "option 4 of 5",
+   "post_id": 46818,
+   "probability_on_outcome": 0.2,
+   "probability_yes": null,
+   "question_id": 47076,
+   "reported_on": "2026-12-23",
+   "resolved_at_utc": "2026-12-22T18:46:00Z",
+   "score_note": null,
+   "type": "multiple_choice"
+  },
   "47077": {
    "above_uniform": 0.2091824222635621,
    "brier": null,
@@ -3121,6 +3222,28 @@
    "resolved_at_utc": "2026-12-21T17:41:00Z",
    "score_note": null,
    "type": "multiple_choice"
+  },
+  "47089": {
+   "above_uniform": 0.6729444732424258,
+   "brier": 0.0004,
+   "cause": null,
+   "closed_at_utc": "2026-12-09T12:00:00Z",
+   "forecast_recorded_at_utc": "2026-12-09T09:10:43Z",
+   "forecast_source": "ledger",
+   "forecast_text": "2% Yes",
+   "log_score": -0.020202707317519466,
+   "metaculus_baseline_score": 91.29907699774857,
+   "metaculus_peer_score": 12.515728086944707,
+   "outcome": "no",
+   "outcome_text": "No",
+   "post_id": 46831,
+   "probability_on_outcome": 0.98,
+   "probability_yes": 0.02,
+   "question_id": 47089,
+   "reported_on": "2026-12-23",
+   "resolved_at_utc": "2026-12-22T18:46:00Z",
+   "score_note": null,
+   "type": "binary"
   },
   "47094": {
    "above_uniform": -0.7339691750802005,
