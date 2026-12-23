@@ -17,10 +17,11 @@ Two guards on every call (L4):
   a row from one model (EMPTY_ANSWER_ALERT_AFTER) raise the bot's alert; an
   answer with text starts the count again.
 
-One more, for a model built with whole_answers_only (parity's draws, and no
-other model): a reply that ended at its output limit, or that holds no answer
-text, is an error (CutOffAtLimit, NoAnswerText), raised after the call is
-booked, so its money stays booked and nothing of the reply is read. (rule)
+One more, for a model built with whole_answers_only (parity's draws, and since
+24 Dec 2026 the models of today's single call, below): a reply that ended at
+its output limit, or that holds no answer text, is an error (CutOffAtLimit,
+NoAnswerText), raised after the call is booked, so its money stays booked and
+nothing of the reply is read. (rule)
 Alex's ruling 5 of 21 Dec 2026: "Drop draws that end at the limit. Never read
 cut-off reasoning as an answer." Without it, forecasting-tools answers from a
 reply's reasoning text when its answer is empty: on 20 Dec 2026 four paid
@@ -35,15 +36,23 @@ That question then has no pair." A reply dropped this way is never asked
 again: forecasting-tools' own second try (allowed_tries) is not made for it,
 while any other error keeps its tries.
 
-A third, for a model built with whole_answers_only and no other call (so not
-the unposted single forecast's): a reply that was refused or that ended in an
-error is an error too (RefusedReply), whatever text it holds, raised after
-the call is booked. (rule) Alex, 22 Dec 2026: "For parity's draws, also drop
-a reply whose finish reason is content_filter, refusal or error, even if it
-holds text. Keep its cost booked." Anthropic's models can end a reply with
-the stop reason "refusal" partway through, as HTTP 200, and it is billed.
-finish_reasons and refused_or_errored say how a reply ended and where that is
-read from.
+A third, for a model built with whole_answers_only: a reply that was refused
+or that ended in an error is an error too (RefusedReply), whatever text it
+holds, raised after the call is booked. (rule) Alex, 22 Dec 2026: "For
+parity's draws, also drop a reply whose finish reason is content_filter,
+refusal or error, even if it holds text. Keep its cost booked." Anthropic's
+models can end a reply with the stop reason "refusal" partway through, as
+HTTP 200, and it is billed. finish_reasons and refused_or_errored say how a
+reply ended and where that is read from.
+
+Today's single call is held to both since 24 Dec 2026: its models (the
+forecasters and the fallback forecaster, main.py) are built with
+whole_answers_only. (rule) Alex, 24 Dec 2026: "a refused, errored or cut-off
+reply is a failed try, never a forecast." Such a reply is not asked again
+here: the bot's next try is made (main.py, _make_prediction_with), and the
+fallback forecaster's after that. The unposted single forecast uses the same
+models: a refused or errored reply is a failed try there too, while a cut-off
+one, or one with no answer text, still ends it (answer 4, above).
 """
 
 from __future__ import annotations

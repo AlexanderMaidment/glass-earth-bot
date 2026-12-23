@@ -175,9 +175,10 @@ for it in tests/test_parity_rulings_dec21.py):
    (metered_llm.MeteredLlm, whole_answers_only). The call's money stays
    booked. A dropped draw counts as a failed draw for the 3 of 5 rule, and
    the run's line names it by its error type only (CutOffAtLimit,
-   NoAnswerText). Today's single call, when it is the posted forecast, is
-   read as it always was. (Since answer 4 of that evening, below, the
-   unposted single forecast is held to this rule too.)
+   NoAnswerText). Since answer 4 of that evening, below, the unposted
+   single forecast is held to this rule too, and since 24 Dec 2026 so is
+   today's single call when it is the posted forecast: such a reply is a
+   failed try there, and the next one is made (metered_llm.py).
 6. The per-question cap stays 0.80, and room is always made in it for the
    unposted single forecast before draws 4 and 5: before either starts,
    the gate holds back that forecast's worst case as well, until it has
@@ -233,9 +234,8 @@ of 10 (the same file in the desk, under "Monday 21 Dec, evening"):
    booked, it is not tried again, and the sealed note's "old" holds no
    forecast, only why, by the error's type (DROPPED_OLD), as when a limit
    left it out. The run's line says so by that type (why_no_pair). The
-   posted forecast is not touched, nor today's single call when it is the
-   posted forecast (main.py, _parity_old_forecast; metered_llm.py,
-   whole_answers_from).
+   posted forecast is not touched (main.py, _parity_old_forecast;
+   metered_llm.py, whole_answers_from).
 5. (rule) "As built: parity stays stopped until the next UTC day." (ruling 8
    above; raising the daily cap the same day does not start it again)
 6. (rule) "A higher cap for high-value questions only: 1.60 USD, so the pair
