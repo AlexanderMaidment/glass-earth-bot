@@ -209,24 +209,24 @@ class Ruling5CutOffDrawsTests(ParityTestCase):
         self.assertEqual([d["outcome"] for d in note["draws"]], ["ok", "ok", "failed", "ok", "ok"])
         self.assertEqual(note["posted"]["forecast"], {"probabilities": [0.5, 0.3, 0.2]})
 
-    def test_ruling_5_only_the_draws_model_drops_such_replies(self):
+    def test_ruling_5_only_the_models_that_forecast_drop_such_replies(self):
+        # The draws' model, and since 24 Dec 2026 today's own forecasters too (tests/test_refused_replies.py).
         bot = self.parity_bot()
         self.assertTrue(bot._parity_llm.whole_answers_only)
-        others = [bot.get_llm(name, "llm") for name in ("forecaster_default", "forecaster_high_value", "researcher", "parser")]
-        others += [bot._fallback_llm, bot._degraded_researcher]
+        others = [bot.get_llm(name, "llm") for name in ("researcher", "parser", "summarizer")]
+        others += [bot._degraded_researcher]
         for llm in others:
             if llm is not None:
                 self.assertFalse(llm.whole_answers_only, llm.model)
 
-    def test_ruling_5_todays_single_call_is_read_as_before(self):
-        # Today's path is not parity's: a single forecast that ended at its limit with a final answer is
-        # read as it always was when it is posted, here with parity off. Kept unposted with parity on, it
-        # was read so too until Alex's answer 4 of 21 Dec 2026, evening: it is now dropped
-        # (tests/test_parity_evening_dec21.py).
+    def test_ruling_5_todays_single_call_is_held_to_it_too(self):
+        # A single forecast that ended at its limit with a final answer was read as before until 24 Dec
+        # 2026 when it is posted, here with parity off, and until Alex's answer 4 of 21 Dec 2026, evening,
+        # when it is not (tests/test_parity_evening_dec21.py). Now each such reply is a failed try.
         self.fakes.single_ending = {"finish_reason": "length", "output_tokens": 10000}
         self.fakes.single_answer = yes(64)
         [report] = self.forecast(self.parity_bot(on=False), [binary(1)])
-        self.assertEqual(report.prediction, 0.64)
+        self.assertIsInstance(report, BaseException)
         self.tearDown()
         self.setUp()
         self.fakes.single_ending = {"finish_reason": "length", "output_tokens": 10000}

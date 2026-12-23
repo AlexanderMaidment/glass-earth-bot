@@ -141,22 +141,28 @@ class Answer4CutOffSingleForecastTests(ParityTestCase):
         [comment] = self.metaculus.comments()
         self.assertNotIn("64.64", comment["text"])
 
-    def test_answer_4_the_fall_back_single_call_is_posted_and_read_as_it_always_was(self):
-        # Every draw fails, so today's single call is the posted forecast: one that ended at its limit
-        # with a final answer is read as before, posted, and is no unposted single forecast.
+    def test_answer_4_the_fall_back_single_call_is_never_a_cut_off_reply_either(self):
+        # Every draw fails, so today's single call is the forecast to post. Since 24 Dec 2026 a reply of
+        # it that ended at its limit is a failed try, whatever it holds: here all three tries are cut off
+        # (today's model twice, then the fallback forecaster), so nothing is posted.
         answers = {n: RuntimeError("SYNTHETIC outage") for n in range(1, 9)}
         self.fakes.costs = {**COSTS, "draw": "0.01"}
-        _, report, note, lines, _ = self.run_question({"finish_reason": "length"}, answers=answers, max_usd="5.00")
-        self.assertEqual((report.prediction, note["posted"]["source"]), (0.6464, "single call"))
-        self.assertEqual(note["old"], {"made": False, "why": "the posted forecast is today's single call"})
-        self.assertEqual(self.calls_by_purpose()["forecaster"], 1)
-        self.assertNotIn("no pair", " ".join(lines))
+        self.fakes.draw_answers, self.fakes.single_answer = answers, CUT
+        self.fakes.single_ending = {"finish_reason": "length"}
+        bot = self.parity_bot(max_usd="5.00")
+        [report] = self.forecast(bot, [binary(1)])
+        self.assertIsInstance(report, BaseException)
+        self.assertEqual(self.notes(), {})
+        purposes = self.calls_by_purpose()
+        self.assertEqual((purposes["forecaster"], purposes["forecaster_fallback"]), (2, 1))
+        self.assertEqual(bot.alerts.counts()["question_failed"], 1)
 
-    def test_answer_4_with_parity_off_todays_single_call_is_read_as_it_always_was(self):
+    def test_answer_4_with_parity_off_todays_single_call_is_never_a_cut_off_reply_either(self):
         self.fakes.single_answer = CUT
         self.fakes.single_ending = {"finish_reason": "length", "output_tokens": 10000}
         [report] = self.forecast(self.parity_bot(on=False), [binary(1)])
-        self.assertEqual(report.prediction, 0.6464)
+        self.assertIsInstance(report, BaseException)
+        self.assertEqual(len(self.fakes.of("forecast")), 3)
 
     def test_answer_4_a_failed_call_of_it_keeps_todays_tries(self):
         # Not a reply dropped whole: an error with no reply is tried again as today (the model's second
@@ -224,12 +230,13 @@ class Answer4ReplyGuardTests(ParityTestCase):
         self.assertEqual(len(self.fakes.of("forecast")), 2)
 
     def test_answer_4_only_the_model_named_is_held_to_it(self):
-        # Another model named: this one reads its cut-off reply as before.
-        _, go = self.llm_and_call(ending={"finish_reason": "length"}, named=False)
+        # The forecaster named: the parser reads its own cut-off reply as before.
+        _, go = self.llm_and_call(ending={"finish_reason": "length"}, other=True)
         self.assertIn("Probability", run_virtual(go(), self.loop))
-        # Unset: as before too.
+        # Unset: as before too. (The forecaster is held to it named or not since 24 Dec 2026, by whole_answers_only.)
         bot = self.parity_bot(on=False)
-        self.assertFalse(bot.get_llm("forecaster_default", "llm").whole_answers_now())
+        self.assertFalse(bot.get_llm("parser", "llm").whole_answers_now())
+        self.assertTrue(bot.get_llm("forecaster_default", "llm").whole_answers_now())
 
     def test_answer_4_dropped_reply_finds_the_type_in_what_caused_an_error(self):
         try:

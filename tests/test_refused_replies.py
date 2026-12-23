@@ -1,7 +1,8 @@
 """
 Parity's draws drop a reply that was refused or that ended in an error, even
-when it holds text (metered_llm.RefusedReply; Alex, 22 Dec 2026). Today's
-single call and the unposted single forecast read such a reply as before.
+when it holds text (metered_llm.RefusedReply; Alex, 22 Dec 2026). So does
+today's single call, since 24 Dec 2026 (SingleCallTests): there a refused, an
+errored or a cut-off reply is a failed try, and never a forecast.
 
 The replies are OpenRouter-shaped JSON put through litellm's own conversion
 (OpenrouterConfig.transform_response), so what the bot sees is what litellm
@@ -30,6 +31,7 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.openrouter.chat.transformation import OpenrouterConfig
 from litellm.types.utils import ModelResponse
 
+import main
 import metered_llm
 import parity
 import parity_fakes
@@ -146,6 +148,8 @@ class RefusedCase(ParityTestCase):
         # How a reply ends, by a draw's number, and for every call of today's forecast.
         self.draw_raw: dict[int, dict[str, Any]] = {}
         self.single_raw: dict[str, Any] | None = None
+        # The same for one call of today's forecast by its number, the fallback forecaster's calls counted too.
+        self.single_raws: dict[int, dict[str, Any]] = {}
         self.fakes.costs = {
             "research": "0.08", "summary": "0.0003", "draw": "0.05", "parser": "0.0002", "forecast": "0.04"
         }
@@ -156,15 +160,20 @@ class RefusedCase(ParityTestCase):
     async def acompletion(self, messages: list[dict[str, Any]], **kwargs: Any) -> Any:
         response = await self.fakes.acompletion(messages, **kwargs)
         kind, number = parity_fakes._call.get()
-        ending = self.draw_raw.get(number) if kind == "draw" else self.single_raw if kind == "forecast" else None
+        ending = None
+        if kind == "draw":
+            ending = self.draw_raw.get(number)
+        elif kind == "forecast":
+            ending = self.single_raws.get(number, self.single_raw)
         if ending is None:
             return response
         ending = dict(ending)
         text = ending.pop("text", response.choices[0].message.content)
         usage = response.usage
+        written = ending.pop("written", usage.completion_tokens)
         return converted(
             raw_reply(
-                text, cost=float(self.fakes.costs[kind]), prompt=usage.prompt_tokens, written=usage.completion_tokens, **ending
+                text, cost=float(self.fakes.costs[kind]), prompt=usage.prompt_tokens, written=written, **ending
             ),
             kwargs["model"],
         )
@@ -302,25 +311,138 @@ class DrawTests(RefusedCase):
         for mark in ("MARKTEXT", "37.37", "MARKREFUSAL", "MARKERROR"):
             self.assertNotIn(mark, text)
 
-    def test_the_unposted_single_forecast_and_the_posted_one_read_such_a_reply_as_before(self):
+
+# Every way today's single call can end without a forecast (Alex, 24 Dec 2026), each with text a parser could read.
+DRAFT = "SYNTHETIC draft. Probability: 37.37%"
+CUT = {"finish_reason": "length", "native_finish_reason": "max_tokens"}
+AT_LIMIT = {"written": main.FORECASTER_MAX_TOKENS}
+SINGLE_ENDINGS = (
+    ("RefusedReply", CONTENT_FILTER), ("RefusedReply", NATIVE_ONLY), ("RefusedReply", MESSAGE_REFUSAL),
+    ("RefusedReply", ERROR), ("RefusedReply", CHOICE_ERROR), ("CutOffAtLimit", CUT), ("CutOffAtLimit", AT_LIMIT),
+)
+
+
+class SingleCallTests(RefusedCase):
+    """
+    (rule) Alex, 24 Dec 2026: "a refused, errored or cut-off reply is a failed
+    try, never a forecast", for today's single call.
+    """
+
+    def single_lines(self) -> list[dict[str, Any]]:
+        """The spend lines of today's forecast calls, their parsing left out."""
+        names = ("forecaster", "forecaster_fallback", parity.OLD_FORECAST_PURPOSE)
+        return [l for l in self.spend() if l.get("purpose") in names and l["model"] != "openai/gpt-6-luna"]
+
+    def off(self, question: Any = None, **bot: Any) -> tuple[Any, Any]:
+        """The bot with parity off, so today's path alone, and what it made of one question."""
+        shutil.rmtree("forecasts", ignore_errors=True)
+        self.fakes.counts.clear()
+        self.fakes.requests.clear()
+        made = self.parity_bot(on=False, **bot)
+        [report] = self.forecast(made, [question or binary(1)])
+        return made, report
+
+    def test_each_such_reply_is_a_failed_try_and_the_next_one_is_the_forecast(self):
+        for name, ending in SINGLE_ENDINGS:
+            with self.subTest(ending=ending):
+                self.single_raws = {1: {**ending, "text": DRAFT}}
+                bot, report = self.off()
+                self.assertEqual(report.prediction, 0.64)
+                self.assertEqual([r["model"] for r in self.fakes.of("forecast")], [OPUS] * 2)
+                # Both booked at what they cost; only the second one is parsed; the research is made once.
+                self.assertEqual([(l["outcome"], l["cost_usd"]) for l in self.single_lines()], [("ok", "0.04")] * 2)
+                self.assertFalse([r for r in self.fakes.of("parser") if "37.37" in r["prompt"]])
+                self.assertEqual(len(self.fakes.of("research")), 1)
+                self.assertEqual(bot.alerts.counts(), {"retry_used": 1})
+                self.assertIn(name, bot.alerts.alerts[0].detail)
+                self.assertNotIn("37.37", report.explanation)
+
+    def test_two_such_replies_go_to_the_fallback_forecaster(self):
+        for _, ending in SINGLE_ENDINGS:
+            with self.subTest(ending=ending):
+                self.single_raws = {n: {**ending, "text": DRAFT} for n in (1, 2)}
+                bot, report = self.off()
+                self.assertEqual(report.prediction, 0.64)
+                self.assertEqual([r["model"] for r in self.fakes.of("forecast")], [OPUS, OPUS, bot.fallback_forecaster])
+                self.assertEqual(bot.alerts.counts(), {"retry_used": 2, "fallback_forecaster": 1})
+                self.assertIn("the fallback forecaster", report.explanation)
+
+    def test_when_every_try_ends_so_there_is_no_forecast_and_an_alert_says_so(self):
+        for _, ending in SINGLE_ENDINGS:
+            with self.subTest(ending=ending):
+                self.single_raw = {**ending, "text": DRAFT}
+                bot, report = self.off()
+                self.assertIsInstance(report, BaseException)
+                self.assertEqual(len(self.fakes.of("forecast")), 3)
+                self.assertEqual(len(self.single_lines()), 3)
+                self.assertEqual(bot.alerts.counts()["question_failed"], 1)
+                self.assertEqual(self.read_jsonl("forecasts/dry_run/ledger.jsonl"), [])
+
+    def test_it_holds_for_every_question_type(self):
+        self.fakes.single_answer = None
+        for question in (binary(1), parity_fakes.choice(1), parity_fakes.numeric_q(1), parity_fakes.discrete_q(1)):
+            with self.subTest(question=type(question).__name__):
+                # Its text is a whole answer of the question's type, so only how it ended stops it.
+                self.single_raws = {1: dict(CONTENT_FILTER)}
+                bot, report = self.off(question)
+                self.assertEqual(len(self.fakes.of("forecast")), 2)
+                self.assertEqual(bot.alerts.counts(), {"retry_used": 1})
+                self.assertNotIsInstance(report, BaseException)
+
+    def test_it_holds_for_every_model_that_makes_todays_forecast_and_for_no_other(self):
+        bot = self.parity_bot(on=False)
+        for llm in (
+            bot.get_llm("default", "llm"), bot.get_llm("forecaster_default", "llm"),
+            bot.get_llm("forecaster_high_value", "llm"), bot._fallback_llm,
+        ):
+            self.assertTrue(llm.whole_answers_only, llm.model)
+        for llm in (
+            bot.get_llm("researcher", "llm"), bot.get_llm("parser", "llm"), bot.get_llm("summarizer", "llm"),
+            bot._degraded_researcher,
+        ):
+            self.assertFalse(llm.whole_answers_only, llm.model)
+
+    def test_nothing_of_such_a_reply_reaches_the_log_or_an_alert(self):
+        self.single_raws = {
+            1: {**CONTENT_FILTER, "text": "MARKTEXT Probability: 37.37%", "refusal": "MARKREFUSAL"},
+            2: {**ERROR, "text": "MARKTEXT Probability: 37.37%", "error": {"code": 502, "message": "MARKERROR"}},
+        }
+        with self.assertLogs(level="DEBUG") as logged:
+            bot, report = self.off()
+        text = "\n".join(r.getMessage() + str(r.exc_info or "") for r in logged.records)
+        text += " ".join(str(a) for a in bot.alerts.alerts) + report.explanation
+        for mark in ("MARKTEXT", "37.37", "MARKREFUSAL", "MARKERROR"):
+            self.assertNotIn(mark, text)
+
+    def test_with_parity_on_the_unposted_forecast_is_tried_again_after_a_refusal(self):
+        # As today's path now does. A cut-off one is still dropped with no other try (answer 4 of 21 Dec 2026).
         for ending in (CONTENT_FILTER, NATIVE_ONLY, ERROR):
             with self.subTest(ending=ending):
                 shutil.rmtree("forecasts", ignore_errors=True)
                 self.fakes.counts.clear()
-                self.single_raw = dict(ending)
+                self.fakes.requests.clear()
+                self.single_raws = {1: {**ending, "text": DRAFT}}
                 _, report, note, _ = self.run_one()
-                self.assertEqual((note["old"]["made"], note["old"]["forecast"]), (True, {"probability_yes": 0.64}))
-                self.assertEqual(report.prediction, 0.3)
-                # Parity off: today's single call.
-                before = self.fakes.counts["forecast"]
-                _, report, note, _ = self.run_one_off()
-                self.assertEqual((note, report.prediction, self.fakes.counts["forecast"] - before), (None, 0.64, 1))
-
-    def run_one_off(self) -> tuple[Any, Any, dict[str, Any] | None, list[str]]:
+                self.assertEqual((note["old"]["made"], note["old"]["tries"]), (True, 2))
+                self.assertEqual(note["old"]["forecast"], {"probability_yes": 0.64})
+                self.assertEqual((report.prediction, len(self.fakes.of("forecast"))), (0.3, 2))
         shutil.rmtree("forecasts", ignore_errors=True)
-        bot = self.parity_bot(on=False)
-        [report] = self.forecast(bot, [binary(1)])
-        return bot, report, self.notes().get(90001), []
+        self.fakes.counts.clear()
+        self.single_raws = {1: {**CUT, "text": DRAFT}}
+        _, _, note, _ = self.run_one()
+        self.assertEqual(note["old"], {"made": False, "why": "CutOffAtLimit", "tries": 1})
+
+    @NEEDS_NUMERIC
+    def test_a_numeric_question_whose_draws_fail_never_posts_a_refused_single_forecast(self):
+        # Every draw is refused, and so is the first single forecast, though its text is a whole answer.
+        self.set_env(**{parity.NUMERIC_ENV: "true"})
+        self.fakes.draw_answers, self.fakes.single_answer = {}, None
+        self.draw_raw = {n: dict(CONTENT_FILTER) for n in range(1, 9)}
+        self.single_raws = {1: dict(NATIVE_ONLY)}
+        bot, _, note, _ = self.run_one(parity_fakes.numeric_q(1))
+        self.assertEqual((note["draws_read"], note["posted"]["source"]), (0, "single call"))
+        self.assertEqual(len(self.fakes.of("forecast")), 2)
+        self.assertEqual(bot.alerts.counts().get("retry_used"), 1)
 
 
 def on_requests(case: RefusedCase) -> list[dict[str, Any]]:

@@ -1227,6 +1227,8 @@ class GlassEarthBot(ForecastBot):
                 allowed_tries=2,
                 watch=self.answer_watch,
                 retry_waits=retry_waits,
+                # Held to the same rule as the models it stands in for (_metered_llms).
+                whole_answers_only=True,
             )
             if self.fallback_forecaster is not None
             else None
@@ -1376,6 +1378,9 @@ class GlassEarthBot(ForecastBot):
         meter: SpendMeter, watch: AnswerWatch | None = None, retry_waits: tuple[float, ...] = ()
     ) -> dict[str, str | GeneralLlm | None]:
         def forecaster(model: str, purpose: str) -> MeteredLlm:
+            # A refused, errored or cut-off reply is a failed try, never a
+            # forecast (whole_answers_only: Alex, 24 Dec 2026, metered_llm.py).
+            # The next try is then the bot's own (_make_prediction_with).
             return MeteredLlm(
                 model,
                 purpose=purpose,
@@ -1385,6 +1390,7 @@ class GlassEarthBot(ForecastBot):
                 allowed_tries=2,
                 watch=watch,
                 retry_waits=retry_waits,
+                whole_answers_only=True,
             )
 
         default = forecaster(DEFAULT_FORECASTER, "forecaster")
@@ -1527,7 +1533,8 @@ class GlassEarthBot(ForecastBot):
     ) -> ReasonedPrediction[PredictionTypes]:
         """
         One forecast of the ensemble, on research already paid for. A try
-        that fails (the model errors, returns nothing, its answer cannot be
+        that fails (the model errors, returns nothing, its reply was refused,
+        ended in an error or was cut off at its limit, its answer cannot be
         read, or it gives every option the same probability) is tried
         again on the same research, MAIN_FORECAST_ATTEMPTS times in all, then
         once by the fallback forecaster, and each failed try is an alert.
@@ -2545,8 +2552,10 @@ class GlassEarthBot(ForecastBot):
         or that holds no answer text, is dropped. No value from it is used,
         it never reaches the parsing, its money stays booked, it is not tried
         again, and the note holds no forecast but why, by the error's type
-        (CutOffAtLimit, NoAnswerText). Its parsing, and today's single call
-        when it is the posted forecast, are read as they always were.
+        (CutOffAtLimit, NoAnswerText). Its parsing is read as it always was.
+        A reply that was refused or ended in an error is a failed try, as it
+        is for today's single call when that is the posted forecast (Alex,
+        24 Dec 2026): the next of today's tries is made.
 
         A numeric or discrete question's is kept whole, labelled as today's path
         labels it, for the case where the draws then do not stand

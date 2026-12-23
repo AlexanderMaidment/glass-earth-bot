@@ -175,10 +175,10 @@ class UnpostedForecastTriesTests(ParityTestCase):
         self.assertTrue(self.notes()[90001]["old"]["made"])
         self.assertEqual(after, [None])
 
-    def test_k7b_a_posted_single_call_after_the_unposted_forecast_is_read_as_before_when_cut_off(self):
+    def test_k7b_a_posted_single_call_after_the_unposted_forecast_gets_todays_tries_when_cut_off(self):
         # The unposted forecast is made (whole); then an error parity did not plan for sends the
-        # question to today's single call, in the same task. That posted call ends at its limit and
-        # can be read: it is read and posted on its first try, as at 2948a45.
+        # question to today's single call, in the same task. Each reply of that one ends at its limit:
+        # a failed try each time (Alex, 24 Dec 2026), so today's three tries are made and none is posted.
         from unittest import mock
 
         self.fakes.draw_answers = {1: yes(10), 2: yes(20), 3: yes(30), 4: yes(40), 5: yes(50)}
@@ -188,8 +188,8 @@ class UnpostedForecastTriesTests(ParityTestCase):
         self.forecast_calls_cut_from(2)
         with mock.patch.object(parity, "aggregate", side_effect=ValueError("SYNTHETIC")):
             [report] = self.forecast(bot, [binary(1)])
-        self.assertEqual([r["model"] for r in self.fakes.of("forecast")], [OPUS, OPUS])
-        self.assertEqual(report.prediction, 0.6464)
+        self.assertEqual([r["model"] for r in self.fakes.of("forecast")], [OPUS] * 3 + [bot.fallback_forecaster])
+        self.assertIsInstance(report, BaseException)
 
     # ---------------------------------------------------------------- K8: PA10
     def test_k8_a_bad_high_value_cap_is_named_by_its_own_setting(self):
