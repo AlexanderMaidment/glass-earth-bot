@@ -54,6 +54,10 @@ By question type:
 
 Newest first.
 
+### 24 December 2026
+
+Nothing new resolved.
+
 ### 23 December 2026
 
 5 newly resolved questions.
