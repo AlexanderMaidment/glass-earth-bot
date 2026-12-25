@@ -497,6 +497,18 @@
    "notes": [],
    "questions": [],
    "worst": []
+  },
+  "2026-12-25": {
+   "notes": [],
+   "questions": [
+    47083,
+    47191,
+    47195,
+    47220
+   ],
+   "worst": [
+    47191
+   ]
   }
  },
  "questions": {
@@ -3206,6 +3218,28 @@
    "score_note": null,
    "type": "numeric"
   },
+  "47083": {
+   "above_uniform": 0.03922071315328135,
+   "brier": 0.2304,
+   "cause": null,
+   "closed_at_utc": "2026-12-08T15:00:00Z",
+   "forecast_recorded_at_utc": "2026-12-08T12:10:49Z",
+   "forecast_source": "ledger",
+   "forecast_text": "52% Yes",
+   "log_score": -0.6539264674066639,
+   "metaculus_baseline_score": 5.317924512783064,
+   "metaculus_peer_score": -4.552016395875799,
+   "outcome": "yes",
+   "outcome_text": "Yes",
+   "post_id": 46825,
+   "probability_on_outcome": 0.52,
+   "probability_yes": 0.52,
+   "question_id": 47083,
+   "reported_on": "2026-12-25",
+   "resolved_at_utc": "2026-12-24T17:54:00Z",
+   "score_note": null,
+   "type": "binary"
+  },
   "47087": {
    "above_uniform": -0.32850406697203605,
    "brier": null,
@@ -4152,6 +4186,28 @@
    "score_note": null,
    "type": "binary"
   },
+  "47191": {
+   "above_uniform": -0.9949603918684966,
+   "brier": null,
+   "cause": "It underestimated how strongly continued watershed inflows and rainfall could sustain the lake\u2019s rise beyond the assumed seasonal slowdown.",
+   "closed_at_utc": "2026-12-10T12:00:00Z",
+   "forecast_recorded_at_utc": "2026-12-10T09:10:12Z",
+   "forecast_source": "ledger",
+   "forecast_text": "0.166% in the outcome's bin",
+   "log_score": -6.39863827407436,
+   "metaculus_baseline_score": -46.92951951724084,
+   "metaculus_peer_score": -37.355178840951865,
+   "outcome": "16.11",
+   "outcome_text": "16.11",
+   "post_id": 46937,
+   "probability_on_outcome": 0.0016638213999999873,
+   "probability_yes": null,
+   "question_id": 47191,
+   "reported_on": "2026-12-25",
+   "resolved_at_utc": "2026-12-24T17:12:00Z",
+   "score_note": null,
+   "type": "numeric"
+  },
   "47192": {
    "above_uniform": 0.3506568716131693,
    "brier": 0.08410000000000002,
@@ -4174,6 +4230,28 @@
    "score_note": null,
    "type": "binary"
   },
+  "47195": {
+   "above_uniform": 1.8635718190379351,
+   "brier": null,
+   "cause": null,
+   "closed_at_utc": "2026-12-11T06:00:00Z",
+   "forecast_recorded_at_utc": "2026-12-11T03:10:08Z",
+   "forecast_source": "ledger",
+   "forecast_text": "2.9% in the outcome's bin",
+   "log_score": -3.540106063167928,
+   "metaculus_baseline_score": 87.92599810087934,
+   "metaculus_peer_score": 24.379282589272307,
+   "outcome": "83.211",
+   "outcome_text": "83.211",
+   "post_id": 46941,
+   "probability_on_outcome": 0.029010250000000015,
+   "probability_yes": null,
+   "question_id": 47195,
+   "reported_on": "2026-12-25",
+   "resolved_at_utc": "2026-12-24T16:42:00Z",
+   "score_note": null,
+   "type": "numeric"
+  },
   "47196": {
    "above_uniform": -0.040821994520255145,
    "brier": 0.27040000000000003,
@@ -4193,6 +4271,28 @@
    "question_id": 47196,
    "reported_on": "2026-12-17",
    "resolved_at_utc": "2026-12-16T13:56:00Z",
+   "score_note": null,
+   "type": "binary"
+  },
+  "47220": {
+   "above_uniform": 0.418710334858185,
+   "brier": 0.0576,
+   "cause": null,
+   "closed_at_utc": "2026-12-13T18:00:00Z",
+   "forecast_recorded_at_utc": "2026-12-13T15:10:28Z",
+   "forecast_source": "ledger",
+   "forecast_text": "76% Yes",
+   "log_score": -0.2744368457017603,
+   "metaculus_baseline_score": 56.89345885516112,
+   "metaculus_peer_score": 20.07853152565416,
+   "outcome": "yes",
+   "outcome_text": "Yes",
+   "post_id": 46966,
+   "probability_on_outcome": 0.76,
+   "probability_yes": 0.76,
+   "question_id": 47220,
+   "reported_on": "2026-12-25",
+   "resolved_at_utc": "2026-12-24T17:54:00Z",
    "score_note": null,
    "type": "binary"
   },

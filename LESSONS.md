@@ -23,7 +23,7 @@ What glass-earth-bot learns from the questions it has forecast, once they resolv
 
 ## Calibration so far
 
-From the 170 resolved questions reported so far.
+From the 174 resolved questions reported so far.
 
 Yes/no questions, by our forecast of Yes. Each bin holds forecasts from its lower edge up to, not including, its upper edge; the last one includes 100%.
 
@@ -34,9 +34,9 @@ Yes/no questions, by our forecast of Yes. Each bin holds forecasts from its lowe
 | 20% to 30% | 9 | 23.2% | 44.4% |
 | 30% to 40% | 8 | 34.2% | 37.5% |
 | 40% to 50% | 8 | 42.1% | 37.5% |
-| 50% to 60% | 5 | 55.8% | 40% |
+| 50% to 60% | 6 | 55.2% | 50% |
 | 60% to 70% | 4 | 62% | 50% |
-| 70% to 80% | 4 | 71.5% | 100% |
+| 70% to 80% | 5 | 72.4% | 100% |
 | 80% to 90% | 2 | 87% | 100% |
 | 90% to 100% | 1 | 90% | 100% |
 
@@ -44,15 +44,30 @@ By question type:
 
 | Type | Count | Mean Brier | Mean log score | Mean above uniform |
 | --- | --- | --- | --- | --- |
-| Yes/no | 51 | 0.209 | -0.600 | 0.093 |
+| Yes/no | 53 | 0.206 | -0.595 | 0.098 |
 | Multiple choice | 25 | n/a | -1.144 | 0.457 |
-| Numeric | 52 | n/a | -4.790 | 0.424 |
+| Numeric | 54 | n/a | -4.797 | 0.424 |
 | Discrete | 42 | n/a | -3.732 | 0.475 |
 | Date | 0 | n/a | n/a | n/a |
 
 ## Mornings
 
 Newest first.
+
+### 25 December 2026
+
+4 newly resolved questions.
+
+| Question | Type | Outcome | Our forecast | Brier | Log score | Above uniform | Metaculus baseline | Metaculus peer |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| [Question 47083](https://www.metaculus.com/questions/46825/) | Yes/no | Yes | 52% Yes | 0.230 | -0.654 | 0.039 | 5.3 | -4.6 |
+| [Question 47191](https://www.metaculus.com/questions/46937/) | Numeric | 16.11 | 0.166% in the outcome's bin | n/a | -6.399 | -0.995 | -46.9 | -37.4 |
+| [Question 47195](https://www.metaculus.com/questions/46941/) | Numeric | 83.211 | 2.9% in the outcome's bin | n/a | -3.540 | 1.864 | 87.9 | 24.4 |
+| [Question 47220](https://www.metaculus.com/questions/46966/) | Yes/no | Yes | 76% Yes | 0.058 | -0.274 | 0.419 | 56.9 | 20.1 |
+
+Worst misses:
+
+1. [Question 47191](https://www.metaculus.com/questions/46937/): 0.166% in the outcome's bin, outcome 16.11, log score -6.399. Cause: It underestimated how strongly continued watershed inflows and rainfall could sustain the lake’s rise beyond the assumed seasonal slowdown.
 
 ### 24 December 2026
 
