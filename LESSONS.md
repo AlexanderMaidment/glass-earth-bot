@@ -23,20 +23,20 @@ What glass-earth-bot learns from the questions it has forecast, once they resolv
 
 ## Calibration so far
 
-From the 174 resolved questions reported so far.
+From the 215 resolved questions reported so far.
 
 Yes/no questions, by our forecast of Yes. Each bin holds forecasts from its lower edge up to, not including, its upper edge; the last one includes 100%.
 
 | Forecast of Yes | Count | Mean forecast | Observed frequency of Yes |
 | --- | --- | --- | --- |
 | 0% to 10% | 2 | 2.5% | 0% |
-| 10% to 20% | 8 | 16.4% | 25% |
-| 20% to 30% | 9 | 23.2% | 44.4% |
-| 30% to 40% | 8 | 34.2% | 37.5% |
-| 40% to 50% | 8 | 42.1% | 37.5% |
-| 50% to 60% | 6 | 55.2% | 50% |
-| 60% to 70% | 4 | 62% | 50% |
-| 70% to 80% | 5 | 72.4% | 100% |
+| 10% to 20% | 9 | 16.6% | 22.2% |
+| 20% to 30% | 13 | 23.1% | 38.5% |
+| 30% to 40% | 11 | 34.5% | 36.4% |
+| 40% to 50% | 9 | 41.9% | 33.3% |
+| 50% to 60% | 8 | 54.9% | 62.5% |
+| 60% to 70% | 6 | 62.3% | 66.7% |
+| 70% to 80% | 6 | 73.3% | 100% |
 | 80% to 90% | 2 | 87% | 100% |
 | 90% to 100% | 1 | 90% | 100% |
 
@@ -44,15 +44,69 @@ By question type:
 
 | Type | Count | Mean Brier | Mean log score | Mean above uniform |
 | --- | --- | --- | --- | --- |
-| Yes/no | 53 | 0.206 | -0.595 | 0.098 |
-| Multiple choice | 25 | n/a | -1.144 | 0.457 |
-| Numeric | 54 | n/a | -4.797 | 0.424 |
-| Discrete | 42 | n/a | -3.732 | 0.475 |
+| Yes/no | 67 | 0.198 | -0.577 | 0.116 |
+| Multiple choice | 30 | n/a | -1.219 | 0.392 |
+| Numeric | 66 | n/a | -4.801 | 0.452 |
+| Discrete | 52 | n/a | -3.439 | 0.528 |
 | Date | 0 | n/a | n/a | n/a |
 
 ## Mornings
 
 Newest first.
+
+### 27 December 2026
+
+41 newly resolved questions.
+
+| Question | Type | Outcome | Our forecast | Brier | Log score | Above uniform | Metaculus baseline | Metaculus peer |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| [Question 47319](https://www.metaculus.com/questions/47068/) | Discrete | 34.0 | 11.2% in the outcome's bin | n/a | -2.185 | -0.001 | -0.0 | -1.5 |
+| [Question 47320](https://www.metaculus.com/questions/47069/) | Numeric | 527.0 | 0.147% in the outcome's bin | n/a | -6.524 | -1.120 | -51.1 | -29.6 |
+| [Question 47321](https://www.metaculus.com/questions/47070/) | Discrete | 85.0 | 1.9% in the outcome's bin | n/a | -3.965 | 0.755 | 37.2 | -2.6 |
+| [Question 47322](https://www.metaculus.com/questions/47071/) | Yes/no | Yes | 61% Yes | 0.152 | -0.494 | 0.199 | 28.2 | -0.8 |
+| [Question 47323](https://www.metaculus.com/questions/47072/) | Numeric | 1572.0 | 1.6% in the outcome's bin | n/a | -4.151 | 1.253 | 61.2 | 10.5 |
+| [Question 47324](https://www.metaculus.com/questions/47073/) | Discrete | 25.0 | 5.8% in the outcome's bin | n/a | -2.850 | 0.346 | 17.0 | 27.6 |
+| [Question 47325](https://www.metaculus.com/questions/47074/) | Multiple choice | option 2 of 4 | 78% on the outcome | n/a | -0.248 | 1.138 | 79.1 | 15.0 |
+| [Question 47326](https://www.metaculus.com/questions/47075/) | Multiple choice | option 7 of 8 | 1% on the outcome | n/a | -4.605 | -2.526 | -119.5 | -67.4 |
+| [Question 47327](https://www.metaculus.com/questions/47076/) | Numeric | 0.03164 | 1.4% in the outcome's bin | n/a | -4.282 | 1.121 | 53.3 | -4.8 |
+| [Question 47328](https://www.metaculus.com/questions/47077/) | Discrete | above the upper bound | 5.7% beyond the bound | n/a | -2.867 | 0.129 | 6.3 | 22.4 |
+| [Question 47329](https://www.metaculus.com/questions/47078/) | Numeric | 8.94 | 0.152% in the outcome's bin | n/a | -6.488 | -1.084 | -53.9 | -7.8 |
+| [Question 47332](https://www.metaculus.com/questions/47081/) | Multiple choice | option 1 of 4 | 42% on the outcome | n/a | -0.868 | 0.519 | 36.0 | -2.5 |
+| [Question 47331](https://www.metaculus.com/questions/47080/) | Discrete | 3.1 | 12.4% in the outcome's bin | n/a | -2.084 | 1.455 | 68.9 | 5.0 |
+| [Question 47333](https://www.metaculus.com/questions/47082/) | Numeric | 90.8 | 0.81% in the outcome's bin | n/a | -4.816 | 0.588 | 29.0 | 4.0 |
+| [Question 47334](https://www.metaculus.com/questions/47083/) | Discrete | 3.5 | 30.7% in the outcome's bin | n/a | -1.182 | 1.434 | 68.1 | 9.9 |
+| [Question 47335](https://www.metaculus.com/questions/47084/) | Yes/no | Yes | 50% Yes | 0.250 | -0.693 | 0.000 | 0.0 | 15.0 |
+| [Question 47336](https://www.metaculus.com/questions/47085/) | Yes/no | No | 21% Yes | 0.044 | -0.236 | 0.457 | 64.1 | 13.8 |
+| [Question 47338](https://www.metaculus.com/questions/47087/) | Multiple choice | option 6 of 8 | 11% on the outcome | n/a | -2.207 | -0.128 | -5.9 | 19.7 |
+| [Question 47339](https://www.metaculus.com/questions/47088/) | Yes/no | Yes | 78% Yes | 0.048 | -0.248 | 0.445 | 61.3 | 17.7 |
+| [Question 47340](https://www.metaculus.com/questions/47089/) | Multiple choice | option 1 of 4 | 94.5% on the outcome | n/a | -0.056 | 1.330 | 94.6 | 10.7 |
+| [Question 47341](https://www.metaculus.com/questions/47090/) | Numeric | 24.7 | 1.2% in the outcome's bin | n/a | -4.403 | 1.001 | 48.6 | 30.6 |
+| [Question 47343](https://www.metaculus.com/questions/47092/) | Yes/no | Yes | 58% Yes | 0.176 | -0.545 | 0.148 | 20.8 | 1.7 |
+| [Question 47344](https://www.metaculus.com/questions/47093/) | Yes/no | Yes | 65% Yes | 0.122 | -0.431 | 0.262 | 35.9 | 16.2 |
+| [Question 47345](https://www.metaculus.com/questions/47094/) | Numeric | 52.97 | 0.661% in the outcome's bin | n/a | -5.019 | 0.385 | 19.1 | -3.2 |
+| [Question 47346](https://www.metaculus.com/questions/47095/) | Yes/no | No | 34% Yes | 0.116 | -0.416 | 0.278 | 38.9 | 3.5 |
+| [Question 47347](https://www.metaculus.com/questions/47096/) | Discrete | 7.0 | 14.3% in the outcome's bin | n/a | -1.944 | 0.880 | 43.0 | 19.1 |
+| [Question 47350](https://www.metaculus.com/questions/47099/) | Numeric | 1.87 | 1.4% in the outcome's bin | n/a | -4.252 | 1.098 | 54.3 | 20.1 |
+| [Question 47351](https://www.metaculus.com/questions/47100/) | Yes/no | No | 35% Yes | 0.122 | -0.431 | 0.262 | 36.3 | 31.1 |
+| [Question 47352](https://www.metaculus.com/questions/47101/) | Yes/no | Yes | 37% Yes | 0.397 | -0.994 | -0.301 | -42.2 | -25.0 |
+| [Question 47353](https://www.metaculus.com/questions/47102/) | Numeric | 13875.0 | 1.6% in the outcome's bin | n/a | -4.132 | 1.272 | 62.8 | 15.0 |
+| [Question 47355](https://www.metaculus.com/questions/47104/) | Yes/no | No | 22% Yes | 0.048 | -0.248 | 0.445 | 63.4 | 11.2 |
+| [Question 47358](https://www.metaculus.com/questions/47107/) | Yes/no | Yes | 24% Yes | 0.578 | -1.427 | -0.734 | -104.2 | -7.9 |
+| [Question 47357](https://www.metaculus.com/questions/47106/) | Numeric | 49700.0 | 0.642% in the outcome's bin | n/a | -5.048 | 0.356 | 17.2 | -13.1 |
+| [Question 47362](https://www.metaculus.com/questions/47111/) | Numeric | 42.46 | 1.6% in the outcome's bin | n/a | -4.160 | 1.244 | 60.5 | 10.3 |
+| [Question 47364](https://www.metaculus.com/questions/47113/) | Discrete | 24.0 | 3.5% in the outcome's bin | n/a | -3.342 | 0.538 | 25.8 | -2.5 |
+| [Question 47365](https://www.metaculus.com/questions/47114/) | Yes/no | No | 18% Yes | 0.032 | -0.198 | 0.495 | 69.9 | 11.2 |
+| [Question 47366](https://www.metaculus.com/questions/47115/) | Discrete | 7.0 | 48.1% in the outcome's bin | n/a | -0.732 | 1.319 | 64.3 | 8.6 |
+| [Question 47368](https://www.metaculus.com/questions/47117/) | Numeric | 74.0 | 1.1% in the outcome's bin | n/a | -4.544 | 0.805 | 39.9 | 5.2 |
+| [Question 47369](https://www.metaculus.com/questions/47118/) | Yes/no | No | 40% Yes | 0.160 | -0.511 | 0.182 | 25.7 | 27.5 |
+| [Question 47371](https://www.metaculus.com/questions/47120/) | Yes/no | No | 24% Yes | 0.058 | -0.274 | 0.419 | 57.6 | 2.9 |
+| [Question 47372](https://www.metaculus.com/questions/47121/) | Discrete | 3.0 | 38.2% in the outcome's bin | n/a | -0.963 | 0.646 | 31.9 | 28.8 |
+
+Worst misses:
+
+1. [Question 47326](https://www.metaculus.com/questions/47075/): 1% on the outcome, outcome option 7 of 8, log score -4.605. Cause: Overweighted the incumbent’s persistence and stale leaderboard, while underestimating the chance that an OpenAI model would surge ahead before resolution.
+2. [Question 47320](https://www.metaculus.com/questions/47069/): 0.147% in the outcome's bin, outcome 527.0, log score -6.524. Cause: It treated a low-yardage game as exceptionally unlikely, anchoring on average production and recent high totals while underweighting downside variance.
+3. [Question 47329](https://www.metaculus.com/questions/47078/): 0.152% in the outcome's bin, outcome 8.94, log score -6.488. Cause: The forecast overestimated how quickly the flood pulse would decelerate, underweighting sustained upstream inflows and the chance of a near record crest.
 
 ### 26 December 2026
 
