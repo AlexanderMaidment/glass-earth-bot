@@ -970,3 +970,4 @@
 {"ledger_version": 3, "sealed": true, "question_id": 47588, "url": "https://www.metaculus.com/questions/47343", "recorded_at_utc": "2026-12-28T02:01:57Z", "seal_sha256": "eea5cd52e3ad659764d00908a6735687cd2e6c3310e8e216580810629770fecb"}
 {"ledger_version": 3, "sealed": true, "question_id": 47590, "url": "https://www.metaculus.com/questions/47345", "recorded_at_utc": "2026-12-28T02:21:36Z", "seal_sha256": "31383b1eec7c1f71db8de07de84b1a42b7d673174beaa16990f7a13a1a79a37b"}
 {"ledger_version": 3, "sealed": true, "question_id": 47589, "url": "https://www.metaculus.com/questions/47344", "recorded_at_utc": "2026-12-28T02:22:05Z", "seal_sha256": "0305139bb72876e1c37eb0f2ed8a9d5cb4ba25c6922dd4571405a063ad4fd1e8"}
+{"ledger_version": 3, "sealed": true, "question_id": 47591, "url": "https://www.metaculus.com/questions/47346", "recorded_at_utc": "2026-12-28T02:42:31Z", "seal_sha256": "b6deecc9c8427ac1d073bba3f4673b42a5e88bde54b12a991aa9e304f31cc189"}
