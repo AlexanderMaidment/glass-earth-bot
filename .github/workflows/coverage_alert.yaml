@@ -60,9 +60,9 @@ jobs:
       - name: Sweep for forecasts without a comment
         # L5: every post that holds our forecast must hold our private comment.
         # Off until the repository variable GLASS_EARTH_COMMENT_SWEEP is true:
-        # the comments listing it reads has not been checked against the live
-        # site (comments.py), the same as read-back. It runs after a coverage
-        # gap too. Reads only; one GET per post, 4 seconds apart.
+        # the sweep has not run against the live site yet, the same as
+        # read-back (comments.py). It runs after a coverage gap too. Reads
+        # only; one GET for our own user ID, then one per post, 4 seconds apart.
         if: ${{ !cancelled() && vars.GLASS_EARTH_COMMENT_SWEEP == 'true' }}
         run: |
           uv run --locked python scripts/coverage_alert.py --comments

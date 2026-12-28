@@ -76,6 +76,8 @@ for _name in (
     "GLASS_EARTH_PARITY_MAX_USD",
     "GLASS_EARTH_PARITY_HIGH_VALUE_MAX_USD",
     "GLASS_EARTH_PARITY_NUMERIC",
+    "GLASS_EARTH_PARITY_DRAWS",
+    "GLASS_EARTH_PARITY_OLD_FORECAST",
     "GLASS_EARTH_ASKNEWS",
     "GLASS_EARTH_ASKNEWS_USD_PER_CALL",
     "ASKNEWS_API_KEY",
@@ -301,6 +303,11 @@ class SyntheticModels:
         return response
 
 
+# SYNTHETIC: our own user ID, and an account detail that must never be kept or shown.
+OWN_ID = 4242
+ACCOUNT_DETAIL = "synthetic-account@example.invalid"
+
+
 class FakeMetaculus:
     """Replaces requests.get / requests.post for the Metaculus client."""
 
@@ -321,6 +328,8 @@ class FakeMetaculus:
         self.show_my_forecasts = False
         self.comments_listing: Any = None
         self.fail_read_back_status: int | None = None
+        self.own_user: Any = {"id": OWN_ID, "username": "SYNTHETIC-bot", "email": ACCOUNT_DETAIL}
+        self.own_user_status = 200
 
     @staticmethod
     def _response(payload: Any, status: int = 200) -> requests.Response:
@@ -335,7 +344,12 @@ class FakeMetaculus:
         assert headers.get("Authorization") == f"Token {FAKE_TOKEN}"
         if url.endswith("/posts/"):
             return self._response(copy.deepcopy(self.posts_page))
+        if url.endswith("/users/me/"):
+            return self._response(self.own_user, self.own_user_status)
         if url.endswith("/comments/"):
+            if (params or {}).get("author") != OWN_ID:
+                # As the live site answers a listing that does not name our own user ID.
+                return self._response({"detail": "SYNTHETIC: this listing requires author="}, 403)
             if self.fail_read_back_status is not None:
                 return self._response({"detail": "SYNTHETIC refusal"}, self.fail_read_back_status)
             if self.comments_listing is not None:

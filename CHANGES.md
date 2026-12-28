@@ -13,6 +13,15 @@ the fingerprint, then add a line at the top of the list:
 A model chosen by a repository variable is a setting, not code: log a change
 of one here by hand. Earlier changes are in the git history and LESSONS.md.
 
+- 2026-12-28 (fingerprint 0c0c5a95aced): Reading our own comments back now
+  names our own user ID, which Metaculus asks for. The learning loop finds our
+  reasoning whether the comment is private, public or archived, and never uses
+  a comment cut short. No forecast, prompt or model id changed.
+- 2026-12-28 (fingerprint 0c0c5a95aced): Two settings for parity, neither
+  set, so nothing changes until one is: how many forecasts a question gets,
+  five or three (GLASS_EARTH_PARITY_DRAWS), and whether today's single
+  forecast is still made unposted beside them
+  (GLASS_EARTH_PARITY_OLD_FORECAST). No prompt and no model id changed.
 - 2026-12-28 (fingerprint 0c0c5a95aced): A multiple choice answer that
   names the options "Option_A", "Option_B" and on, as the prompt's own last
   lines do, is now read by the order the options were shown in. Only a full
