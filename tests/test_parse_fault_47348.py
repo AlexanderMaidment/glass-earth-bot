@@ -24,8 +24,11 @@ fractions, or an option name written two ways. structure_output compares the
 readings as written, so the try failed, though the bot reads both the same
 (option_list_from_raw). The parser fix of 9 November 2026 named this as a
 known limit. The bot now compares the readings by the forecast each gives
-(option_parsing.agreed_reading), so such an answer gets its forecast. The
-other shapes are answers the bot cannot use, and they are refused as before.
+(option_parsing.agreed_reading), so such an answer gets its forecast. An
+answer that names the options "Option_A", "Option_B" and on, as the prompt's
+own last lines do, is read by place since 28 December 2026
+(option_parsing.labels_as_options). The other shapes are answers the bot
+cannot use, and they are refused as before.
 
 Alex's answers of 20 December 2026 (rule), to the checker's questions, are
 tested here too: two readings are one when the forecast sent is the same
@@ -676,9 +679,18 @@ class InsideTheBot(OfflineTestCase):
             report = self.forecast("no_option_read")
         self.assert_fails_as_question_47348_did(report, "ValueError", "option_list_from_raw")
 
-    def test_names_that_are_not_options_get_no_forecast(self):
-        with self.assertLogs("main", level="WARNING"):
+    def test_the_prompts_placeholder_names_get_their_forecast(self):
+        # Refused until 28 December 2026. Alex's answer of that day: a full
+        # set of labels, in the order shown, is read by place.
+        with self.assertLogs("option_parsing", level="INFO"):
             report = self.forecast("names_that_are_not_options")
+        self.assert_forecast(report)
+
+    def test_names_that_are_not_options_get_no_forecast(self):
+        names = [f"Choice {number}" for number in range(1, 6)]
+        answer = ["Adjusted forecast:"] + [f"{name}: {share:.1%}" for name, share in zip(names, SHARES)]
+        with self.assertLogs("main", level="WARNING"):
+            report = self.forecast_with(answer, [rows(zip(names, SHARES))])
         self.assert_fails_as_question_47348_did(report, "ValueError", "option_list_from_raw")
 
     def test_a_sum_far_from_1_gets_no_forecast(self):
