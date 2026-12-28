@@ -17,7 +17,7 @@ import comments
 import main
 from comments import PendingComments, open_comment, seal_comment
 from sealed_ledger import SealError, append_json_line
-from support import FAKE_LEDGER_KEY, FAKE_LEDGER_KEY_TEXT, OfflineTestCase
+from support import ACCOUNT_DETAIL, FAKE_LEDGER_KEY, FAKE_LEDGER_KEY_TEXT, OWN_ID, OfflineTestCase
 from test_bot_batch import binary_post
 
 PENDING = "forecasts/pending_comments.jsonl"
@@ -363,6 +363,32 @@ class ReadBackTests(RunCase):
             self.assertEqual(self.alerts(kind), [], kind)
         self.assertEqual(sorted(self.comment_posts()), [7001, 7002, 7003])
 
+    def test_our_own_id_is_read_once_and_nothing_else_of_the_account_is_kept(self):
+        console, stop = self.run_main()
+        self.assertIsNone(stop)
+        self.assertEqual(len([url for url, _ in self.metaculus.gets if url.endswith("/users/me/")]), 1)
+        asked = [params for url, params in self.metaculus.gets if url.endswith("/comments/")]
+        self.assertEqual({params["author"] for params in asked}, {OWN_ID})
+        self.assertNotIn(ACCOUNT_DETAIL, console)
+        for path in Path("forecasts").rglob("*"):
+            if path.is_file():
+                self.assertNotIn(ACCOUNT_DETAIL, path.read_text(encoding="utf-8"), path)
+
+    def test_with_no_id_read_back_stops_and_posts_nothing_again(self):
+        for user, status in (({"email": ACCOUNT_DETAIL}, 200), ({}, 403)):
+            with self.subTest(status=status):
+                self.metaculus.own_user, self.metaculus.own_user_status = user, status
+                for kept in (self.metaculus.gets, self.metaculus.posts, self.metaculus.comments_accepted):
+                    kept.clear()
+                for name in ("alerts", "ledger", "sealed_boxes"):
+                    Path(f"forecasts/{name}.jsonl").unlink(missing_ok=True)
+                console, stop = self.run_main()
+                self.assertIsNone(stop)
+                self.assertEqual(self.comment_gets(), [])
+                self.assertEqual(len(self.alerts("read_back_unavailable")), 1)
+                self.assertEqual(self.alerts("question_failed"), [])
+                self.assertEqual(sorted(self.comment_posts()), [7001, 7002, 7003])
+
     def test_a_comment_that_is_not_there_is_posted_one_more_time_and_no_more(self):
         # Two posts of each comment in all. If the listing never shows our
         # comments at all, this is every comment posted twice: the reason
@@ -499,9 +525,42 @@ class KeyLikeStringTests(OfflineTestCase):
             {"results": [ours(7, is_private=False)]},
         ):
             self.assertIsNone(comments.comment_count(unknown, 7), unknown)
+
+    def test_the_listing_names_our_own_author_id(self):
         self.assertEqual(
-            comments.comments_listing_params(7), {"post": 7, "is_private": "true", "limit": 20, "sort": "-created_at"}
+            comments.comments_listing_params(7, 4242),
+            {"post": 7, "author": 4242, "is_private": "true", "limit": 20, "sort": "-created_at"},
         )
+        self.assertEqual(
+            comments.comments_listing_params(7, 4242, private=False),
+            {"post": 7, "author": 4242, "limit": 20, "sort": "-created_at"},
+        )
+        with self.assertRaises(TypeError):
+            comments.comments_listing_params(7)
+
+    def test_only_a_real_id_is_taken_from_the_account_answer(self):
+        self.assertEqual(comments.own_user_id({"id": 4242, "email": "SYNTHETIC"}), 4242)
+        for answer in (None, [], "4242", {}, {"id": None}, {"id": "4242"}, {"id": True}, {"id": 0}, {"id": -1}):
+            self.assertIsNone(comments.own_user_id(answer), answer)
+
+    def test_an_archived_comment_is_told_by_its_flag_or_its_notice(self):
+        self.assertFalse(comments.cut_by_archive({"text": "SYNTHETIC whole", "is_text_archived": False}))
+        self.assertTrue(comments.cut_by_archive({"text": "SYNTHETIC", "is_text_archived": True}))
+        notice = comments.ARCHIVE_NOTICE
+        self.assertTrue(comments.cut_by_archive({"text": "SYNTHETIC... \n\n" + notice}))
+        self.assertTrue(comments.cut_by_archive({"text": "SYNTHETIC... \r\n" + notice.replace("\n", "\r\n")}))
+
+    def test_a_text_cut_short_is_never_taken_for_the_whole(self):
+        whole = "SYNTHETIC " * 40
+        self.assertEqual(comments.whole_text({"id": 5, "text": whole, "is_text_archived": True}, 5), whole)
+        for answer in (
+            None,
+            {"id": 6, "text": whole},
+            {"id": 5},
+            {"id": 5, "text": "S" * 200},
+            {"id": 5, "text": whole + "\n" + comments.ARCHIVE_NOTICE + " SYNTHETIC."},
+        ):
+            self.assertIsNone(comments.whole_text(answer, 5), answer)
 
 
 class CommentSafetyTests(RunCase):

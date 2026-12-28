@@ -74,7 +74,13 @@ if str(REPO) not in sys.path:
 import requests  # noqa: E402
 from forecasting_tools import MetaculusClient  # noqa: E402
 
-from comments import COMMENTS_LIMIT, comment_count, comments_listing_params  # noqa: E402
+from comments import (  # noqa: E402
+    COMMENTS_LIMIT,
+    OWN_USER_PATH,
+    comment_count,
+    comments_listing_params,
+    own_user_id,
+)
 from ledger import LEDGER_PATH, ForecastLedger  # noqa: E402
 from season import MARKET_PULSE_ENV, market_pulse_on, season_from_env  # noqa: E402,F401
 from watchdog import WATCHDOG_MINUTES, WatchedQuestion, overdue  # noqa: E402
@@ -120,8 +126,10 @@ class MetaculusReader:
         self._get = get
         self._pause = pause
         self.requests_made = 0
+        # Our own user ID, read once, the first time a comments listing is asked for.
+        self._own_id: int | None = None
 
-    def _read(self, path: str, params: dict[str, Any]) -> Any:
+    def _read(self, path: str, params: dict[str, Any] | None) -> Any:
         if self.requests_made:
             self._pause(PAUSE_SECONDS)
         self.requests_made += 1
@@ -174,7 +182,11 @@ class MetaculusReader:
 
     def comments(self, post_id: int) -> Any:
         """Our private comments on one post, as the read-back lists them (comments.py)."""
-        return self._read("comments/", comments_listing_params(post_id))
+        if self._own_id is None:
+            self._own_id = own_user_id(self._read(OWN_USER_PATH.lstrip("/"), None))
+            if self._own_id is None:
+                raise CheckStopped("our own user ID did not come back")
+        return self._read("comments/", comments_listing_params(post_id, self._own_id))
 
 
 def questions_in_post(post: dict[str, Any]) -> list[dict[str, Any]]:

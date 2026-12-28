@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from support import FAKE_LEDGER_KEY, FAKE_TOKEN, REPO, OfflineTestCase, prompt_text  # noqa: I001  (blocks the network first)
+from support import ACCOUNT_DETAIL, FAKE_LEDGER_KEY, FAKE_TOKEN, REPO, OfflineTestCase, prompt_text  # noqa: I001  (blocks the network first)
 
 import requests
 from litellm import ModelResponse
@@ -25,6 +25,7 @@ from litellm.types.utils import Choices, Message, Usage
 import forecasting_tools.ai_models.general_llm as general_llm
 
 import sealed_ledger
+from comments import ARCHIVE_NOTICE
 from ledger import ledger_entry
 
 SPEC = importlib.util.spec_from_file_location("learning_loop", REPO / "scripts" / "learning_loop.py")
@@ -61,7 +62,7 @@ class FakeApi:
         self.posts = {}
         self.status = {}  # path -> HTTP status to answer with instead
         self.comments = {}  # post id -> SYNTHETIC comments
-        self.user = {"id": 4242, "username": "SYNTHETIC-bot"}
+        self.user = {"id": 4242, "username": "SYNTHETIC-bot", "email": ACCOUNT_DETAIL}
         self.gets = []
 
     def add(self, *posts):
@@ -80,10 +81,25 @@ class FakeApi:
         if match:
             post = self.posts.get(int(match.group(1)))
             return _response(post) if post is not None else _response({"detail": "Not found."}, 404)
-        if path == "/users/me":
+        if path == "/users/me/":
             return _response(self.user)
         if path == "/comments/":
-            return _response({"results": self.comments.get(params["post"], [])})
+            # Metaculus's own rules: our author ID is needed, a listing holds private comments only when asked for
+            # them and public ones only when not, and an archived comment is cut short in it.
+            if params.get("author") != self.user["id"]:
+                return _response({"detail": "SYNTHETIC: this listing requires author="}, 403)
+            wanted = params.get("is_private") == "true"
+            listed = [dict(c) for c in self.comments.get(params["post"], []) if c.get("is_private", True) is wanted]
+            for comment in listed:
+                if comment.get("is_text_archived"):
+                    comment["text"] = comment["text"][:200] + "... \n\n" + ARCHIVE_NOTICE + " SYNTHETIC."
+            return _response({"results": listed})
+        match = re.fullmatch(r"/comments/(\d+)/", path)
+        if match:
+            for comment in (c for on_post in self.comments.values() for c in on_post):
+                if comment["id"] == int(match.group(1)):
+                    return _response(comment)
+            return _response({"detail": "Not found."}, 404)
         raise AssertionError(f"Unexpected GET {url}")
 
     def paths(self):
@@ -872,8 +888,89 @@ class ReviewTests(LearningLoopCase):
         self.assertNotIn("SYNTHETIC OTHER AUTHOR TEXT", prompt)
         self.assertNotIn("SYNTHETIC OLD REASONING", prompt)
         self.assertNotIn("SYNTHETIC summary", prompt)
-        self.assertIn(("/comments/", {"post": 73001, "author": 4242, "limit": 50}), self.api.gets)
+        self.assertIn(
+            ("/comments/", {"post": 73001, "author": 4242, "is_private": "true", "limit": 20, "sort": "-created_at"}),
+            self.api.gets,
+        )
         self.assertNotIn("REASONING", self.written())
+        self.assertNotIn(ACCOUNT_DETAIL, self.written() + prompt)
+
+    # Our comment on post 73001, as Metaculus keeps it: longer than the 200 characters a stub holds.
+    def ours(self, comment_id=3, reasoning="SYNTHETIC NEWEST REASONING", **extra):
+        text = "# SUMMARY\n" + "SYNTHETIC summary. " * 20 + f"\n# FORECASTS\n{reasoning}"
+        return {"id": comment_id, "author": {"id": 4242}, "on_post": 73001, "is_private": True, "text": text,
+                "created_at": "2026-10-20T00:00:00Z", **extra}
+
+    def comment_paths(self):
+        return [path for path in self.api.paths() if path.startswith("/comments/")]
+
+    def test_a_private_comment_of_ours_takes_one_read(self):
+        self.with_model()
+        self.api.comments[73001] = [self.ours()]
+        self.run_loop()
+        self.assertIn("SYNTHETIC NEWEST REASONING", self.review_prompts[0])
+        self.assertEqual(self.comment_paths(), ["/comments/"])
+
+    def test_a_comment_metaculus_has_made_public_is_found(self):
+        self.with_model()
+        self.api.comments[73001] = [
+            {"id": 1, "author": {"id": 9999}, "is_private": False, "text": "SYNTHETIC OTHER AUTHOR TEXT",
+             "created_at": "2026-10-30T00:00:00Z"},
+            self.ours(is_private=False),
+        ]
+        self.run_loop()
+        self.assertIn("SYNTHETIC NEWEST REASONING", self.review_prompts[0])
+        self.assertNotIn("SYNTHETIC OTHER AUTHOR TEXT", self.review_prompts[0])
+        self.assertEqual(self.comment_paths(), ["/comments/", "/comments/"])
+
+    def archived_is_read_whole(self, private):
+        self.with_model()
+        self.api.comments[73001] = [self.ours(is_private=private, is_text_archived=True)]
+        self.run_loop()
+        self.assertIn("SYNTHETIC NEWEST REASONING", self.review_prompts[0])
+        self.assertNotIn("Content Truncated", self.review_prompts[0])
+        self.assertEqual(self.comment_paths(), ["/comments/"] * (1 if private else 2) + ["/comments/3/"])
+
+    def test_an_archived_private_comment_is_read_whole(self):
+        self.archived_is_read_whole(private=True)
+
+    def test_an_archived_public_comment_is_read_whole(self):
+        self.archived_is_read_whole(private=False)
+
+    def not_available(self):
+        self.assertEqual(self.run_loop(), 0)
+        self.assertIn("Not available.", self.review_prompts[0])
+        self.assertNotIn("SYNTHETIC summary", self.review_prompts[0])
+        self.assertNotIn("REASONING", self.review_prompts[0])
+        self.assertEqual(self.state()["questions"]["830001"]["cause"], SYNTHETIC_CAUSE)
+
+    def test_an_archived_comment_that_is_gone_is_not_available_and_no_older_one_stands_in(self):
+        self.with_model()
+        self.api.comments[73001] = [
+            self.ours(is_text_archived=True),
+            self.ours(2, "SYNTHETIC OLD REASONING", created_at="2026-10-10T00:00:00Z"),
+        ]
+        self.api.status["/comments/3/"] = 404
+        self.not_available()
+
+    def test_an_archived_comment_still_cut_short_is_not_available(self):
+        self.with_model()
+        stub = self.ours(is_text_archived=True)
+        stub["text"] = stub["text"][:200]
+        self.api.comments[73001] = [stub]
+        self.not_available()
+
+    def test_a_deleted_comment_or_one_of_another_post_is_not_ours_to_use(self):
+        self.with_model()
+        self.api.comments[73001] = [self.ours(is_soft_deleted=True), self.ours(4, on_post=73999)]
+        self.not_available()
+
+    def test_no_id_means_no_listing_is_asked_for(self):
+        self.with_model()
+        self.api.comments[73001] = [self.ours()]
+        self.api.user = {"id": None, "email": ACCOUNT_DETAIL}
+        self.not_available()
+        self.assertEqual(self.comment_paths(), [])
 
     def test_reasoning_that_cannot_be_read_is_not_available(self):
         self.with_model()
@@ -901,7 +998,7 @@ class ReviewTests(LearningLoopCase):
         self.assertEqual(self.state()["questions"]["830001"]["cause"], "Unknown (not reviewed)")
         self.assertIn("not reviewed: no OPENROUTER_API_KEY is set", self.lessons())
         self.assertFalse(Path("forecasts/dry_run/spend.jsonl").exists())
-        self.assertNotIn("/users/me", self.api.paths())
+        self.assertNotIn("/users/me/", self.api.paths())
 
     def test_a_cap_without_room_means_not_reviewed_and_no_call(self):
         self.with_model()

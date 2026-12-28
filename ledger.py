@@ -37,7 +37,7 @@ from forecasting_tools import (
 )
 from pydantic import BaseModel
 
-from comments import comments_listing_params, known_secrets, without_key_like_strings
+from comments import OWN_USER_PATH, comments_listing_params, known_secrets, own_user_id, without_key_like_strings
 from sealed_ledger import BOXES_FILE, LEDGER_FILE, append_json_line, is_reveal_line, read_json_lines
 
 logger = logging.getLogger(__name__)
@@ -69,6 +69,8 @@ class LedgerClient(MetaculusClient):
     # Called with (post_id, how many) when key-like strings were taken out
     # of a comment before it was posted (comments.py, L5).
     on_comment_cleaned: Callable[[int, int], None] | None = None
+    # Our own user ID, read once, the first time a comments listing is asked for.
+    _own_id: int | None = None
 
     def _post_question_prediction(
         self, question_id: int, forecast_payload: dict
@@ -115,12 +117,16 @@ class LedgerClient(MetaculusClient):
 
     def get_comments_json(self, post_id: int) -> Any:
         """
-        Our private comments on a post. The parameters and the answer's shape
-        are as the public API documents them and have not been checked
-        against the live site: comments.py treats any other shape as
-        "cannot tell".
+        Our private comments on a post, asked for by our own user ID
+        (comments.py, which treats an answer of another shape as "cannot
+        tell"). Raises when the ID does not come back: Metaculus refuses the
+        listing without it.
         """
-        return self._get_json(f"{self.base_url}/comments/", comments_listing_params(post_id))
+        if self._own_id is None:
+            self._own_id = own_user_id(self._get_json(f"{self.base_url}{OWN_USER_PATH}", None))
+            if self._own_id is None:
+                raise RuntimeError("our own user ID did not come back")
+        return self._get_json(f"{self.base_url}/comments/", comments_listing_params(post_id, self._own_id))
 
     def _get_json(self, url: str, params: dict[str, Any] | None) -> Any:
         # One try, no retries: a read-back that fails is a warning, not a wait.

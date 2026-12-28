@@ -67,6 +67,13 @@ if str(REPO) not in sys.path:
 import requests  # noqa: E402
 
 import main as bot  # noqa: E402  (the bot's helper model; main loads .env as the bot does)
+from comments import (  # noqa: E402
+    OWN_USER_PATH,
+    comments_listing_params,
+    cut_by_archive,
+    own_user_id,
+    whole_text,
+)
 from metered_llm import MeteredLlm  # noqa: E402
 from spend import (  # noqa: E402
     QuestionTag,
@@ -1201,26 +1208,53 @@ def _author_id(comment: dict[str, Any]) -> Any:
     return author if author is not None else comment.get("author_id")
 
 
-def bot_reasoning(reader: MetaculusReader, user_id: int, post_id: int) -> str | None:
-    """
-    The bot's own reasoning: the latest comment of the bot's account on the
-    post, from its forecasts section on. None if Metaculus does not have it.
-    """
-    answer = reader.get_json(
-        "/comments/", {"post": post_id, "author": user_id, "limit": 50}, missing_ok=(400, 404)
-    )
+def _latest_of_ours(answer: Any, user_id: int, post_id: int) -> dict[str, Any] | None:
+    """The newest comment of our account on this post in a comments listing, or None."""
     results = answer.get("results") if isinstance(answer, dict) else answer
     if not isinstance(results, list):
         return None
     ours = [
         c for c in results
-        if isinstance(c, dict) and _author_id(c) == user_id and isinstance(c.get("text"), str)
+        if isinstance(c, dict) and _author_id(c) == user_id and isinstance(c.get("text"), str) and c["text"].strip()
+        and c.get("on_post", post_id) == post_id and c.get("is_soft_deleted") is not True
     ]
     if not ours:
         return None
     oldest = datetime.min.replace(tzinfo=timezone.utc)
-    latest = max(enumerate(ours), key=lambda pair: (parse_time(pair[1].get("created_at")) or oldest, pair[0]))[1]
+    # The listing is newest first, so of two with one time the earlier listed is the later.
+    return max(enumerate(ours), key=lambda pair: (parse_time(pair[1].get("created_at")) or oldest, -pair[0]))[1]
+
+
+def bot_reasoning(reader: MetaculusReader, user_id: int, post_id: int) -> str | None:
+    """
+    The bot's own reasoning: the latest comment of the bot's account on the
+    post, from its forecasts section on. None if Metaculus does not have it.
+
+    The private comments are asked for first, and the public ones only when
+    none of ours is private: Metaculus makes a bot's comments public later.
+    An archived comment is listed cut short, so its whole text is read by its
+    ID. When that is gone or still cut short the answer is None: a text cut
+    short is never used, and an older comment never stands in for the last.
+    """
+    latest: dict[str, Any] | None = None
+    for private in (True, False):
+        answer = reader.get_json(
+            "/comments/", comments_listing_params(post_id, user_id, private=private), missing_ok=(400, 404)
+        )
+        latest = _latest_of_ours(answer, user_id, post_id)
+        if latest is not None:
+            break
+    if latest is None:
+        return None
     text = latest["text"]
+    if cut_by_archive(latest):
+        comment_id = latest.get("id")
+        if not _is_int(comment_id):
+            return None
+        whole = reader.get_json(f"/comments/{comment_id}/")
+        text = whole_text(whole, comment_id)
+        if text is None or _author_id(whole) != user_id:
+            return None
     start = text.find("# FORECASTS")
     if start >= 0:
         text = text[start + len("# FORECASTS"):]
@@ -1321,9 +1355,8 @@ def review_worst_misses(
 
     reasoning: dict[int, str | None] = {}
     try:
-        me = reader.get_json("/users/me", missing_ok=(400, 404))
-        user_id = me.get("id") if isinstance(me, dict) else None
-        if _is_int(user_id):
+        user_id = own_user_id(reader.get_json(OWN_USER_PATH, missing_ok=(400, 404)))
+        if user_id is not None:
             for item in items:
                 reasoning[item.record["question_id"]] = bot_reasoning(reader, user_id, item.record["post_id"])
     except FetchStopped:

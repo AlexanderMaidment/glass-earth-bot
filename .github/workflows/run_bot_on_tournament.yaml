@@ -145,8 +145,8 @@ jobs:
           # up with an alert (1 to 20; unset: no limit).
           GLASS_EARTH_MAX_FAILED_RUNS: ${{ vars.GLASS_EARTH_MAX_FAILED_RUNS }}
           # Read-back (comments.py): read each forecast and comment back after
-          # posting. Unset or false: off, until the comments answer has been
-          # checked against the live site. A comment whose post fails is
+          # posting. Unset or false: off, until read-back has been checked
+          # against the live site. A comment whose post fails is
           # tried again and kept sealed for the next run either way.
           GLASS_EARTH_READ_BACK: ${{ vars.GLASS_EARTH_READ_BACK }}
           # L4: true sends research that fails to Claude Sonnet 5.5 and a

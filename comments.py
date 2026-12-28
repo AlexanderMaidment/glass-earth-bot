@@ -19,9 +19,10 @@ sent. Now (main.py):
 Read-back (off by default, GLASS_EARTH_READ_BACK=true switches it on): after
 a forecast and its comment are accepted, the bot reads both back. The
 forecast comes from /api/posts/<id>/, which the bot reads already. The
-comment comes from /api/comments/, and the shape of that answer has NOT been
-checked against the live site (no Metaculus call was allowed when this was
-written), which is why read-back is off until one call confirms it. A
+comment comes from /api/comments/, asked with our own author ID: without it
+Metaculus answers 403 (seen on 27 Dec 2026, when the real bank was pulled).
+That pull read our comments with these parameters; read-back itself has not
+run live, which is why it is still off. A
 read-back the bot cannot do or cannot understand is a warning and switches
 read-back off for the rest of the run; it never fails a question and never
 posts a comment twice.
@@ -304,15 +305,63 @@ def comment_in_listing(listing: Any, text: str) -> bool | None:
     return False
 
 
-# Our private comments on one post, newest first: the listing read-back and
-# the comment sweep (scripts/coverage_alert.py, L5) both read. Not yet
-# checked against the live site.
+# Our comments on one post, newest first: the listing that read-back, the
+# comment sweep (scripts/coverage_alert.py, L5) and the learning loop read.
+# The bank pull read our comments with these parameters on 27 Dec 2026.
 COMMENTS_LIMIT = 20
+# Metaculus archives a bot's comments after 30 days. A listing then gives only
+# the first 200 characters and this notice; the whole text is at
+# /api/comments/<comment id>/, or gone (404).
+ARCHIVE_STUB_CHARACTERS = 200
+ARCHIVE_NOTICE = "### WARNING: Content Truncated\nThis comment has been archived"
+OWN_USER_PATH = "/users/me/"
 
 
-def comments_listing_params(post_id: int) -> dict[str, Any]:
-    """The parameters of /api/comments/ for our private comments on one post."""
-    return {"post": post_id, "is_private": "true", "limit": COMMENTS_LIMIT, "sort": "-created_at"}
+def own_user_id(answer: Any) -> int | None:
+    """
+    Our own user ID from the answer of /api/users/me/, or None. Only the ID
+    is ever taken: the rest of that answer holds account details, and is
+    never kept, shown or logged.
+    """
+    found = answer.get("id") if isinstance(answer, Mapping) else None
+    return found if isinstance(found, int) and not isinstance(found, bool) and found > 0 else None
+
+
+def comments_listing_params(post_id: int, author_id: int, *, private: bool = True) -> dict[str, Any]:
+    """
+    The parameters of /api/comments/ for our own comments on one post.
+    Metaculus answers 403 without `author`. The listing holds our private
+    comments, or with private=False the public ones: Metaculus makes a bot's
+    comments public later.
+    """
+    params: dict[str, Any] = {"post": post_id, "author": author_id}
+    if private:
+        params["is_private"] = "true"
+    return {**params, "limit": COMMENTS_LIMIT, "sort": "-created_at"}
+
+
+def cut_by_archive(comment: Mapping[str, Any]) -> bool:
+    """Whether a listing's comment is Metaculus's stub of an archived one, not the comment."""
+    text = comment.get("text")
+    return comment.get("is_text_archived") is True or (isinstance(text, str) and _ends_in_notice(text))
+
+
+def whole_text(answer: Any, comment_id: int) -> str | None:
+    """
+    An archived comment's whole text from /api/comments/<comment id>/, or
+    None. That answer still says is_text_archived, so the text itself shows
+    whether it is whole. A text cut short is never returned.
+    """
+    if not isinstance(answer, Mapping) or answer.get("id") != comment_id:
+        return None
+    text = answer.get("text")
+    if not isinstance(text, str) or _ends_in_notice(text) or len(text) <= ARCHIVE_STUB_CHARACTERS:
+        return None
+    return text
+
+
+def _ends_in_notice(text: str) -> bool:
+    return ARCHIVE_NOTICE in text.replace("\r\n", "\n")[-600:]
 
 
 def comment_count(listing: Any, post_id: int) -> int | None:

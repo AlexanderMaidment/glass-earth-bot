@@ -18,7 +18,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from support import FAKE_TOKEN, REPO, OfflineTestCase  # noqa: I001  (blocks the network first)
+from support import ACCOUNT_DETAIL, FAKE_TOKEN, OWN_ID, REPO, OfflineTestCase  # noqa: I001  (blocks the network first)
 
 import requests
 from forecasting_tools import MetaculusClient
@@ -356,13 +356,19 @@ class CommentFakeApi(FakeApi):
         super().__init__()
         self.comments = {}
         self.comments_answer = None  # a body to send for every comments listing instead
+        self.own_user = {"id": OWN_ID, "username": "SYNTHETIC-bot", "email": ACCOUNT_DETAIL}
 
     def __call__(self, url, params=None, headers=None, timeout=None):
+        if url == "https://www.metaculus.com/api/users/me/" and self.answer is None:
+            self.calls.append({"url": url, "params": dict(params or {}), "headers": dict(headers or {})})
+            return FakeResponse(200, self.own_user)
         if url != "https://www.metaculus.com/api/comments/":
             return super().__call__(url, params=params, headers=headers, timeout=timeout)
         self.calls.append({"url": url, "params": dict(params or {}), "headers": dict(headers or {})})
         if self.answer is not None:
             return FakeResponse(*self.answer)
+        if (params or {}).get("author") != OWN_ID:
+            return FakeResponse(403, {})  # as the live site answers without our own user ID
         if self.comments_answer is not None:
             return FakeResponse(200, self.comments_answer)
         return FakeResponse(200, {"results": self.comments.get(params["post"], [])})
@@ -475,7 +481,10 @@ class CommentSweepTest(OfflineTestCase):
         self.api.comments[101] = [our_comment(101)]
         self.sweep()
         (get,) = self.comment_gets()
-        self.assertEqual(get["params"], {"post": 101, "is_private": "true", "limit": 20, "sort": "-created_at"})
+        self.assertEqual(
+            get["params"],
+            {"post": 101, "author": OWN_ID, "is_private": "true", "limit": 20, "sort": "-created_at"},
+        )
         self.assertEqual(get["headers"]["Authorization"], f"Token {FAKE_TOKEN}")
         self.assertEqual(self.pauses, [coverage_alert.PAUSE_SECONDS] * (len(self.api.calls) - 1))
 
@@ -495,6 +504,23 @@ class CommentSweepTest(OfflineTestCase):
                 self.assertIn("::error title=Comment sweep failed::", text)
                 self.assertIn("not in the shape expected", text)
                 self.assertEqual(len(self.comment_gets()), 1)
+
+    def test_our_own_id_is_read_once_and_nothing_else_of_the_account_is_shown(self):
+        self.api.open[FE] = [post(101, made(1001, made_hours_ago=3)), post(111, made(1011, made_hours_ago=3))]
+        self.api.comments[101] = [our_comment(101)]
+        _, text, summary = self.sweep()
+        self.assertEqual(len(self.comment_gets()), 2)
+        self.assertEqual(len([c for c in self.api.calls if c["url"].endswith("/users/me/")]), 1)
+        self.assertNotIn(ACCOUNT_DETAIL, text + summary)
+
+    def test_with_no_id_the_sweep_stops_and_names_no_post(self):
+        self.api.open[FE] = [post(101, made(1001, made_hours_ago=3))]
+        self.api.own_user = {"email": ACCOUNT_DETAIL}
+        code, text, summary = self.sweep()
+        self.assertEqual(code, 1)
+        self.assertIn("our own user ID did not come back", text)
+        self.assertEqual(self.comment_gets(), [])
+        self.assertNotIn(ACCOUNT_DETAIL, text + summary)
 
     def test_a_refusal_stops_the_sweep(self):
         self.api.open[FE] = [post(101, made(1001, made_hours_ago=3))]
