@@ -306,6 +306,28 @@ reserves, and the failed draws' quarter. A second ask is made only if its
 worst case fits in all of them at that moment. `GLASS_EARTH_P2_NUMERIC` stays
 unset, so setting this one variable to `false` is the way back.
 
+### How many draws, and the unposted single forecast
+
+Two repository variables, read only while `GLASS_EARTH_PARITY` is on. With
+both unset the bot does what it always did. Any value not named here stops the
+run before anything is fetched or spent.
+
+- `GLASS_EARTH_PARITY_DRAWS`: `5` (unset) or `3`. With `3` a question gets
+  three draws and has no spare one: if a draw fails, one more round makes the
+  ones missing, and with fewer than three after it today's single call is posted.
+- `GLASS_EARTH_PARITY_OLD_FORECAST`: `true` (unset) or `false`. With `false`
+  today's single forecast is no longer made beside the draws, so the sealed
+  record has no pair to compare them with. It is still made, and posted, when
+  the draws cannot be used.
+
+The cost of a question, from the 16 questions of 24 to 28 December 2026
+(calculated from `forecasts/spend.jsonl`):
+
+| | with the single forecast | without it |
+|---|---|---|
+| 5 draws | US$0.33 | US$0.29 |
+| 3 draws | US$0.24 | US$0.20 |
+
 ### P2's shadow and its allowance
 
 With the repository variable `GLASS_EARTH_P2_NUMERIC` set to `shadow`, P2

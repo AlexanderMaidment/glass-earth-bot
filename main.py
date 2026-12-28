@@ -2215,7 +2215,7 @@ class GlassEarthBot(ForecastBot):
                 why = "P2 has no bounds for its range"
             note(parity.draws_line(
                 question_id, question.id_of_post,
-                f"0 of {parity.DRAWS} draws read: {why}; posted: today's path",
+                f"0 of {self.parity.draws} draws read: {why}; posted: today's path",
             ))
             return None
         # The bot's own test of high value: it sets the question's cap (answer 6 of
@@ -2259,6 +2259,8 @@ class GlassEarthBot(ForecastBot):
             kept=kept,
             # A high-value question takes the low-value cap's plan where its own cap's gives less.
             low_value_cap=self.parity.question_cap(False) if high else None,
+            draws_wanted=self.parity.draws,
+            old_wanted=self.parity.old_forecast,
         )
         if on_p2 and plan.draws:
             question_tokens = estimate_tokens(
@@ -2389,6 +2391,8 @@ class GlassEarthBot(ForecastBot):
             old = run.old
         elif not stands:
             old = {"made": False, "why": "the posted forecast is today's single call"}
+        elif not self.parity.old_forecast:
+            old = {"made": False, "why": f"switched off ({parity.OLD_FORECAST_ENV})"}
         elif not plan.old_forecast:
             old = {"made": False, "why": "dropped by the plan"}
         elif run is not None and run.limited in parity.LIMITS_THAT_DROP_OLD:
@@ -2426,12 +2430,12 @@ class GlassEarthBot(ForecastBot):
             # (_aggregate_predictions). Made once here as well, so that draws it
             # cannot take fall back under the net above, not fail the question.
             await self._aggregate_predictions([prediction.prediction_value for prediction in predictions], question)
-        # Fewer than five draws read: the run says why, by IDs (ruling 15).
-        why = parity.why_fewer_draws(plan, run)
+        # Fewer draws read than the setting asks (five unless set): the run says why, by IDs (ruling 15).
+        why = parity.why_fewer_draws(plan, run, self.parity.draws)
         if not_pooled is not None:
             assert run is not None
             why = (
-                f"{len(run.read)} of {parity.DRAWS} draws read, but they could not be pooled ({not_pooled}); "
+                f"{len(run.read)} of {self.parity.draws} draws read, but they could not be pooled ({not_pooled}); "
                 "posted: today's single call"
             )
         if why is not None:
@@ -3401,7 +3405,7 @@ class GlassEarthBot(ForecastBot):
             # no draws and no paired record. The type only, as elsewhere.
             note(parity.draws_line(
                 question.id_of_question, question.id_of_post,
-                f"0 of {parity.DRAWS} draws read: no plan ({type(error).__name__}); posted: today's path",
+                f"0 of {self.parity.draws} draws read: no plan ({type(error).__name__}); posted: today's path",
             ))
             plan = None
         reserved = route.reserved_usd

@@ -74,6 +74,17 @@ more limits apply, both on worst cases:
   when the question starts, from money and counts only: arrival order
   decides, never the question's content.
 
+TWO SETTINGS OF 28 DEC 2026, each read only while GLASS_EARTH_PARITY is on.
+Unset, both leave everything in this file as it is written here.
+
+- GLASS_EARTH_PARITY_DRAWS (5 or 3, unset: 5): how many draws a question's
+  plan asks for. With 3 there is no spare draw: one that fails sends the
+  question to the one more round, as in the three-draw plan above.
+- GLASS_EARTH_PARITY_OLD_FORECAST (true or false, unset: true): false makes no
+  unposted single forecast beside the draws, so no question has a pair and no
+  room is held for one. Today's single call is still made, and posted, when
+  the draws do not stand: no question is skipped.
+
 NUMERIC (GLASS_EARTH_PARITY_NUMERIC, off by default; it acts only while
 GLASS_EARTH_PARITY is on). A numeric or discrete question whose range P2 can
 use (p2_numeric.bounds_for) gets the same five draws, on P2's path
@@ -300,7 +311,10 @@ MODEL_ENV = "GLASS_EARTH_PARITY_MODEL"
 MAX_USD_ENV = "GLASS_EARTH_PARITY_MAX_USD"
 HIGH_VALUE_MAX_USD_ENV = "GLASS_EARTH_PARITY_HIGH_VALUE_MAX_USD"
 NUMERIC_ENV = "GLASS_EARTH_PARITY_NUMERIC"
+DRAWS_ENV = "GLASS_EARTH_PARITY_DRAWS"
+OLD_FORECAST_ENV = "GLASS_EARTH_PARITY_OLD_FORECAST"
 
+# The draws a question gets, unless GLASS_EARTH_PARITY_DRAWS says 3.
 DRAWS = 5
 MIN_DRAWS = 3
 # How the spend log names the calls parity adds.
@@ -351,6 +365,7 @@ DRAW_EFFORT: dict[str, str] = {
 DEFAULT_MODEL = "anthropic/claude-opus-5.5"
 
 LEVEL_FULL = "five_and_old"
+LEVEL_THREE_AND_OLD = "three_and_old"  # only with GLASS_EARTH_PARITY_DRAWS at 3
 LEVEL_FIVE = "five"
 LEVEL_THREE = "three"
 LEVEL_SINGLE = "single"
@@ -403,6 +418,10 @@ class ParitySettings:
     high_value_max_usd: Decimal = DEFAULT_HIGH_VALUE_MAX_USD
     # GLASS_EARTH_PARITY_NUMERIC as set. It acts only while `on` (takes_numeric).
     numeric: bool = False
+    # GLASS_EARTH_PARITY_DRAWS: DRAWS or MIN_DRAWS.
+    draws: int = DRAWS
+    # GLASS_EARTH_PARITY_OLD_FORECAST: whether today's single forecast is made unposted beside the draws.
+    old_forecast: bool = True
 
     @property
     def takes_numeric(self) -> bool:
@@ -418,11 +437,16 @@ class ParitySettings:
 
     def describe(self) -> str:
         """One line for the run log. It holds settings only."""
+        old = (
+            ", plus today's single forecast, unposted."
+            if self.old_forecast
+            else f". Today's single forecast is not made beside them ({OLD_FORECAST_ENV})."
+        )
         return (
-            f"Parity: on ({PARITY_ENV}). A binary or multiple choice question gets {DRAWS} forecasts from "
+            f"Parity: on ({PARITY_ENV}). A binary or multiple choice question gets {self.draws} forecasts from "
             f"{self.model_label} at reasoning effort {self.effort} ({MODEL_ENV}), at most "
             f"US${money_text(self.max_usd)} a question ({MAX_USD_ENV}) and US${money_text(self.high_value_max_usd)} "
-            f"a high-value one ({HIGH_VALUE_MAX_USD_ENV}), plus today's single forecast, unposted."
+            f"a high-value one ({HIGH_VALUE_MAX_USD_ENV}){old}"
         )
 
     def describe_numeric(self) -> str | None:
@@ -432,7 +456,7 @@ class ParitySettings:
         if not self.on:
             return f"Parity numeric: {NUMERIC_ENV} is on, but parity is off ({PARITY_ENV}), so it does nothing."
         return (
-            f"Parity numeric: on ({NUMERIC_ENV}). A numeric or discrete question gets {DRAWS} forecasts on P2's path "
+            f"Parity numeric: on ({NUMERIC_ENV}). A numeric or discrete question gets {self.draws} forecasts on P2's path "
             f"under the same limits; at least {MIN_DRAWS} must be read, else it keeps today's path."
         )
 
@@ -479,6 +503,30 @@ def parity_model_from_env(environ: Mapping[str, str] | None = None) -> str:
     return name
 
 
+def parity_draws_from_env(environ: Mapping[str, str] | None = None) -> int:
+    """GLASS_EARTH_PARITY_DRAWS: 5 or 3; unset is 5."""
+    raw = (os.environ if environ is None else environ).get(DRAWS_ENV)
+    if _unset(raw):
+        return DRAWS
+    assert raw is not None
+    for draws in (DRAWS, MIN_DRAWS):
+        if raw.strip() == str(draws):
+            return draws
+    raise ParitySettingError(f"{DRAWS_ENV} must be {DRAWS} or {MIN_DRAWS}, but it is {raw!r}. Leave it unset for {DRAWS}.")
+
+
+def parity_old_forecast_from_env(environ: Mapping[str, str] | None = None) -> bool:
+    """GLASS_EARTH_PARITY_OLD_FORECAST: true or false, any case; true when unset."""
+    raw = (os.environ if environ is None else environ).get(OLD_FORECAST_ENV)
+    if _unset(raw):
+        return True
+    assert raw is not None
+    text = raw.strip().lower()
+    if text in ("true", "false"):
+        return text == "true"
+    raise ParitySettingError(f"{OLD_FORECAST_ENV} must be true or false, but it is {raw!r}. Leave it unset for true.")
+
+
 def _cap_from_env(environ: Mapping[str, str] | None, name: str, default: Decimal) -> Decimal:
     """A per-question cap setting: an amount above zero; unset is the default."""
     raw = (os.environ if environ is None else environ).get(name)
@@ -521,6 +569,8 @@ def settings_from_env(environ: Mapping[str, str] | None = None) -> ParitySetting
         max_usd=parity_max_usd_from_env(environ),
         high_value_max_usd=parity_high_value_max_usd_from_env(environ),
         numeric=numeric,
+        draws=parity_draws_from_env(environ),
+        old_forecast=parity_old_forecast_from_env(environ),
     )
 
 
@@ -862,10 +912,15 @@ def choose_plan(
     single_call_price: Decimal | None = None,
     kept: Decimal | None = None,
     low_value_cap: Decimal | None = None,
+    draws_wanted: int = DRAWS,
+    old_wanted: bool = True,
 ) -> Plan:
     """
     The most the money allows, in this order: five draws and the unposted
-    single forecast, five draws, three draws, today's single call. `room` is
+    single forecast, five draws, three draws, today's single call. With
+    `draws_wanted` at 3 (GLASS_EARTH_PARITY_DRAWS) the levels of five are three
+    draws and that forecast, then three draws; without `old_wanted`
+    (GLASS_EARTH_PARITY_OLD_FORECAST) there is no level with it. `room` is
     what is left of the daily cap after everything committed, this question
     on today's path at its worst case, and both reserves
     (room_after_reserves). A level's extra is its calls at their worst
@@ -894,16 +949,18 @@ def choose_plan(
     caps = [max_usd]
     if low_value_cap is not None and low_value_cap < max_usd:
         caps.append(low_value_cap)
-    levels = (
-        (LEVEL_FULL, DRAWS, True, DRAWS * draw_worst + old_worst),
-        (LEVEL_FIVE, DRAWS, False, DRAWS * draw_worst),
-        (LEVEL_THREE, MIN_DRAWS, False, MIN_DRAWS * draw_worst),
-    )
+    levels: list[tuple[str, int, bool, Decimal]] = []
+    if old_wanted:
+        with_old = LEVEL_FULL if draws_wanted == DRAWS else LEVEL_THREE_AND_OLD
+        levels.append((with_old, draws_wanted, True, draws_wanted * draw_worst + old_worst))
+    if draws_wanted == DRAWS:
+        levels.append((LEVEL_FIVE, DRAWS, False, DRAWS * draw_worst))
+    levels.append((LEVEL_THREE, MIN_DRAWS, False, MIN_DRAWS * draw_worst))
     for level, draws, old_forecast, worst in levels:
         for cap in caps:
             extra = min(worst, cap)
             if extra <= room:
-                why = "room above the reserve" if level == LEVEL_FULL else "the reserve left room for this much"
+                why = "room above the reserve" if level == levels[0][0] else "the reserve left room for this much"
                 if cap != max_usd:
                     why += (
                         f", under the low-value cap: the room held less than the US${money_display(min(worst, max_usd))} "
@@ -1260,7 +1317,7 @@ async def run_draws(
 
 def draws_line(question_id: Any, post_id: Any, text: str) -> str:
     """
-    The run's line for a question that got fewer than DRAWS draws read
+    The run's line for a question that got fewer draws read than its setting asks
     (ruling 15): its IDs, then why. The text holds money, counts, limit
     names and exception types only, never anything of the question or of an
     answer: run_log.note() shows it in a live run's public console. (rule)
@@ -1287,18 +1344,18 @@ def why_no_pair(old: Mapping[str, Any] | None) -> str | None:
     return f"the unposted single forecast was dropped ({old['why']}): this question has no pair"
 
 
-def why_fewer_draws(plan: Plan, run: DrawRun | None) -> str | None:
+def why_fewer_draws(plan: Plan, run: DrawRun | None, wanted: int = DRAWS) -> str | None:
     """
-    How many draws were read and why fewer than DRAWS, from the question's
-    plan and draws; None when all DRAWS were read. Text length and prize
+    How many draws were read and why fewer than `wanted` (ParitySettings.draws),
+    from the question's plan and draws; None when that many were read. Text length and prize
     value reach a plan only as money (worst cases and the high-value
     reserve), so the money that set the plan is the reason given for it.
     """
     read = len(run.read) if run is not None else 0
-    if read >= DRAWS:
+    if read >= wanted:
         return None
     reasons: list[str] = []
-    if plan.draws < DRAWS:
+    if plan.draws < wanted:
         reasons.append(f"the plan gave {plan.draws or 'none'}: {plan.why}{_money_behind(plan)}")
     if run is not None:
         failed = Counter(draw.error or "unknown" for draw in run.draws if draw.outcome == "failed")
@@ -1315,7 +1372,7 @@ def why_fewer_draws(plan: Plan, run: DrawRun | None) -> str | None:
             )
             reasons.append(f"the {run.limited} stopped the draws{kept}")
     posted = "the draws' aggregate" if run is not None and run.stands else "today's single call"
-    return f"{read} of {DRAWS} draws read: {'; '.join(reasons) or 'no reason recorded'}; posted: {posted}"
+    return f"{read} of {wanted} draws read: {'; '.join(reasons) or 'no reason recorded'}; posted: {posted}"
 
 
 def _money_behind(plan: Plan) -> str:

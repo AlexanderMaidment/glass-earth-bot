@@ -171,8 +171,14 @@ jobs:
           # GLASS_EARTH_PARITY_NUMERIC: true gives numeric and discrete
           # questions five forecasts too, on P2's path; it acts only while
           # GLASS_EARTH_PARITY is on. Unset or false: off.
+          # GLASS_EARTH_PARITY_DRAWS: 3 asks for three forecasts, not five.
+          # Unset: 5. GLASS_EARTH_PARITY_OLD_FORECAST: false stops today's
+          # single forecast beside them, so no question has a pair. Unset or
+          # true: it is made. Both are read only while parity is on.
           GLASS_EARTH_PARITY: ${{ vars.GLASS_EARTH_PARITY }}
           GLASS_EARTH_PARITY_NUMERIC: ${{ vars.GLASS_EARTH_PARITY_NUMERIC }}
+          GLASS_EARTH_PARITY_DRAWS: ${{ vars.GLASS_EARTH_PARITY_DRAWS }}
+          GLASS_EARTH_PARITY_OLD_FORECAST: ${{ vars.GLASS_EARTH_PARITY_OLD_FORECAST }}
           GLASS_EARTH_PARITY_MODEL: ${{ vars.GLASS_EARTH_PARITY_MODEL }}
           GLASS_EARTH_PARITY_MAX_USD: ${{ vars.GLASS_EARTH_PARITY_MAX_USD }}
           GLASS_EARTH_PARITY_HIGH_VALUE_MAX_USD: ${{ vars.GLASS_EARTH_PARITY_HIGH_VALUE_MAX_USD }}
