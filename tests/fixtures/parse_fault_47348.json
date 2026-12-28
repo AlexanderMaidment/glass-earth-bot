@@ -121,7 +121,7 @@
       ]
     },
     "names_that_are_not_options": {
-      "what": "The final lines use the prompt's placeholder names. The parser copies them, and none is an option.",
+      "what": "The final lines use the prompt's placeholder names. The parser copies them, and none is an option. Refused until 28 December 2026, read by place since.",
       "forecaster_answer": [
         "Reference class and base rate: SYNTHETIC.",
         "Current evidence: SYNTHETIC.",

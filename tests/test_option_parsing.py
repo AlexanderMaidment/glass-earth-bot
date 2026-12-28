@@ -21,6 +21,8 @@ from option_parsing import (
     FlatAnswer,
     RawPredictedOption,
     RawPredictedOptionList,
+    agreed_reading,
+    labels_as_options,
     option_list_from_raw,
     refuse_flat_options,
 )
@@ -188,6 +190,96 @@ class OptionListFromRaw(unittest.TestCase):
         self.assertEqual(len(got.predicted_options), 12)
 
 
+THREE = ["Below 90", "90 to 100", "Above 100"]
+LABEL_STYLES = ("Option_{}", "Option {}", "{}")
+
+
+class LabelsInPlaceOfNames(unittest.TestCase):
+    """The prompt's own "Option_A: Probability_A" kept in place of the options' names."""
+
+    def read(self, options, pairs):
+        return {
+            o.option_name: round(o.probability, 9)
+            for o in option_list_from_raw(options, raw(pairs)).predicted_options
+        }
+
+    def refused(self, options, pairs):
+        self.assertIsNone(labels_as_options(options, raw(pairs)))
+        with self.assertLogs("option_parsing", level="WARNING"), self.assertRaises(ValueError):
+            option_list_from_raw(options, raw(pairs))
+
+    def test_each_style_is_read_by_place(self):
+        for style in LABEL_STYLES:
+            for values in ((0.2, 0.5, 0.3), (20, 50, 30)):
+                with self.subTest(style=style, values=values):
+                    pairs = [(style.format(letter), v) for letter, v in zip("ABC", values)]
+                    self.assertEqual(self.read(THREE, pairs), dict(zip(THREE, (0.2, 0.5, 0.3))))
+
+    def test_the_same_numbers_as_with_the_names(self):
+        letters = "ABCDEFGHIJKL"
+        by_name = option_list_from_raw(OPTIONS, raw(zip(OPTIONS, SHARES_98_5)))
+        by_label = option_list_from_raw(OPTIONS, raw(zip([f"Option_{x}" for x in letters], SHARES_98_5)))
+        self.assertEqual(by_name, by_label)
+
+    def test_a_wrong_count_is_refused(self):
+        self.refused(THREE, [("Option_A", 0.4), ("Option_B", 0.6)])
+        self.refused(THREE, [("Option_A", 0.2), ("Option_B", 0.3), ("Option_C", 0.3), ("Option_D", 0.2)])
+
+    def test_a_repeated_label_is_refused(self):
+        self.refused(THREE, [("Option_A", 0.2), ("Option_B", 0.5), ("Option_B", 0.3)])
+        self.refused(THREE, [("Option_A", 0.1), ("Option_A", 0.2), ("Option_B", 0.5), ("Option_C", 0.3)])
+
+    def test_mixed_styles_are_refused(self):
+        self.refused(THREE, [("Option_A", 0.2), ("Option B", 0.5), ("Option_C", 0.3)])
+        self.refused(THREE, [("A", 0.2), ("Option B", 0.5), ("Option C", 0.3)])
+
+    def test_a_gap_or_another_order_is_refused(self):
+        self.refused(THREE, [("Option_A", 0.2), ("Option_B", 0.5), ("Option_D", 0.3)])
+        self.refused(THREE, [("Option_B", 0.5), ("Option_A", 0.2), ("Option_C", 0.3)])
+
+    def test_other_styles_are_refused(self):
+        for style in ("option_{}", "Choice {}", "{})", "Option-{}", "Option_{} (90)"):
+            with self.subTest(style=style):
+                self.refused(THREE, [(style.format(x), v) for x, v in zip("ABC", (0.2, 0.5, 0.3))])
+        self.refused(THREE, [("Option_1", 0.2), ("Option_2", 0.5), ("Option_3", 0.3)])
+
+    def test_a_label_beside_a_real_name_is_not_read_by_place(self):
+        # As before the fix: the names that match are kept, and their sum refuses the list.
+        with self.assertLogs("option_parsing", level="WARNING"), self.assertRaises(ValueError):
+            option_list_from_raw(THREE, raw([("Below 90", 0.2), ("Option_B", 0.5), ("Option_C", 0.3)]))
+
+    def test_options_that_are_themselves_labels_are_read_by_name(self):
+        for style in LABEL_STYLES:
+            with self.subTest(style=style):
+                # Shown in another order than the alphabet's: the name decides, never the place.
+                options = [style.format(x) for x in "BCA"]
+                pairs = [(style.format(x), v) for x, v in zip("ABC", (0.2, 0.5, 0.3))]
+                self.assertEqual(self.read(options, pairs), dict(zip(options, (0.5, 0.3, 0.2))))
+
+    def test_labels_are_refused_when_an_option_is_itself_a_label(self):
+        # "Option_A" could be the option named "A" or the first one shown.
+        labels = [("Option_A", 0.2), ("Option_B", 0.5), ("Option_C", 0.3)]
+        self.refused(["B", "C", "A"], labels)
+        self.refused(["Below 90", "Above 100", "A"], labels)
+        self.refused(["Option X", "Option Y", "Option Z"], [("A", 0.2), ("B", 0.5), ("C", 0.3)])
+
+    def test_more_options_than_letters_are_refused(self):
+        options = [f"Shade number {n}" for n in range(27)]
+        self.refused(options, [(f"Option_{x}", 1 / 26) for x in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"])
+
+    def test_the_parsers_two_readings_may_differ_in_label_and_name(self):
+        by_name = raw(zip(THREE, (0.2, 0.5, 0.3)))
+        by_label = raw([("Option_A", 20), ("Option_B", 50), ("Option_C", 30)])
+        self.assertIs(agreed_reading(THREE, [by_label, by_name]), by_label)
+        other = raw([("Option_A", 50), ("Option_B", 20), ("Option_C", 30)])
+        with self.assertRaises(ValueError):
+            agreed_reading(THREE, [other, by_name])
+
+    def test_an_equal_split_by_label_is_still_flat(self):
+        with self.assertRaises(FlatAnswer):
+            refuse_flat_options(option_list_from_raw(THREE, raw([(x, 1 / 3) for x in "ABC"])))
+
+
 class InsideTheBot(OfflineTestCase):
     def forecast(self, text, *questions):
         def answer(model, prompt, n):
@@ -232,6 +324,13 @@ class InsideTheBot(OfflineTestCase):
         [report] = self.forecast(final_lines(WRITTEN, SHARES_102))
         got = self.assert_forecast(report)
         self.assertAlmostEqual(got["Shade L"], 2 / 102, places=9)
+
+    def test_the_prompts_own_labels_give_a_forecast_when_the_parser_keeps_them(self):
+        [report] = self.forecast(final_lines([f"Option_{x}" for x in "ABCDEFGHIJKL"], SHARES_102))
+        got = self.assert_forecast(report)
+        self.assertAlmostEqual(got["Shade A"], 22 / 102, places=9)
+        self.assertAlmostEqual(got["Shade L"], 2 / 102, places=9)
+        self.assertEqual(len(self.parser_calls()), 2)
 
     def test_unreadable_probabilities_give_no_forecast_and_an_alert(self):
         # L3: no default answer. Before it, the last try sent every option

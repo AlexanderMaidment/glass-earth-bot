@@ -13,6 +13,12 @@ the fingerprint, then add a line at the top of the list:
 A model chosen by a repository variable is a setting, not code: log a change
 of one here by hand. Earlier changes are in the git history and LESSONS.md.
 
+- 2026-12-28 (fingerprint 0c0c5a95aced): A multiple choice answer that
+  names the options "Option_A", "Option_B" and on, as the prompt's own last
+  lines do, is now read by the order the options were shown in. Only a full
+  set of such labels, in one style and in order, is read, and never when an
+  option is itself called that. It was refused before, as any other name
+  still is. No prompt and no model id changed.
 - 2026-12-24 (fingerprint 0c0c5a95aced): A reply of today's single forecast
   that was refused, ended in an error or was cut off at its token limit is
   now a failed try, even if it holds text, and never a forecast. So is one

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import logging
 import re
+import string
 from typing import Sequence
 
 from forecasting_tools import PredictedOptionList
@@ -51,6 +52,11 @@ FLAT_TOLERANCE = 1e-6
 # the same list in fractions differ by floating point rounding alone: 27.3 /
 # 100 is 0.27299999999999996.
 SAME_FORECAST_TOLERANCE = 1e-9
+
+
+# A label in place of an option's name, in the three styles read: "Option_A",
+# "Option A" and "A" (labels_as_options).
+LABEL = re.compile(r"(Option_|Option |)([A-Z])")
 
 
 class FlatAnswer(ValueError):
@@ -77,13 +83,64 @@ def option_key(name: str) -> str:
     return re.sub(r"[^0-9a-z]+", "", name.casefold())
 
 
+def labels_as_options(
+    options: Sequence[str], raw: RawPredictedOptionList
+) -> RawPredictedOptionList | None:
+    """
+    The list with each label replaced by the option it stands for, or None
+    when the names are not plainly labels.
+
+    The prompt shows the options in order, then the form of the final lines:
+    "Option_A: Probability_A", "Option_B: Probability_B". Some answers keep
+    those labels in place of the options' names (10 of 100 multiple choice
+    answers in the lab's test of 27 December 2026). The first label is then
+    the first option shown, and so on.
+
+    Read only when every name is a label of one style ("Option_A", "Option A"
+    or "A"), and the labels are A, B, C and on, in that order, one for each
+    option: so none is missing, extra, repeated or out of place. Not read when
+    an option of the question is itself a label ("Option B", "A"): its name
+    and its place could then mean two different options.
+    """
+    found = [LABEL.fullmatch(item.option_name.strip()) for item in raw.predicted_options]
+    if not found or None in found or len({match.group(1) for match in found}) != 1:
+        return None
+    if [match.group(2) for match in found] != list(string.ascii_uppercase[: len(options)]):
+        return None
+    if len(options) > len(string.ascii_uppercase):
+        return None
+    if any(re.fullmatch(r"(option)?[a-z]", option_key(option)) for option in options):
+        return None
+    return RawPredictedOptionList(
+        predicted_options=[
+            RawPredictedOption(option_name=option, probability=item.probability)
+            for option, item in zip(options, raw.predicted_options)
+        ]
+    )
+
+
 def _values_by_option(
     options: Sequence[str], raw: RawPredictedOptionList
 ) -> tuple[dict[str, float], list[str]]:
     """
     The probabilities read, by the option each name matches (see
-    option_list_from_raw), and the names read that match no option.
+    option_list_from_raw), and the names read that match no option. The
+    options' own names come first: labels are tried only when no name read is
+    an option's.
     """
+    values, unmatched = _values_by_name(options, raw)
+    if not values:
+        labelled = labels_as_options(options, raw)
+        if labelled is not None:
+            logger.info("The answer names the options by label, in the order shown: read by place")
+            values, unmatched = _values_by_name(options, labelled)
+    return values, unmatched
+
+
+def _values_by_name(
+    options: Sequence[str], raw: RawPredictedOptionList
+) -> tuple[dict[str, float], list[str]]:
+    """The names matched with the options' own names only."""
     exact = {option: option for option in options}
     keys = [option_key(option) for option in options]
     by_key = {
@@ -113,7 +170,9 @@ def option_list_from_raw(
     A parsed name matches an option exactly, or by option_key, so "blue",
     "Blue." and " BLUE " all name the option "Blue"; when two options share a
     key, only exact names match. A name given more than once keeps its last
-    value, since the final answer comes last. Options the parser left out get
+    value, since the final answer comes last. When no name matches, a full
+    set of labels in order ("Option_A", "Option_B", ...) is read by place
+    (labels_as_options). Options the parser left out get
     0, which the guardrail raises to its floor. Values summing to about 100
     are percentages and are divided by 100.
 
