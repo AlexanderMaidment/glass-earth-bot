@@ -23,20 +23,20 @@ What glass-earth-bot learns from the questions it has forecast, once they resolv
 
 ## Calibration so far
 
-From the 232 resolved questions reported so far.
+From the 245 resolved questions reported so far.
 
 Yes/no questions, by our forecast of Yes. Each bin holds forecasts from its lower edge up to, not including, its upper edge; the last one includes 100%.
 
 | Forecast of Yes | Count | Mean forecast | Observed frequency of Yes |
 | --- | --- | --- | --- |
 | 0% to 10% | 2 | 2.5% | 0% |
-| 10% to 20% | 9 | 16.6% | 22.2% |
-| 20% to 30% | 13 | 23.1% | 38.5% |
+| 10% to 20% | 11 | 16.2% | 27.3% |
+| 20% to 30% | 14 | 23.2% | 35.7% |
 | 30% to 40% | 15 | 34.3% | 46.7% |
-| 40% to 50% | 13 | 42.5% | 30.8% |
-| 50% to 60% | 10 | 54.6% | 70% |
+| 40% to 50% | 14 | 42.5% | 35.7% |
+| 50% to 60% | 13 | 54.5% | 61.5% |
 | 60% to 70% | 6 | 62.3% | 66.7% |
-| 70% to 80% | 6 | 73.3% | 100% |
+| 70% to 80% | 7 | 73.9% | 100% |
 | 80% to 90% | 2 | 87% | 100% |
 | 90% to 100% | 1 | 90% | 100% |
 
@@ -44,15 +44,41 @@ By question type:
 
 | Type | Count | Mean Brier | Mean log score | Mean above uniform |
 | --- | --- | --- | --- | --- |
-| Yes/no | 77 | 0.208 | -0.599 | 0.094 |
-| Multiple choice | 33 | n/a | -1.206 | 0.404 |
-| Numeric | 67 | n/a | -4.778 | 0.476 |
-| Discrete | 55 | n/a | -3.436 | 0.510 |
+| Yes/no | 85 | 0.211 | -0.607 | 0.086 |
+| Multiple choice | 34 | n/a | -1.185 | 0.425 |
+| Numeric | 70 | n/a | -4.762 | 0.464 |
+| Discrete | 56 | n/a | -3.384 | 0.533 |
 | Date | 0 | n/a | n/a | n/a |
 
 ## Mornings
 
 Newest first.
+
+### 30 December 2026
+
+13 newly resolved questions.
+
+| Question | Type | Outcome | Our forecast | Brier | Log score | Above uniform | Metaculus baseline | Metaculus peer |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| [Question 46583](https://www.metaculus.com/questions/46350/) | Numeric | 2862.0 | 0.336% in the outcome's bin | n/a | -5.696 | -0.292 | -13.7 | 10.0 |
+| [Question 46731](https://www.metaculus.com/questions/46475/) | Yes/no | Yes | 17% Yes | 0.689 | -1.772 | -1.079 | -137.2 | -10.9 |
+| [Question 47013](https://www.metaculus.com/questions/46756/) | Multiple choice | option 1 of 5 | 61% on the outcome | n/a | -0.494 | 1.115 | 65.0 | 71.7 |
+| [Question 47079](https://www.metaculus.com/questions/46821/) | Yes/no | No | 58% Yes | 0.336 | -0.868 | -0.174 | -23.5 | -24.1 |
+| [Question 47199](https://www.metaculus.com/questions/46945/) | Yes/no | No | 12% Yes | 0.014 | -0.128 | 0.565 | 42.8 | 17.5 |
+| [Question 47183](https://www.metaculus.com/questions/46929/) | Numeric | above the upper bound | 5.7% beyond the bound | n/a | -2.867 | 0.129 | 4.7 | -25.1 |
+| [Question 47184](https://www.metaculus.com/questions/46930/) | Discrete | 0.0 | 60.2% in the outcome's bin | n/a | -0.508 | 1.794 | 84.0 | 21.5 |
+| [Question 47330](https://www.metaculus.com/questions/47079/) | Numeric | 872.5 | 0.948% in the outcome's bin | n/a | -4.658 | 0.746 | 37.0 | -7.5 |
+| [Question 47337](https://www.metaculus.com/questions/47086/) | Yes/no | No | 25% Yes | 0.062 | -0.288 | 0.405 | 55.5 | 28.0 |
+| [Question 47291](https://www.metaculus.com/questions/47040/) | Yes/no | Yes | 77% Yes | 0.053 | -0.261 | 0.432 | 61.9 | 28.0 |
+| [Question 47493](https://www.metaculus.com/questions/47247/) | Yes/no | Yes | 54% Yes | 0.212 | -0.616 | 0.077 | 10.3 | 32.0 |
+| [Question 47494](https://www.metaculus.com/questions/47248/) | Yes/no | No | 50% Yes | 0.250 | -0.693 | 0.000 | 0.0 | 18.5 |
+| [Question 47495](https://www.metaculus.com/questions/47249/) | Yes/no | Yes | 41.5% Yes | 0.342 | -0.879 | -0.186 | -24.9 | -7.6 |
+
+Worst misses:
+
+1. [Question 46731](https://www.metaculus.com/questions/46475/): 17% Yes, outcome Yes, log score -1.772. Cause: The forecast overweighted holiday entertainment patterns and tentpole releases while underestimating the chance of a major news event driving views to an individual.
+2. [Question 46583](https://www.metaculus.com/questions/46350/): 0.336% in the outcome's bin, outcome 2862.0, log score -5.696. Cause: It overweighted the recent slowdown and holiday risk, underestimating how quickly Tesla continued adding registered vehicles.
+3. [Question 47495](https://www.metaculus.com/questions/47249/): 41.5% Yes, outcome Yes, log score -0.879. Cause: It over-weighted improving recent momentum and typical October seasonality, underestimating how a near-zero annual cushion made even a modest monthly dip sufficient.
 
 ### 28 December 2026
 
