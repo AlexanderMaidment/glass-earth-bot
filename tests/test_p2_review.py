@@ -7,6 +7,7 @@ unit and answer here is SYNTHETIC.
 
 import asyncio
 import faulthandler
+from datetime import datetime, timedelta
 from unittest import mock
 
 # First: support refuses the network and keeps .env unread before anything else is imported.
@@ -582,14 +583,22 @@ def _f1_replay():
 
 
 def made_up_resolution(record, outcome):
-    """A made-up resolution line for a record of the bot's own run, on its 0 to 100 range."""
+    """
+    A made-up resolution line for a record of the bot's own run, on its 0 to 100 range. The ledger stamps a record with
+    the real clock, so the question closes a day after its record and resolves 12 hours later: a fixed date here would
+    one day come before the record, and F1 would rightly leave the forecast out.
+    """
+    recorded = datetime.fromisoformat(record["recorded_at_utc"].replace("Z", "+00:00"))
+    closed, resolved, fetched = (
+        (recorded + timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ") for hours in (24, 36, 60)
+    )
     return {
         "question_id": record["question_id"], "post_id": record["post_id"], "type": record["type"],
-        "status": "resolved", "resolution": outcome, "actual_resolve_time": "2026-12-29T00:00:00Z",
-        "actual_close_time": "2026-12-28T12:00:00Z", "scheduled_close_time": "2026-12-28T12:00:00Z",
+        "status": "resolved", "resolution": outcome, "actual_resolve_time": resolved,
+        "actual_close_time": closed, "scheduled_close_time": closed,
         "range_min": 0.0, "range_max": 100.0, "zero_point": None, "inbound_outcome_count": None,
         "open_lower_bound": True, "open_upper_bound": True, "group_post": None,
-        "fetched_at_utc": "2026-12-30T00:00:00Z", "synthetic": "SYNTHETIC",
+        "fetched_at_utc": fetched, "synthetic": "SYNTHETIC",
     }
 
 
