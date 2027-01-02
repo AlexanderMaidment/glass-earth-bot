@@ -23,19 +23,19 @@ What glass-earth-bot learns from the questions it has forecast, once they resolv
 
 ## Calibration so far
 
-From the 262 resolved questions reported so far.
+From the 277 resolved questions reported so far.
 
 Yes/no questions, by our forecast of Yes. Each bin holds forecasts from its lower edge up to, not including, its upper edge; the last one includes 100%.
 
 | Forecast of Yes | Count | Mean forecast | Observed frequency of Yes |
 | --- | --- | --- | --- |
-| 0% to 10% | 3 | 4% | 0% |
-| 10% to 20% | 12 | 15.7% | 33.3% |
-| 20% to 30% | 14 | 23.2% | 35.7% |
+| 0% to 10% | 4 | 3.5% | 0% |
+| 10% to 20% | 15 | 15.8% | 26.7% |
+| 20% to 30% | 15 | 23.2% | 33.3% |
 | 30% to 40% | 17 | 34.3% | 52.9% |
-| 40% to 50% | 14 | 42.5% | 35.7% |
+| 40% to 50% | 15 | 42.6% | 33.3% |
 | 50% to 60% | 13 | 54.5% | 61.5% |
-| 60% to 70% | 6 | 62.3% | 66.7% |
+| 60% to 70% | 7 | 62.3% | 71.4% |
 | 70% to 80% | 7 | 73.9% | 100% |
 | 80% to 90% | 2 | 87% | 100% |
 | 90% to 100% | 1 | 90% | 100% |
@@ -44,15 +44,41 @@ By question type:
 
 | Type | Count | Mean Brier | Mean log score | Mean above uniform |
 | --- | --- | --- | --- | --- |
-| Yes/no | 89 | 0.220 | -0.631 | 0.062 |
-| Multiple choice | 34 | n/a | -1.185 | 0.425 |
+| Yes/no | 96 | 0.209 | -0.604 | 0.089 |
+| Multiple choice | 37 | n/a | -1.149 | 0.443 |
 | Numeric | 79 | n/a | -4.790 | 0.457 |
-| Discrete | 60 | n/a | -3.397 | 0.558 |
+| Discrete | 65 | n/a | -3.385 | 0.585 |
 | Date | 0 | n/a | n/a | n/a |
 
 ## Mornings
 
 Newest first.
+
+### 2 January 2027
+
+15 newly resolved questions.
+
+| Question | Type | Outcome | Our forecast | Brier | Log score | Above uniform | Metaculus baseline | Metaculus peer |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| [Question 46708](https://www.metaculus.com/questions/46451/) | Yes/no | No | 23% Yes | 0.053 | -0.261 | 0.432 | 38.8 | 4.3 |
+| [Question 46733](https://www.metaculus.com/questions/46477/) | Multiple choice | option 4 of 4 | 57% on the outcome | n/a | -0.562 | 0.824 | 55.7 | 11.3 |
+| [Question 46753](https://www.metaculus.com/questions/46497/) | Yes/no | No | 13% Yes | 0.017 | -0.139 | 0.554 | 74.3 | 7.1 |
+| [Question 46735](https://www.metaculus.com/questions/46479/) | Multiple choice | option 4 of 4 | 45% on the outcome | n/a | -0.799 | 0.588 | 39.6 | 2.7 |
+| [Question 46887](https://www.metaculus.com/questions/46627/) | Multiple choice | option 2 of 4 | 42% on the outcome | n/a | -0.868 | 0.519 | 35.0 | 7.9 |
+| [Question 46896](https://www.metaculus.com/questions/46636/) | Yes/no | No | 18% Yes | 0.032 | -0.198 | 0.495 | 67.1 | 17.7 |
+| [Question 47016](https://www.metaculus.com/questions/46759/) | Discrete | above the upper bound | 5.7% beyond the bound | n/a | -2.867 | 0.129 | 6.1 | -21.2 |
+| [Question 47020](https://www.metaculus.com/questions/46763/) | Discrete | 4.0 | 6.4% in the outcome's bin | n/a | -2.745 | 0.918 | 43.2 | 10.1 |
+| [Question 47023](https://www.metaculus.com/questions/46766/) | Discrete | -29.3 | 1.2% in the outcome's bin | n/a | -4.398 | 0.724 | 33.8 | 10.7 |
+| [Question 46505](https://www.metaculus.com/questions/46275/) | Discrete | 0.0 | 37.3% in the outcome's bin | n/a | -0.987 | 3.458 | 161.4 | 46.2 |
+| [Question 47193](https://www.metaculus.com/questions/46939/) | Yes/no | No | 2% Yes | 0.000 | -0.020 | 0.673 | 91.3 | 9.2 |
+| [Question 47204](https://www.metaculus.com/questions/46950/) | Discrete | 15.8 | 0.557% in the outcome's bin | n/a | -5.191 | -0.691 | -34.3 | -20.6 |
+| [Question 47298](https://www.metaculus.com/questions/47047/) | Yes/no | No | 45% Yes | 0.203 | -0.598 | 0.095 | 13.7 | -2.8 |
+| [Question 47300](https://www.metaculus.com/questions/47049/) | Yes/no | No | 18% Yes | 0.032 | -0.198 | 0.495 | 67.3 | 15.7 |
+| [Question 47497](https://www.metaculus.com/questions/47251/) | Yes/no | Yes | 62% Yes | 0.144 | -0.478 | 0.215 | 28.9 | 22.8 |
+
+Worst misses:
+
+1. [Question 47204](https://www.metaculus.com/questions/46950/): 0.557% in the outcome's bin, outcome 15.8, log score -5.191. Cause: It anchored too heavily to one mid-December reading and underweighted how quickly a new low-cost model could lift DeepSeek’s request share.
 
 ### 1 January 2027
 
