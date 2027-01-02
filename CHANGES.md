@@ -13,6 +13,14 @@ the fingerprint, then add a line at the top of the list:
 A model chosen by a repository variable is a setting, not code: log a change
 of one here by hand. Earlier changes are in the git history and LESSONS.md.
 
+- 2027-01-01 (fingerprint 15e387a4f585): A setting, not set, so nothing
+  changes until it is (GLASS_EARTH_CODE_READER): with it on, the last lines
+  of a yes/no or multiple choice answer are read by plain code first, and the
+  parser model reads the answer only when code cannot. The parser failed on
+  6 of 230 answers in our tests, code on 0 of 193. An answer read by code
+  gets the same checks as one read by the parser. No prompt and no model id
+  changed; the fingerprint moved because the two functions that hold the
+  parser's instructions now try the code first.
 - 2026-12-28 (fingerprint 0c0c5a95aced): Reading our own comments back now
   names our own user ID, which Metaculus asks for. The learning loop finds our
   reasoning whether the comment is private, public or archived, and never uses

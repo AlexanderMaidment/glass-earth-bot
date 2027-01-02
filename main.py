@@ -106,6 +106,7 @@ from metered_llm import CONNECTION_RETRY_WAITS, AnswerWatch, MeteredLlm, booked_
 import numeric
 import p2_numeric as p2
 from guardrails import P2_TAIL_FLOOR
+from plain_reading import NotRead, code_reader_from_env, code_reader_text, final_options, final_probability
 from option_parsing import (
     RawPredictedOptionList,
     agreed_reading,
@@ -990,6 +991,7 @@ class GlassEarthBot(ForecastBot):
         degrade_before_skip: bool | None = None,
         read_back: bool | None = None,
         second_lab: bool | None = None,
+        code_reader: bool | None = None,
         connection_retry: bool | None = None,
         p2_numeric: str | None = None,
         p2_even_floor: float | None = None,
@@ -1020,6 +1022,13 @@ class GlassEarthBot(ForecastBot):
         if not isinstance(second_lab, bool):
             raise TypeError("second_lab must be True or False")
         self.second_lab = second_lab
+        # A yes/no or multiple choice answer's last lines read by code before
+        # the parser is asked (plain_reading.py): off unless given or set.
+        if code_reader is None:
+            code_reader = code_reader_from_env()
+        if not isinstance(code_reader, bool):
+            raise TypeError("code_reader must be True or False")
+        self.code_reader = code_reader
         # A dropped connection tried again (L4): off unless given or set.
         if connection_retry is None:
             connection_retry = connection_retry_from_env()
@@ -3919,6 +3928,22 @@ class GlassEarthBot(ForecastBot):
             )
             return await second.invoke(prompt)
 
+    def _read_by_code(self, question: MetaculusQuestion, read: Callable[[], Any]) -> Any:
+        """
+        What plain code reads from an answer's last lines, or None when the
+        code reader is off or the lines are not in the form asked for: the
+        parser then reads the answer, as it always did.
+        """
+        if not self.code_reader:
+            return None
+        try:
+            value = read()
+        except NotRead as not_read:
+            logger.info(f"Code could not read the answer for URL {question.page_url} ({not_read}): the parser reads it.")
+            return None
+        logger.info(f"The answer for URL {question.page_url} was read by code, with no parser call.")
+        return value
+
     async def _structured(self, *args: Any, **kwargs: Any) -> Any:
         """
         structure_output with the parser. With the second lab on, its parser
@@ -4086,15 +4111,20 @@ class GlassEarthBot(ForecastBot):
             {self._create_resolved_question_parsing_message()}
             """
         )
-        binary_prediction: BinaryPrediction = await self._structured(
-            reasoning,
-            BinaryPrediction,
-            num_validation_samples=self._structure_output_validation_samples,
-            additional_instructions=parsing_instructions,
-        )
+        # With the code reader on, the last line is read by code first
+        # (plain_reading.py); the parser reads the answer when code cannot.
+        read_by_code = self._read_by_code(question, lambda: final_probability(reasoning))
+        if read_by_code is None:
+            binary_prediction: BinaryPrediction = await self._structured(
+                reasoning,
+                BinaryPrediction,
+                num_validation_samples=self._structure_output_validation_samples,
+                additional_instructions=parsing_instructions,
+            )
+            read_by_code = binary_prediction.prediction_in_decimal
         # Each forecast gets the yes/no guardrail too (the template holds it
         # between 1% and 99%), so the comment shows every forecast as used.
-        decimal_pred = guard_binary(binary_prediction.prediction_in_decimal)
+        decimal_pred = guard_binary(read_by_code)
 
         logger.info(
             f"Forecasted URL {question.page_url} with prediction: {decimal_pred}."
@@ -4187,7 +4217,14 @@ class GlassEarthBot(ForecastBot):
             ]
             return agreed_reading(question.options, readings)
 
-        raw_option_list: RawPredictedOptionList = await self._parse_with(read_and_compare)
+        # With the code reader on, the last lines are read by code first
+        # (plain_reading.py); the parser reads the answer when code cannot.
+        # What code reads gets the same checks below as what the parser reads.
+        raw_option_list: RawPredictedOptionList | None = self._read_by_code(
+            question, lambda: final_options(reasoning, question.options)
+        )
+        if raw_option_list is None:
+            raw_option_list = await self._parse_with(read_and_compare)
         # Nothing parsable, readings that give different forecasts, names or
         # a sum beyond repair, or every option the same: the try fails (a
         # ValueError), and the question is asked again or goes to the fallback
@@ -4901,6 +4938,7 @@ def run(
         degrade = degrade_from_env()
         read_back = read_back_from_env()
         second_lab = second_lab_from_env()
+        code_reader = code_reader_from_env()
         connection_retry = connection_retry_from_env()
         p2_mode = p2.p2_mode_from_env()
         p2_floor = p2.p2_even_floor_from_env() if p2_mode != "off" else None
@@ -4929,6 +4967,9 @@ def run(
     show(degrade_text(degrade, fallback_forecaster, question_reservation))
     show(describe_read_back(read_back))
     show(second_lab_text(second_lab))
+    # Said only when on, so a run with it off shows what it always did.
+    if code_reader:
+        show(code_reader_text(code_reader))
     show(connection_retry_text(connection_retry))
     show(p2.p2_text(p2_mode, p2_floor, p2_allowance))
     # Said only when on, so a run with both off shows what it always did.
@@ -5043,6 +5084,7 @@ def run(
         degrade_before_skip=degrade,
         read_back=read_back,
         second_lab=second_lab,
+        code_reader=code_reader,
         connection_retry=connection_retry,
         p2_numeric=p2_mode,
         p2_even_floor=p2_floor,
